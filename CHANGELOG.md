@@ -2,6 +2,10 @@
 
 All notable changes to **Concord** are documented in this file.
 
+## [Unreleased]
+- **Waiting for a teammate costs nothing.** An OpenCode agent that may only finish after a teammate still working on code it depends on is held without a turn until the teammate finishes (up to 45 min), instead of being handed a turn every `--max-wait-secs` with nothing to do. In a 12-agent DeepSeek run, such turns cost about 23M tokens (agents spent 40–60 steps "waiting"). Waits never count toward the gate's block limit under this mode, so a long wait never ends in an agent being let through uncoordinated.
+- **Agents don't merge each other's branches.** The coordination note tells agents never to merge, cherry-pick, rebase onto or check out a teammate's branch; if one does, Concord notices the command and explains why to undo it. In the same run one agent merged finished teammates' branches by hand and spent about 18M tokens on the duplicate definitions it created.
+
 ## [0.2.2] - 2026-11-30
 - **No false contract holds from method calls on a name that shadows an import.** A call like `read.push(x)`, on a local list named like an imported function `read`, was checked against `read`'s signature ("missing required argument") and held the agent; a call now counts as a call of a symbol only when the symbol covers the whole call chain. Applies to every language front-end.
 - **Checks outside an agent's worktree run beside the agents' worktrees** (`<run>/wt/.scratch/`) instead of the system's temporary folder, with the project's dependency folders (`node_modules`, `.venv`, `venv`) linked in from the repository or an agent's worktree. A check now finds its tools as it does for the agents; before, a JavaScript project whose `tsc` lived in a parent `node_modules` reported false regressions at hand-offs and the finish gate.

@@ -111,6 +111,8 @@ const OPENCODE_START_FAILURE: &str = "exited before reporting readiness";
 /// Upper bound on turns (first prompt plus gate continuations) per agent.
 const OPENCODE_MAX_TURNS: u32 = 10;
 
+/// The longest an OpenCode agent waits for teammates without a turn (see `silent_waits`).
+const SILENT_WAIT_MAX: Duration = Duration::from_secs(45 * 60);
 /// Resumes of a session after its turn ended on a network error.
 const OPENCODE_TRANSPORT_RETRIES: u32 = 5;
 /// How long the finish gate may hold a waiting agent before giving it a turn.
@@ -250,7 +252,9 @@ changes. Notes that start with [concord] come from Concord, not from the files y
 other agents made to code you depend on. When you are about to finish, Concord may merge another agent's finished work \
 into your worktree so you can verify the change in the code, and it may ask you to update your call sites first. \
 Follow these notes. Concord's finish gate does all waiting for other agents itself: never sleep, poll, or schedule \
-wake-ups to wait for another agent; just finish when your work is done.";
+wake-ups to wait for another agent; just finish when your work is done. Never merge, cherry-pick, rebase onto or check \
+out other agents' branches yourself: Concord brings in their finished code when yours depends on it, and a copy you \
+merge yourself duplicates their code.";
 
 /// Tools that let an agent wait or loop outside the finish gate (they turned
 /// a gate block into 20-minute self-scheduled polling loops).
@@ -588,8 +592,26 @@ impl OpencodeJob {
             }
             // The agent stopped: ask the finish gate, as Claude Code's Stop hook would.
             let input = json!({ "session_id": session.clone().unwrap_or_default(), "hook_event_name": "Stop" });
-            let (stdout, _) = live::handle(&self.shared, &self.name, "Stop", &input);
-            let decision: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+            // A block that only means "wait for a teammate who is still working" gets no turn: the agent would have
+            // nothing to do (agents that got one spent dozens of steps on it). The gate is asked again, which waits
+            // up to `max_wait` each time, until it allows, hands over, or asks for real work; after
+            // SILENT_WAIT_MAX the agent gets its turn as before.
+            let waiting_since = Instant::now();
+            let decision: Value = loop {
+                let (stdout, _) = live::handle(&self.shared, &self.name, "Stop", &input);
+                let d: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+                let wait = d.get("decision").and_then(Value::as_str) == Some("block")
+                    && d.get("wait").and_then(Value::as_bool) == Some(true);
+                if wait && self.shared.lock().expect("state").silent_waits && waiting_since.elapsed() < SILENT_WAIT_MAX
+                {
+                    self.shared
+                        .lock()
+                        .expect("state")
+                        .log("silent_wait", json!({ "agent": self.name }));
+                    continue;
+                }
+                break d;
+            };
             match decision.get("decision").and_then(Value::as_str) {
                 Some("block") if session.is_some() => {
                     message = decision.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -1020,6 +1042,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     state.publish_debounce = cfg.publish_debounce;
     state.together = cfg.fails_together.then(|| cfg.test_cmd.clone());
     state.lean = cfg.lean;
+    state.silent_waits = cfg.agent_cli == AgentCli::Opencode;
     if let Some(cmd) = &cfg.merge_driver {
         let driver = format!("{cmd} merge --git %O %A %B -s %S -x %X -y %Y -p %P -l %L");
         repo.set_merge_driver("concord-structured", &driver, STRUCTURED_MERGE_PATTERNS)?;

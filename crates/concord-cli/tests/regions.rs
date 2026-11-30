@@ -821,3 +821,123 @@ fn lean_integrates_in_finish_order() {
         assert_eq!(order, ["c", "a", "b"]);
     }
 }
+
+/// Waiting for a teammate who is still working is not a hold: under a caller that waits silently (OpenCode agents
+/// under `concord run`), a wait is flagged, gives no turn and never counts toward the block limit, so a long wait
+/// never ends in being let through uncoordinated. Without silent waits, each wait counts as before.
+#[test]
+fn silent_waits_never_count_toward_the_block_limit() {
+    for silent in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("m.py"), BASE).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(
+            repo.clone(),
+            base.clone(),
+            Mode::Enforce,
+            None,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        st.regions = true;
+        st.silent_waits = silent;
+        let mut wts = Vec::new();
+        for name in ["owner", "y"] {
+            let wt = tmp.path().join("wt").join(name);
+            repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+            st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+            wts.push(wt);
+        }
+        let shared: Shared = Arc::new(Mutex::new(st));
+        edit(&shared, "owner", &wts[0], &BASE.replace("return 1", "return 10"));
+        assert!(edit(&shared, "y", &wts[1], &BASE.replace("return 1", "return 11")).contains("region conflict"));
+        edit(&shared, "y", &wts[1], BASE);
+        // The owner keeps working; y asks to finish again and again.
+        let mut let_through = false;
+        for _ in 0..(live::MAX_GATE_BLOCKS + 3) {
+            let (out, _) = live::handle(&shared, "y", "Stop", &json!({ "session_id": "s-y" }));
+            if out.is_empty() {
+                let_through = true;
+                break;
+            }
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["decision"], "block");
+            assert_eq!(v["wait"], true, "a wait for a running owner is flagged: {v}");
+        }
+        let blocks = shared.lock().unwrap().agents["y"].stats.gate_blocks;
+        if silent {
+            assert!(!let_through, "a silent wait must never end in a let-through");
+            assert_eq!(blocks, 0);
+        } else {
+            assert!(
+                let_through,
+                "without silent waits the block limit still lets the agent through"
+            );
+        }
+        // The owner finishes: y gets its code (a hand-off), then may finish.
+        assert_eq!(stop(&shared, "owner"), None);
+        let reason = stop(&shared, "y");
+        if silent {
+            assert!(reason.is_some_and(|r| r.contains("`owner`")));
+            assert!(fs::read_to_string(wts[1].join("m.py")).unwrap().contains("return 10"));
+        }
+    }
+}
+
+/// Bringing in a teammate's branch by hand (merge, cherry-pick, rebase, reset onto it) is noticed and the agent is
+/// told why not; ordinary git commands and the agent's own branch are not.
+#[test]
+fn an_agent_merging_a_teammates_branch_itself_is_told_not_to() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("m.py"), BASE).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(
+        repo.clone(),
+        base.clone(),
+        Mode::Enforce,
+        None,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    st.regions = true;
+    let mut wts = Vec::new();
+    for name in ["lists", "headings"] {
+        let wt = tmp.path().join("wt").join(name);
+        repo.worktree_add(&wt, &format!("concord/r1/{name}"), &base).unwrap();
+        st.add_agent(name, wt.clone(), format!("concord/r1/{name}"), "task");
+        wts.push(wt);
+    }
+    for (cmd, peer) in [
+        ("git merge --no-edit concord/r1/headings && pytest -q", Some("headings")),
+        ("cd /tmp && git cherry-pick concord/r1/headings", Some("headings")),
+        ("git reset --hard 'concord/r1/headings'", Some("headings")),
+        ("git log --oneline concord/r1/headings | head", None),
+        ("git merge concord/r1/lists", None),
+        ("git checkout -b scratch", None),
+        ("git status && git diff", None),
+    ] {
+        assert_eq!(live::merged_peer_branch(&st, "lists", cmd).as_deref(), peer, "{cmd}");
+    }
+    let shared: Shared = Arc::new(Mutex::new(st));
+    let input = json!({ "session_id": "s-lists", "tool_name": "Bash", "tool_input": { "command": "git merge concord/r1/headings" } });
+    let (out, _) = live::handle(&shared, "lists", "PostToolUse", &input);
+    assert!(out.contains("brought headings's branch into yours yourself"), "{out}");
+    let quiet = json!({ "session_id": "s-lists", "tool_name": "Bash", "tool_input": { "command": "pytest -q" } });
+    assert!(
+        !live::handle(&shared, "lists", "PostToolUse", &quiet)
+            .0
+            .contains("yourself")
+    );
+}

@@ -188,6 +188,10 @@ pub struct State {
     /// Lean gate (enforce mode): silent hand-offs when the merge breaks none
     /// of the agent's acceptance-check tests, and at most one check block.
     pub lean: bool,
+    /// The caller drives the agents' turns and waits silently: a block that only means "wait for a teammate who is
+    /// still working" gets no turn (it would have nothing to do), so it does not count toward MAX_GATE_BLOCKS either.
+    /// OpenCode agents under `concord run`.
+    pub silent_waits: bool,
     /// Last fails-together verdict per agent, keyed by (snapshot, peers).
     together_cache: HashMap<String, (String, crate::together::Verdict)>,
     revisions: HashMap<String, Arc<Snapshot>>,
@@ -216,6 +220,7 @@ impl State {
             dir: Directory::new(),
             agents: BTreeMap::new(),
             max_wait,
+            silent_waits: false,
             peer_merge: false,
             contracts: true,
             regions: false,
@@ -873,6 +878,38 @@ impl State {
 }
 
 /// Handle one hook or IPC event. Returns (stdout, exit_code) for the caller.
+/// Another agent whose branch `cmd` pulls into `agent`'s worktree (`git merge`, `cherry-pick`, `rebase`, `pull`,
+/// `checkout` of a peer's branch), if any. Concord's branches are `concord/<run>/<agent>`; an agent's own name never
+/// counts.
+pub fn merged_peer_branch(st: &State, agent: &str, cmd: &str) -> Option<String> {
+    let verbs = ["merge", "cherry-pick", "rebase", "pull", "checkout", "switch", "reset"];
+    for part in cmd.split(['&', ';', '|', '\n']) {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let Some(g) = words.iter().position(|w| *w == "git") else {
+            continue;
+        };
+        if !words
+            .get(g + 1..)
+            .is_some_and(|rest| rest.iter().any(|w| verbs.contains(w)))
+        {
+            continue;
+        }
+        for w in &words[g + 1..] {
+            let w = w.trim_matches(|c| c == '\'' || c == '"');
+            if let Some(rest) = w
+                .strip_prefix("concord/")
+                .or_else(|| w.split_once("/concord/").map(|(_, r)| r))
+                && let Some(name) = rest.rsplit('/').next()
+                && name != agent
+                && st.agents.contains_key(name)
+            {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
 pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (String, i32) {
     match event {
         "PostToolUse" => post_tool_use(shared, agent, input),
@@ -972,6 +1009,21 @@ fn post_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         "Read" => st.observe_read(agent, input),
         "Grep" => st.observe_grep(agent, input),
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Bash" => {
+            if tool == "Bash"
+                && let Some(cmd) = input.pointer("/tool_input/command").and_then(Value::as_str)
+                && let Some(peer) = merged_peer_branch(&st, agent, cmd)
+            {
+                st.log("manual_peer_merge", json!({ "agent": agent, "peer": peer }));
+                if let Some(a) = st.agents.get_mut(agent) {
+                    a.file_notes.push(format!(
+                        "[concord] You just brought {peer}'s branch into yours yourself. Don't: Concord merges a \
+                         teammate's finished code into your worktree when yours depends on it, and a copy you merge \
+                         yourself duplicates their code (the gate then holds you for duplicate definitions). If that \
+                         command changed your branch, undo it (`git reset --hard ORIG_HEAD` right after a merge) and \
+                         keep to your own task."
+                    ));
+                }
+            }
             // Flush debounced contract publishes immediately on Bash (e.g. test runs).
             let force_publish = tool == "Bash";
             if let Err(e) = st.refresh_inner(agent, force_publish) {
@@ -1630,14 +1682,20 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                             std::thread::sleep(Duration::from_secs(2));
                             continue;
                         }
-                        if let Some(a) = st.agents.get_mut(agent) {
+                        let silent = st.silent_waits;
+                        if let Some(a) = st.agents.get_mut(agent)
+                            && !silent
+                        {
                             a.stats.gate_blocks += 1;
                         }
                         st.log(
                             "stop",
                             json!({ "agent": agent, "decision": "block", "reason": "region_owner_running", "owners": owners }),
                         );
-                        return (json!({ "decision": "block", "reason": text }).to_string(), 0);
+                        return (
+                            json!({ "decision": "block", "reason": text, "wait": true }).to_string(),
+                            0,
+                        );
                     }
                     crate::regions::Gate::Block(text) => {
                         if let Some(a) = st.agents.get_mut(agent) {
@@ -1845,14 +1903,20 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                         reason.push_str(&format!("    {p}\n"));
                     }
                 }
-                if let Some(a) = st.agents.get_mut(agent) {
+                let silent = st.silent_waits;
+                if let Some(a) = st.agents.get_mut(agent)
+                    && !silent
+                {
                     a.stats.gate_blocks += 1;
                 }
                 st.log(
                     "stop",
                     json!({ "agent": agent, "decision": "block", "reason": "producer_running" }),
                 );
-                return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
+                return (
+                    json!({ "decision": "block", "reason": reason, "wait": true }).to_string(),
+                    0,
+                );
             }
         }
 

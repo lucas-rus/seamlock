@@ -40,6 +40,7 @@ function toolInput(tool, input) {
   else if (typeof input?.query === "string") out.pattern = input.query;
   if (Number.isInteger(input?.offset)) out.offset = input.offset;
   if (Number.isInteger(input?.limit)) out.limit = input.limit;
+  if (typeof input?.command === "string") out.command = input.command;
   return out;
 }
 

@@ -57,6 +57,18 @@ pub fn failing_tests(output: &str) -> BTreeSet<String> {
             }
             continue;
         }
+        // TAP (node --test, tap, prove): `not ok 3 - name`, the name up to a ` # ` directive. TODO and SKIP
+        // results are not failures.
+        if let Some(rest) = trimmed.strip_prefix("not ok ") {
+            let after_num = rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start();
+            let name = after_num.strip_prefix("- ").unwrap_or(after_num);
+            let (name, directive) = name.split_once(" # ").unwrap_or((name, ""));
+            let directive = directive.trim_start().to_ascii_uppercase();
+            if !directive.starts_with("TODO") && !directive.starts_with("SKIP") && !name.trim().is_empty() {
+                out.insert(name.trim().to_owned());
+            }
+            continue;
+        }
         // go test: `--- FAIL: TestName (0.00s)`
         if let Some(rest) = trimmed.strip_prefix("--- FAIL: ") {
             let id = rest.split_whitespace().next().unwrap_or("").trim();

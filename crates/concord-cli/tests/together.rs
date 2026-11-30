@@ -247,3 +247,11 @@ fn peer_check_gate_catches_cross_agent_runtime_regression_and_merges_peer() {
     );
     assert_eq!(stop(&shared, "links"), None);
 }
+
+#[test]
+fn tap_failures_are_named_and_todo_or_skip_are_not() {
+    let out = "TAP version 13\nok 1 - parses\nnot ok 2 - renders tables\n    not ok 1 - nested case\nnot ok 3 - later # TODO not yet\nnot ok 4 - flaky # SKIP on ci\nnot ok 5\n";
+    let f = concord_cli::together::failing_tests(out);
+    assert!(f.contains("renders tables") && f.contains("nested case"), "{f:?}");
+    assert!(!f.iter().any(|t| t.contains("later") || t.contains("flaky")), "{f:?}");
+}

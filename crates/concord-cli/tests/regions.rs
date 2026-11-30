@@ -941,3 +941,55 @@ fn an_agent_merging_a_teammates_branch_itself_is_told_not_to() {
             .contains("yourself")
     );
 }
+
+/// Lean: a failing acceptance check sends the agent back only for tests it broke. Tests the check already failed on
+/// the base commit (a teammate's feature, not built yet) let it finish; breaking a test that passed on the base does
+/// not.
+#[test]
+fn lean_check_sends_an_agent_back_only_for_failures_it_caused() {
+    for (breaks_base_test, expect_block) in [(false, false), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("m.py"), BASE).unwrap();
+        fs::write(root.join("base.txt"), "x").unwrap();
+        // Fails `t_peer` until a teammate adds peer.txt; fails `t_base` if base.txt is gone.
+        fs::write(
+            root.join("check.sh"),
+            "s=0\n[ -f peer.txt ] || { echo 'FAILED tests::t_peer - missing'; s=1; }\n[ -f base.txt ] || { echo 'FAILED tests::t_base - gone'; s=1; }\nexit $s\n",
+        )
+        .unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(
+            repo.clone(),
+            base.clone(),
+            Mode::Enforce,
+            None,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        st.lean = true;
+        let wt = tmp.path().join("wt").join("a");
+        repo.worktree_add(&wt, "b/a", &base).unwrap();
+        st.add_agent("a", wt.clone(), "b/a".into(), "task");
+        st.agents.get_mut("a").unwrap().check = Some("sh check.sh".into());
+        let shared: Shared = Arc::new(Mutex::new(st));
+        edit(&shared, "a", &wt, &BASE.replace("return 1", "return 10"));
+        if breaks_base_test {
+            fs::remove_file(wt.join("base.txt")).unwrap();
+        }
+        let got = stop(&shared, "a");
+        assert_eq!(
+            got.is_some(),
+            expect_block,
+            "breaks a base test: {breaks_base_test}, gate: {got:?}"
+        );
+        if let Some(reason) = got {
+            assert!(reason.contains("t_base"), "{reason}");
+        }
+    }
+}

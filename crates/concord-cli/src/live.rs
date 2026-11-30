@@ -192,6 +192,9 @@ pub struct State {
     /// still working" gets no turn (it would have nothing to do), so it does not count toward MAX_GATE_BLOCKS either.
     /// OpenCode agents under `concord run`.
     pub silent_waits: bool,
+    /// Tests each acceptance check already fails on the base commit (lean): failures an agent did not cause, so the
+    /// gate does not send it back for them. Keyed by the check command; None when the output names no tests.
+    base_failures: HashMap<String, Option<BTreeSet<String>>>,
     /// Last fails-together verdict per agent, keyed by (snapshot, peers).
     together_cache: HashMap<String, (String, crate::together::Verdict)>,
     revisions: HashMap<String, Arc<Snapshot>>,
@@ -221,6 +224,7 @@ impl State {
             agents: BTreeMap::new(),
             max_wait,
             silent_waits: false,
+            base_failures: HashMap::new(),
             peer_merge: false,
             contracts: true,
             regions: false,
@@ -1239,6 +1243,31 @@ fn lean_handoff<'a>(
 const HANDOFF_STAT_LINES: usize = 15;
 
 /// The ticket's acceptance check at the finish gate.
+/// The tests `cmd` fails on the base commit, run once per command in a scratch checkout and cached.
+fn base_failures<'a>(
+    shared: &'a Shared,
+    st: std::sync::MutexGuard<'a, State>,
+    cmd: &str,
+) -> (std::sync::MutexGuard<'a, State>, Option<BTreeSet<String>>) {
+    if let Some(v) = st.base_failures.get(cmd).cloned() {
+        return (st, v);
+    }
+    let (repo, base) = (st.repo.clone(), st.base.clone());
+    drop(st);
+    let v = match crate::together::test_at(&repo, &base, cmd) {
+        Ok((true, _)) => Some(BTreeSet::new()),
+        Ok((false, out)) => Some(crate::together::failing_tests(&out)).filter(|f| !f.is_empty()),
+        Err(_) => None,
+    };
+    let mut st = shared.lock().expect("state");
+    st.log(
+        "base_check",
+        json!({ "check": cmd, "failing": v.as_ref().map(BTreeSet::len) }),
+    );
+    st.base_failures.insert(cmd.to_owned(), v.clone());
+    (st, v)
+}
+
 fn check_gate<'a>(
     shared: &'a Shared,
     mut st: std::sync::MutexGuard<'a, State>,
@@ -1272,6 +1301,26 @@ fn check_gate<'a>(
     }
     let failing = crate::together::failing_tests(&text);
     let failures = failing.len().max(1);
+    // Lean: send an agent back only for failures it caused. Tests its check already failed on the base commit (a
+    // feature a teammate is building, work not done yet anywhere) are no reason for a turn: the agent cannot fix
+    // them now, and the repair pass after integration reruns every check with everyone's code. A timeout, or output
+    // that names no tests, is handled as before.
+    if st.lean && st.mode == Mode::Enforce && !timed_out && !failing.is_empty() {
+        let (s2, base) = base_failures(shared, st, &cmd);
+        st = s2;
+        if let Some(base) = base
+            && failing.is_subset(&base)
+        {
+            if let Some(a) = st.agents.get_mut(agent) {
+                a.check_baseline = Some((false, failing));
+            }
+            st.log(
+                "check",
+                json!({ "agent": agent, "passed": false, "failures": failures, "decision": "allow", "reason": "pre_existing" }),
+            );
+            return (st, None);
+        }
+    }
     let (blocks, prev) = st
         .agents
         .get(agent)

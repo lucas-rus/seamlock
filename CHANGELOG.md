@@ -2,7 +2,7 @@
 
 All notable changes to **Concord** are documented in this file.
 
-## [Unreleased]
+## [0.2.3] - 2026-12-01
 - **Waiting for a teammate costs nothing.** An OpenCode agent that may only finish after a teammate still working on code it depends on is held without a turn until the teammate finishes (up to 45 min), instead of being handed a turn every `--max-wait-secs` with nothing to do. In a 12-agent DeepSeek run, such turns cost about 23M tokens (agents spent 40–60 steps "waiting"). Waits never count toward the gate's block limit under this mode, so a long wait never ends in an agent being let through uncoordinated.
 - **Agents don't merge each other's branches.** The coordination note tells agents never to merge, cherry-pick, rebase onto or check out a teammate's branch; if one does, Concord notices the command and explains why to undo it. In the same run one agent merged finished teammates' branches by hand and spent about 18M tokens on the duplicate definitions it created.
 

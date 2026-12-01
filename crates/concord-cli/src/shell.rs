@@ -37,16 +37,17 @@ pub struct ShellOutput {
 pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
+        // `--` so that the negative id (the whole group) is never read as an option: procps' kill (Linux) needs it.
         let pgid = format!("-{pid}");
         let _ = Command::new("kill")
-            .args(["-TERM", &pgid])
+            .args(["-s", "TERM", "--", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         std::thread::sleep(Duration::from_millis(200));
         let _ = Command::new("kill")
-            .args(["-KILL", &pgid])
+            .args(["-s", "KILL", "--", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

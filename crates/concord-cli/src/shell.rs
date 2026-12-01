@@ -85,19 +85,21 @@ pub fn run_shell_timeout(cmd: &str, dir: &Path, timeout: Duration) -> std::io::R
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stdout_pipe {
             let _ = r.read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stderr_pipe {
             let _ = r.read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let start = Instant::now();
@@ -118,8 +120,15 @@ pub fn run_shell_timeout(cmd: &str, dir: &Path, timeout: Duration) -> std::io::R
         }
     };
 
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
+    // Whatever the command started and left behind (a server, a stuck `npm exec` under a script whose shell already
+    // exited) goes with it: it would otherwise keep the output pipes open, and reading them would never end.
+    if !timed_out {
+        kill_process_group(pid);
+    }
+    // A process that left the group (setsid, a daemon) may still hold the pipes: read what came, then stop waiting.
+    let drain = Duration::from_secs(5);
+    let out_bytes = out_rx.recv_timeout(drain).unwrap_or_default();
+    let err_bytes = err_rx.recv_timeout(drain).unwrap_or_default();
     let mut output = String::new();
     if timed_out {
         output.push_str(&format!(

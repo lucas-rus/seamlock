@@ -255,3 +255,15 @@ fn tap_failures_are_named_and_todo_or_skip_are_not() {
     assert!(f.contains("renders tables") && f.contains("nested case"), "{f:?}");
     assert!(!f.iter().any(|t| t.contains("later") || t.contains("flaky")), "{f:?}");
 }
+
+/// A check whose shell exits while something it started keeps running (here a background sleep holding the output)
+/// returns at once, and what it left behind is stopped.
+#[test]
+fn leftovers_of_a_check_never_keep_it_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = std::time::Instant::now();
+    let out =
+        concord_cli::shell::run_shell_timeout("sleep 30 & echo done", tmp.path(), Duration::from_secs(60)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
+    assert!(out.ok && out.output.contains("done"), "{}", out.output);
+}

@@ -63,9 +63,13 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // The links go first, so nothing below ever reaches the folders they point to.
+        // Links and copies go first: a link is removed as a link, never followed; a copy is its own tree.
         for l in &self.links {
-            let _ = std::fs::remove_file(l);
+            if l.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                let _ = std::fs::remove_file(l);
+            } else {
+                let _ = std::fs::remove_dir_all(l);
+            }
         }
         let _ = self
             .repo
@@ -92,7 +96,7 @@ fn dep_sources(repo: &Repo) -> Vec<PathBuf> {
 }
 
 fn link_deps(repo: &Repo, checkout: &Path) -> Vec<PathBuf> {
-    let mut links = Vec::new();
+    let mut made = Vec::new();
     let sources = dep_sources(repo);
     for dir in DEP_DIRS {
         let target = checkout.join(dir);
@@ -103,14 +107,40 @@ fn link_deps(repo: &Repo, checkout: &Path) -> Vec<PathBuf> {
             continue;
         };
         let src = std::fs::canonicalize(&src).unwrap_or(src);
+        // `node_modules` must be a real folder inside the checkout: bundlers resolve a symlinked one to outside the
+        // project and refuse it (Turbopack) or hang (`next typegen`). A copy-on-write clone (macOS) or a tree of hard
+        // links (Linux) takes no space and a moment. Virtual environments work as links.
+        if *dir == "node_modules" && copy_tree(&src, &target) {
+            made.push(target);
+            continue;
+        }
         #[cfg(unix)]
         if std::os::unix::fs::symlink(&src, &target).is_ok() {
-            links.push(target);
+            made.push(target);
         }
         #[cfg(not(unix))]
         let _ = src;
     }
-    links
+    made
+}
+
+/// A clone or a hard-link copy of `src` at `dst`; false (and nothing left behind) when neither works.
+fn copy_tree(src: &Path, dst: &Path) -> bool {
+    for flags in [["-cR"], ["-al"]] {
+        let ok = std::process::Command::new("cp")
+            .args(flags)
+            .arg(src)
+            .arg(dst)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return true;
+        }
+        let _ = std::fs::remove_dir_all(dst);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -148,6 +178,11 @@ mod tests {
             assert_eq!(
                 std::fs::read_to_string(path.join("node_modules/pkg/index.js")).unwrap(),
                 "x"
+            );
+            let nm = path.join("node_modules").symlink_metadata().unwrap();
+            assert!(
+                !nm.file_type().is_symlink(),
+                "node_modules must be a real folder (bundlers refuse a symlinked one)"
             );
         }
         assert!(!path.exists(), "scratch checkout left behind");

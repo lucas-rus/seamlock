@@ -999,6 +999,12 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     let run_id = format!("{}-{mode_s}-{}", live::now_millis() / 1000, &uuid_v4()[..6]);
     let run_dir = cfg.out_dir.join(&run_id);
     crate::scratch::set_run_dir(&run_dir);
+    if !concord_git::merge_file_patience() {
+        eprintln!(
+            "concord: warning: this git is too old for patience-aligned union merges (`git merge-file --diff-algorithm` \
+             needs git 2.44 or later); union merges fall back to the default alignment and fail more often. Upgrade git."
+        );
+    }
     let agents_dir = run_dir.join("agents");
     std::fs::create_dir_all(&agents_dir)?;
     eprintln!(

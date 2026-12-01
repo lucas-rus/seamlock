@@ -162,6 +162,22 @@ pub fn resolve_insertion_conflicts(text: &str, theirs_first: bool) -> Option<Str
     (at == At::Out).then_some(out)
 }
 
+/// Whether this git's `merge-file` takes `--diff-algorithm` (git 2.44 and later), checked once. Union merges use
+/// patience alignment, which keeps each side's insertion whole; older git falls back to its default alignment (the
+/// union's verification still refuses an interleaved result).
+pub fn merge_file_patience() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        Command::new("git")
+            .args(["merge-file", "-p", "--diff-algorithm=patience", null, null, null])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.code() == Some(0))
+    })
+}
+
 /// Union of insertions of three versions of a file: `git merge-file` with
 /// patience alignment (only unique lines anchor the merge, so equal lines
 /// inside two insertions are not interleaved) and diff3 markers, then
@@ -178,16 +194,16 @@ pub fn union_text(base: &str, ours: &str, theirs: &str) -> Result<Option<String>
     std::fs::write(&b, base)?;
     std::fs::write(&o, ours)?;
     std::fs::write(&t, theirs)?;
-    let out = Command::new("git")
-        .args(["merge-file", "-p", "--diff3", "--diff-algorithm=patience"])
-        .arg(&o)
-        .arg(&b)
-        .arg(&t)
-        .output();
+    let mut cmd = Command::new("git");
+    cmd.args(["merge-file", "-p", "--diff3"]);
+    if merge_file_patience() {
+        cmd.arg("--diff-algorithm=patience");
+    }
+    let out = cmd.arg(&o).arg(&b).arg(&t).output();
     let _ = std::fs::remove_dir_all(&dir);
     let out = out?;
-    // Exit status: number of conflicts (>= 0); negative on error.
-    if out.status.code().is_none_or(|c| c < 0) {
+    // Exit status: the number of conflicts (capped at 127); negative, or 128 and above (129: usage error), on error.
+    if out.status.code().is_none_or(|c| !(0..128).contains(&c)) {
         return Err(GitError::Command {
             args: "merge-file".into(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),

@@ -200,7 +200,7 @@ Claude Code (plugin with the MCP server and a `concord-team` skill):
 
 ## Try it from the command line
 
-Requires Rust ≥ 1.90 and git ≥ 2.38.
+Requires Rust ≥ 1.90 and git ≥ 2.38 (2.44 or later recommended: union merges use `git merge-file --diff-algorithm`; Concord warns and falls back on older git).
 
 ```bash
 git clone https://github.com/lucas-rus/concord && cd concord

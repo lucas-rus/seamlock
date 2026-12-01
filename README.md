@@ -125,8 +125,10 @@ Seamlock was faster, used fewer coordination tokens, and cost less in all nine p
 | | Integrator | 3 | 19.1 min | 33.6M | $0.76 |
 | 6-agent private TypeScript dispatch app | **Seamlock** | 2 | **3.7 min** | **2.1M** | **$0.16** |
 | | Integrator | 2 | 6.8 min | 4.0M | $0.21 |
+| 6-agent polyglot full-stack (SQL + Python + TS `@/`, 30 live E2E tests; [report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/ds-fullstack-030/report.md)) | **Seamlock 0.3.0** | 3 | **13.3 min** | 11.1M *(1.1M coord)* | $0.44 |
+| | Integrator | 3 | 13.8 min | **8.2M** *(2.4M coord)* | **$0.33** |
 
-On CommonMark that is about 35% faster, 21% fewer tokens, and 13% cheaper than the integrator. Exploratory (n = 2 Seamlock runs per benchmark).
+On CommonMark that is about 35% faster, 21% fewer tokens, and 13% cheaper than the integrator. On the small (~200-line, mostly additive) polyglot full-stack scaffold, both reached 30/30 (Seamlock with 0 conflicts and 2.2× fewer coordination tokens; the integrator resolved 5/6 conflicts in a short pass for lower total cost)—showing the crossover point where live coordination pays off most on larger, tightly coupled codebases. Exploratory (n = 2–3 Seamlock runs per benchmark).
 
 <details>
 <summary><strong>Earlier main study (pre-lean gate, n = 5 vs sequential and uncoordinated parallel)</strong></summary>

@@ -104,39 +104,46 @@ Files are the wrong unit of coordination. Agents break each other through **cont
 
 ### 1. Python — 12 Agents Building a Full CommonMark 0.31.2 Parser ([`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench))
 
-Twelve parallel OpenCode agents (`opencode-go/hy4-flash-free`) implement all sections of the CommonMark 0.31.2 Markdown→HTML specification from a minimal paragraph-only scaffold, judged by the official **652-example** CommonMark specification suite. Main study (pre-registered in [PROTOCOL.md](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)): `opencode-go/hy4-flash-free`, runs interleaved by round, mean ± SD over n valid runs. Full report with bootstrap CIs, tests and figures: [`seamlock-bench/results/hy4m`](https://github.com/lucas-rus/seamlock-bench/blob/main/results/hy4m/report/report.md).
+Twelve parallel OpenCode agents implement all sections of the CommonMark 0.31.2 Markdown→HTML specification from a minimal paragraph-only scaffold, judged by the official **652-example** CommonMark specification suite.
+
+**Seamlock vs an AI merge integrator** (pre-registered benchmark, `opencode-go/hy4-flash-free`, interleaved rounds, n = 3 each, cost at the provider's list price; [report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/hy4-eff3/report.md)):
+
+| Condition | Spec examples passed | Merge conflicts | Wall-clock time | Coordination tokens | Total tokens | Cost per run |
+|---|---|---|---|---|---|---|
+| `parallel-integrator` (12 agents + 13th integrator agent) | 652 in every run | 8.7 ± 1.5, resolved by the integrator | 35.5 ± 9.5 min | 27.6 ± 7.4M | 68.8 ± 14.6M | $0.48 ± 0.07 |
+| **Seamlock (`--regions --trim-outputs`)** | **652 in every run** | **0** | **20.6 ± 6.3 min** | **17.5 ± 2.5M** | **61.2 ± 1.7M** | **$0.41 ± 0.01** |
+
+Seamlock was faster, used fewer coordination tokens, and cost less in all nine pairings (Cliff's δ = −1.00, p = 0.10, the smallest possible with n = 3); total tokens do not differ clearly (δ = +0.11).
+
+**Second model & additional benchmarks: DeepSeek V4.1 Flash** (`opencode-go/deepseek-v4.1-flash`; Seamlock against `parallel-integrator`; means per run, cost at the provider's list price; [protocol](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). Correctness matched the integrator on every benchmark (CommonMark 652/652 and the private TypeScript dispatch app 48/48 in every run; on the real product sprint every miss was in an agent's own ticket code under both conditions), and Seamlock had **0 merge conflicts** where the integrator resolved 1–10 per run:
+
+| Benchmark | Condition | n | Time | Tokens | Cost |
+|---|---|---|---|---|---|
+| 12-agent CommonMark | **Seamlock** | 2 | **20.6 min** | **34.6M** | **$1.00** |
+| | Integrator | 4 | 31.7 min | 43.8M | $1.15 |
+| Real product sprint (5 agents, a week of a private Next.js/Postgres app) | **Seamlock** | 2 | **16.7 min** | **31.5M** | **$0.69** |
+| | Integrator | 3 | 19.1 min | 33.6M | $0.76 |
+| 6-agent private TypeScript dispatch app | **Seamlock** | 2 | **3.7 min** | **2.1M** | **$0.16** |
+| | Integrator | 2 | 6.8 min | 4.0M | $0.21 |
+
+On CommonMark that is about 35% faster, 21% fewer tokens, and 13% cheaper than the integrator. Exploratory (n = 2 Seamlock runs per benchmark).
+
+<details>
+<summary><strong>Earlier main study (pre-lean gate, n = 5 vs sequential and uncoordinated parallel)</strong></summary>
+
+Pre-registered in [PROTOCOL.md](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md) (`opencode-go/hy4-flash-free`, interleaved rounds, mean ± SD over n valid runs). Full report with bootstrap CIs, statistical tests, and figures: [`seamlock-bench/results/hy4m`](https://github.com/lucas-rus/seamlock-bench/blob/main/results/hy4m/report/report.md).
 
 | Condition | n | Spec examples passed (of 652) | Integration loss | Merge conflicts (of 12 branches) | Wall-clock time |
 |---|---|---|---|---|---|
 | `sequential` (1 agent, ticket by ticket) | 5 | 651.2 ± 0.8 (650–652) | 0 | 0 | 65.1 ± 5.9 min (1.0×) |
 | `parallel-off` (12 agents, uncoordinated) | 5 | 199.0 ± 30.1 (161–236) | 301.8 ± 45.8 | 9.0 ± 1.4 | 13.7 ± 1.9 min |
 | `parallel-integrator` (12 agents + 13th integrator agent) | 5 | 652 in every run | 0 | 9.4 ± 1.1, resolved by the integrator | 34.2 ± 4.8 min (1.9×) |
-| Seamlock, peer merge (`parallel-seamlock`: `--mode enforce --peer-merge`) | 3 | 652 in every run | 0 | 0 | 27.1 ± 3.5 min (2.4×) |
-| **Seamlock, region coherence (`parallel-regions`: `--mode enforce --regions`)** | **5** | **652 in every run** | **0** | **0** | **20.8 ± 1.9 min (3.1×)** |
+| Seamlock, peer merge (earlier build) | 3 | 652 in every run | 0 | 0 | 27.1 ± 3.5 min (2.4×) |
+| **Seamlock, region coherence (pre-lean gate)** | **5** | **652 in every run** | **0** | **0** | **20.8 ± 1.9 min (3.1×)** |
 
-Pre-registered tests (Mann–Whitney U, Holm-corrected, Cliff's δ), region coherence vs: `parallel-off` on examples passed (H1) and integration loss (H2), and `sequential` on wall time (H3): δ = ±1.00, p = 0.03 each. Exploratory: region coherence is faster than the integrator in every pairing (δ = −1.00, p = 0.008, uncorrected).
+Pre-registered tests (Mann–Whitney U, Holm-corrected, Cliff's δ), region coherence vs `parallel-off` on examples passed (H1) and integration loss (H2), and vs `sequential` on wall time (H3): δ = ±1.00, p = 0.03 each. Against the pre-lean gate, the current default lean gate runs in about the same time with ~26% fewer tokens and ~23% lower cost.
 
-**Efficient Seamlock vs the integrator** (pre-registered efficiency benchmark, seamlock 0.2.1 build 192af58, `--mode enforce --regions --trim-outputs` with the lean gate that is the default since 0.2.0; interleaved rounds, n = 3 each, cost at the provider's list price; [report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/hy4-eff3/report.md)):
-
-| Condition | Spec examples passed | Merge conflicts | Wall-clock time | Coordination tokens | Total tokens | Cost per run |
-|---|---|---|---|---|---|---|
-| `parallel-integrator` (12 agents + 13th integrator agent) | 652 in every run | 8.7 ± 1.5, resolved by the integrator | 35.5 ± 9.5 min | 27.6 ± 7.4M | 68.8 ± 14.6M | $0.48 ± 0.07 |
-| **Seamlock, efficient (`--regions --trim-outputs`)** | **652 in every run** | **0** | **20.6 ± 6.3 min** | **17.5 ± 2.5M** | **61.2 ± 1.7M** | **$0.41 ± 0.01** |
-
-Efficient Seamlock was faster, used fewer coordination tokens and cost less in all nine pairings (Cliff's δ = −1.00, p = 0.10, the smallest possible with n = 3); total tokens do not differ clearly (δ = +0.11). Against the main study's region coherence (previous gate), it runs in about the same time with about 26% fewer tokens and 23% lower cost.
-
-**With a second model: DeepSeek V4.1 Flash** (`opencode-go/deepseek-v4.1-flash`; efficient Seamlock 0.2.4 against `parallel-integrator`; means per run, cost at the provider's list price; [protocol](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). Correctness was the same as the integrator's on every benchmark (CommonMark 652/652 and the private TypeScript dispatch app 48/48 in every run; on the real product sprint every miss was in an agent's own ticket code, under both conditions), and Seamlock had no merge conflicts where the integrator resolved 1–10 per run:
-
-| Benchmark | Condition | n | Time | Tokens | Cost |
-|---|---|---|---|---|---|
-| 12-agent CommonMark | **Seamlock 0.2.4** | 2 | **20.6 min** | **34.6M** | **$1.00** |
-| | Integrator | 4 | 31.7 min | 43.8M | $1.15 |
-| Real product sprint (5 agents, a week of a private Next.js/Postgres app) | **Seamlock 0.2.4** | 2 | **16.7 min** | **31.5M** | **$0.69** |
-| | Integrator | 3 | 19.1 min | 33.6M | $0.76 |
-| 6-agent private TypeScript dispatch app | **Seamlock 0.2.2** | 2 | **3.7 min** | **2.1M** | **$0.16** |
-| | Integrator | 2 | 6.8 min | 4.0M | $0.21 |
-
-On CommonMark that is about 35% faster, 21% fewer tokens and 13% cheaper than the integrator. Exploratory: n = 2 Seamlock runs per benchmark (0.2.4 was measured in a pilot after the fixes that made it), so read these as a sign, not a test.
+</details>
 
 ---
 

@@ -7,7 +7,7 @@ The evaluation answers the thesis research questions on [CooperBench](https://gi
 Each CooperBench task directory looks like `dataset/<repo>_task/task<id>/`, with `feature<N>/feature.patch`, `tests.patch`, `combined.patch`, `setup.sh` and `run_tests.sh`. For every feature pair:
 
 1. Check out the task's base commit and create one branch per feature by applying `feature.patch`.
-2. Run `concord analyze --base <base> feat-1 feat-2 --json`.
+2. Run `seamlock analyze --base <base> feat-1 feat-2 --json`.
 3. Aggregate the `summary` fields:
    - `file_overlaps_symbol_disjoint / file_overlaps`: how often file-level coordination would serialise needlessly;
    - `contract_dependencies_file_disjoint`: conflicts invisible to git and file locks;
@@ -24,8 +24,8 @@ The same pipeline is then applied to the *agents'* patches from baseline runs, t
 | B2 Chat | CooperBench default free-form messaging |
 | B3 File claims | exclusive file claims (AgentRoom / agent-teams convention) |
 | B4 Overlap warnings | Clash/Grove-style textual overlap warnings |
-| **C Concord** | protocol + speculative integration + queue |
-| A1–A4 | Concord without: contract/body split, notices, speculative integration, finish gate |
+| **C Seamlock** | protocol + speculative integration + queue |
+| A1–A4 | Seamlock without: contract/body split, notices, speculative integration, finish gate |
 
 **Metrics:**
 - joint success (merged result passes both features' tests);
@@ -38,8 +38,8 @@ The same pipeline is then applied to the *agents'* patches from baseline runs, t
 - detection latency.
 
 **Integration with CooperBench:**
-- Concord registers as an external agent adapter (`COOPERBENCH_EXTERNAL_AGENTS`), based on the existing `claude_code` adapter, which runs `claude --print --settings <file>`.
-- Each agent runs in its own container. The Concord daemon runs on the host and receives hook events over HTTP at `host.docker.internal`.
+- Seamlock registers as an external agent adapter (`COOPERBENCH_EXTERNAL_AGENTS`), based on the existing `claude_code` adapter, which runs `claude --print --settings <file>`.
+- Each agent runs in its own container. The Seamlock daemon runs on the host and receives hook events over HTTP at `host.docker.internal`.
 - Notices go back through `additionalContext`, so the comparison with B2, which uses CooperBench's Redis message channel, uses comparable delivery.
 - The CooperBench commit and dataset revision are pinned for reproducibility, because the harness has recently been re-graded.
 

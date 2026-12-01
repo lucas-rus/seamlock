@@ -1,42 +1,42 @@
 {
   "manifest_version": "0.3",
-  "name": "concord",
-  "display_name": "Concord",
+  "name": "seamlock",
+  "display_name": "Seamlock",
   "version": "0.0.0",
   "description": "Contract-level coherence, live worktree inspection, and smart merging for parallel AI coding agents.",
-  "long_description": "Concord coordinates parallel AI coding agents (OpenCode or Claude Code) and verifies merges at the symbol/contract level across Python, TypeScript/JS, Rust, and Go. Exposes contract-only symbol maps, contract diffs, live git-worktree inspection, contract-verified smart merging with SASE Merge-Readiness Packs, and full multi-agent orchestration.",
+  "long_description": "Seamlock coordinates parallel AI coding agents (OpenCode or Claude Code) and verifies merges at the symbol/contract level across Python, TypeScript/JS, Rust, and Go. Exposes contract-only symbol maps, contract diffs, live git-worktree inspection, contract-verified smart merging with SASE Merge-Readiness Packs, and full multi-agent orchestration.",
   "author": {
     "name": "Lucas-Michael Rus-Gheorghiu",
     "url": "https://github.com/lucas-rus"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/lucas-rus/concord"
+    "url": "https://github.com/lucas-rus/seamlock"
   },
-  "homepage": "https://github.com/lucas-rus/concord",
+  "homepage": "https://github.com/lucas-rus/seamlock",
   "license": "MIT OR Apache-2.0",
   "server": {
     "type": "binary",
-    "entry_point": "server/concord-launch",
+    "entry_point": "server/seamlock-launch",
     "mcp_config": {
-      "command": "${__dirname}/server/concord-launch",
+      "command": "${__dirname}/server/seamlock-launch",
       "args": ["mcp"],
       "env": {}
     }
   },
   "tools": [
-    { "name": "concord_symbols", "description": "List symbol contracts and line spans without function bodies (Python, TS/JS, Rust, Go)" },
-    { "name": "concord_diff_contracts", "description": "Compare revisions or working tree at contract level with impacted callers" },
-    { "name": "concord_analyze", "description": "Check branches for cross-file contract breaks, duplicate symbols, and merge conflicts" },
-    { "name": "concord_worktrees", "description": "Inspect all active git worktrees in memory for contract and region conflicts" },
-    { "name": "concord_smart_merge", "description": "Merge branches in producer-first contract order with verified insertion union and bisection" },
-    { "name": "concord_negotiate", "description": "Propose a contract change to the live agent holding a symbol lease" },
-    { "name": "concord_ack", "description": "Explicitly acknowledge a peer's published contract update" },
-    { "name": "concord_plan", "description": "Partition the repository symbol graph into conflict-aware parallel ticket clusters" },
-    { "name": "concord_run", "description": "Start a team of parallel coding agents coordinated live by Concord" },
-    { "name": "concord_status", "description": "Progress of a Concord run, or the list of runs" },
-    { "name": "concord_result", "description": "Final report, SASE Merge-Readiness Pack, and integration branch of a finished run" },
-    { "name": "concord_cancel", "description": "Stop a running Concord run" }
+    { "name": "seamlock_symbols", "description": "List symbol contracts and line spans without function bodies (Python, TS/JS, Rust, Go)" },
+    { "name": "seamlock_diff_contracts", "description": "Compare revisions or working tree at contract level with impacted callers" },
+    { "name": "seamlock_analyze", "description": "Check branches for cross-file contract breaks, duplicate symbols, and merge conflicts" },
+    { "name": "seamlock_worktrees", "description": "Inspect all active git worktrees in memory for contract and region conflicts" },
+    { "name": "seamlock_smart_merge", "description": "Merge branches in producer-first contract order with verified insertion union and bisection" },
+    { "name": "seamlock_negotiate", "description": "Propose a contract change to the live agent holding a symbol lease" },
+    { "name": "seamlock_ack", "description": "Explicitly acknowledge a peer's published contract update" },
+    { "name": "seamlock_plan", "description": "Partition the repository symbol graph into conflict-aware parallel ticket clusters" },
+    { "name": "seamlock_run", "description": "Start a team of parallel coding agents coordinated live by Seamlock" },
+    { "name": "seamlock_status", "description": "Progress of a Seamlock run, or the list of runs" },
+    { "name": "seamlock_result", "description": "Final report, SASE Merge-Readiness Pack, and integration branch of a finished run" },
+    { "name": "seamlock_cancel", "description": "Stop a running Seamlock run" }
   ],
   "compatibility": {
     "platforms": ["darwin", "linux"]

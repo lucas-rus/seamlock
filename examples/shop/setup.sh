@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Creates a small but realistic Python project ("shop") as a git repository for
-# live multi-agent experiments with `concord run`. See README.md next to it.
+# live multi-agent experiments with `seamlock run`. See README.md next to it.
 # Usage: setup.sh <target-dir>
 set -euo pipefail
 dir="${1:?usage: setup.sh <target-dir>}"
@@ -11,7 +11,7 @@ git config user.name "demo"
 mkdir -p shop tests
 : > shop/__init__.py
 : > tests/__init__.py
-printf '.concord/\n__pycache__/\n' > .gitignore
+printf '.seamlock/\n__pycache__/\n' > .gitignore
 
 cat > shop/catalog.py <<'PY'
 from dataclasses import dataclass

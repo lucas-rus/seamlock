@@ -1,6 +1,6 @@
 # CooperBench with real agents (RQ2/RQ3)
 
-`run_coop.py` runs two Claude Code agents (Haiku by default) on CooperBench feature pairs through `concord run`, and checks the result with CooperBench's hidden tests. `summarize.py` turns the results into tables and paired significance tests.
+`run_coop.py` runs two Claude Code agents (Haiku by default) on CooperBench feature pairs through `seamlock run`, and checks the result with CooperBench's hidden tests. `summarize.py` turns the results into tables and paired significance tests.
 
 ## Protocol
 
@@ -9,7 +9,7 @@ For each pair `repo:task:f1:f2`:
 1. **Setup.** Both agents start from the task's base commit, each in its own git worktree, at the same time. Each one's prompt is its feature's `feature.md`, plus the command that runs the repository's existing tests.
 2. **Run.** The agents run under one of these modes:
 
-   | mode | Concord |
+   | mode | Seamlock |
    |---|---|
    | `off` | none: plain parallel agents, the baseline |
    | `enforce` | notices after tool calls, plus the contract finish gate (merges finished producers whose contracts the agent depends on) |
@@ -36,7 +36,7 @@ These must be disclosed in the thesis:
 C=$HOME/BSc/eval-cache           # durable cache: NOT under /tmp
 git clone --depth 1 https://github.com/cooperbench/CooperBench $C/cooperbench
 python3 -I eval/coop/run_coop.py --cooperbench $C/cooperbench --cache $C/repos \
-    --concord target/release/concord --pairs "$(sed -n 1p eval/coop/data/sample-2026-11-23.txt)" \
+    --seamlock target/release/seamlock --pairs "$(sed -n 1p eval/coop/data/sample-2026-11-23.txt)" \
     --out $C/runs/jinja
 python3 eval/coop/summarize.py $C/runs/*/results.jsonl
 ```
@@ -59,8 +59,8 @@ Each repository uses a different cache checkout, so repositories can run in para
 | `success` | merge clean and both features' hidden tests pass |
 | `f1_pass`, `f2_pass` | each feature's hidden tests, on the (possibly partially) merged code |
 | `merge_conflict` | integration hit a textual conflict |
-| `gate_blocks` | times Concord's finish gate blocked an agent |
+| `gate_blocks` | times Seamlock's finish gate blocked an agent |
 | `notices` | notices delivered to agents |
-| `merges` | producer and peer merges Concord performed |
+| `merges` | producer and peer merges Seamlock performed |
 | `cost_usd` | total cost for both agents |
 | `wall_seconds` | wall time of the whole run |

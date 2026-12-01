@@ -6,7 +6,7 @@ Per mode, it reports:
     with mean and range over runs;
   - milestones fully completed;
   - merge conflicts;
-  - Concord activity (notices, gate blocks, merges);
+  - Seamlock activity (notices, gate blocks, merges);
   - cost.
 
 Usage:

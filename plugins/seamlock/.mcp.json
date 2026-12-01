@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "seamlock": {
+      "command": "seamlock",
+      "args": ["mcp", "--agent-cli", "claude", "--model", "claude-haiku-5-5"]
+    }
+  }
+}

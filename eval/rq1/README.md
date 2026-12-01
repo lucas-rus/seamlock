@@ -6,14 +6,14 @@ For each task in the selected repositories it does the following:
 
 1. Read the upstream URL and base commit from `setup.sh` and check the base out in a blobless clone.
 2. Create one branch per feature by applying `feature<N>/feature.patch`.
-3. Run `concord analyze --json` over all features of the task. Every pair of features in a task is a CooperBench pair.
+3. Run `seamlock analyze --json` over all features of the task. Every pair of features in a task is a CooperBench pair.
 4. Write one JSON line per pair and print an aggregate summary.
 
 ```bash
 cargo build --release
 git clone https://github.com/cooperbench/CooperBench /tmp/CooperBench
 python3 eval/rq1/run_rq1.py --cooperbench /tmp/CooperBench \
-  --concord target/release/concord --cache /tmp/cb-repos --out rq1.jsonl
+  --seamlock target/release/seamlock --cache /tmp/cb-repos --out rq1.jsonl
 ```
 
 ## Per-pair fields
@@ -30,7 +30,7 @@ python3 eval/rq1/run_rq1.py --cooperbench /tmp/CooperBench \
 
 - These are **gold** patches written to be mergeable by construction, so they are a lower bound on agent behaviour. The same pipeline is applied to agent patches from the baseline runs (M4).
 - `uses` come from the tree-sitter resolver, an over-approximation for common cases. Its precision and recall against an LSP oracle is a separate M1 item.
-- Breaking/compatible is decided syntactically (`concord_core::compat`) and is conservative for decorators and annotations.
+- Breaking/compatible is decided syntactically (`seamlock_core::compat`) and is conservative for decorators and annotations.
 
 ## Results
 

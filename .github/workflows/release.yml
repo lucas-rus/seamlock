@@ -28,13 +28,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Build
-        run: cargo build --release --locked -p concord-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p seamlock-cli --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
-          name="concord-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="seamlock-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/concord" README.md LICENSE* "dist/$name/" 2>/dev/null || cp "target/${{ matrix.target }}/release/concord" "dist/$name/"
+          cp "target/${{ matrix.target }}/release/seamlock" README.md LICENSE* "dist/$name/" 2>/dev/null || cp "target/${{ matrix.target }}/release/seamlock" "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/upload-artifact@v4
@@ -57,24 +57,24 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           b=build/mcpb
           mkdir -p "$b/server/bin"
-          cp packaging/mcpb/concord-launch "$b/server/"
+          cp packaging/mcpb/seamlock-launch "$b/server/"
           for pair in aarch64-apple-darwin:Darwin-arm64 x86_64-apple-darwin:Darwin-x86_64 \
                       x86_64-unknown-linux-gnu:Linux-x86_64 aarch64-unknown-linux-gnu:Linux-aarch64; do
             target="${pair%%:*}"; os_arch="${pair##*:}"
-            name="concord-${GITHUB_REF_NAME}-${target}"
+            name="seamlock-${GITHUB_REF_NAME}-${target}"
             tar -C build -xzf "dist/$name.tar.gz"
-            install -m 755 "build/$name/concord" "$b/server/bin/concord-$os_arch"
+            install -m 755 "build/$name/seamlock" "$b/server/bin/seamlock-$os_arch"
           done
           jq --arg v "$version" '.version = $v' packaging/mcpb/manifest.json > "$b/manifest.json"
-          (cd "$b" && zip -qr -X ../../dist/concord.mcpb .)
-          shasum -a 256 dist/concord.mcpb | cut -d' ' -f1 > dist/concord.mcpb.sha256
+          (cd "$b" && zip -qr -X ../../dist/seamlock.mcpb .)
+          shasum -a 256 dist/seamlock.mcpb | cut -d' ' -f1 > dist/seamlock.mcpb.sha256
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Concord $GITHUB_REF_NAME" \
+            --title "Seamlock $GITHUB_REF_NAME" \
             --generate-notes
 
   registry:
@@ -111,9 +111,9 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern concord.mcpb.sha256
-          sha="$(cat concord.mcpb.sha256)"
-          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/concord.mcpb"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern seamlock.mcpb.sha256
+          sha="$(cat seamlock.mcpb.sha256)"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/seamlock.mcpb"
           jq --arg v "$version" --arg u "$url" --arg s "$sha" \
             '.version = $v | .packages[0].identifier = $u | .packages[0].fileSha256 = $s' server.json > server.tmp
           mv server.tmp server.json

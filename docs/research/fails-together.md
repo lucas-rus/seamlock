@@ -1,6 +1,6 @@
 # Fails-together check: design
 
-Status: design and opt-in implementation, 2026-11-24 (`concord run --fails-together`). Not part of the frozen study build. Background: [literature-review.md](literature-review.md).
+Status: design and opt-in implementation, 2026-11-24 (`seamlock run --fails-together`). Not part of the frozen study build. Background: [literature-review.md](literature-review.md).
 
 ## Problem
 
@@ -22,7 +22,7 @@ The proposal planned a speculative integration step (Alg. 2) to catch it. It was
 
 When an agent passes every other part of the finish gate:
 
-1. **Speculative merge.** Concord builds the merge of the agent's snapshot with every finished peer's branch, in memory (`git merge-tree`). Peers that are still running are left out: their work is not final, and they are checked when they finish (validation is always against committed transactions).
+1. **Speculative merge.** Seamlock builds the merge of the agent's snapshot with every finished peer's branch, in memory (`git merge-tree`). Peers that are still running are left out: their work is not final, and they are checked when they finish (validation is always against committed transactions).
    - If the merge is not textually clean, the check is skipped; region coherence and the integration step handle that case.
 2. **Tests.** It runs the project's test command on the agent's snapshot ("alone") and on the merge ("together"), each in a temporary detached worktree. Nobody's worktree is touched.
 3. **Verdict.** A test fails together if it fails on the merge but not alone.
@@ -33,7 +33,7 @@ When an agent passes every other part of the finish gate:
    - the failing tests and the tail of the output;
    - the finished peers in the merge, with each peer's diff stat (Xia: describe the completed change).
 5. **Cost and liveness.**
-   - The tests run without holding Concord's state lock, so other agents' hooks are not delayed.
+   - The tests run without holding Seamlock's state lock, so other agents' hooks are not delayed.
    - A verdict is cached per (agent snapshot, peer set), so an unchanged retry does not rerun the tests.
    - The block counts toward the gate block limit like any other.
 

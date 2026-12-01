@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run real Claude Code agents on CooperBench feature pairs with `concord run`.
+"""Run real Claude Code agents on CooperBench feature pairs with `seamlock run`.
 
 For each selected pair (repo, task, f1, f2), two agents start from the task's
 base commit, each receiving its feature description (`feature.md`) as the
-prompt. They run in parallel git worktrees, with or without Concord (`--modes`).
+prompt. They run in parallel git worktrees, with or without Seamlock (`--modes`).
 Afterwards their branches are merged, and each feature's hidden tests
 (`tests.patch`) are run, separately, on the merged code. This is CooperBench's success
 criterion.
@@ -14,7 +14,7 @@ Docker containers, and they use Claude Code rather than OpenHands. Agents never
 see the hidden tests.
 
 Usage:
-    python3 eval/coop/run_coop.py --cooperbench PATH --cache DIR --concord target/release/concord \
+    python3 eval/coop/run_coop.py --cooperbench PATH --cache DIR --seamlock target/release/seamlock \
         --pairs pallets_jinja_task:1559:1:2,... --modes off,enforce --out results/
 """
 
@@ -50,7 +50,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cooperbench", required=True, type=Path)
     ap.add_argument("--cache", required=True, type=Path)
-    ap.add_argument("--concord", required=True)
+    ap.add_argument("--seamlock", required=True)
     ap.add_argument("--pairs", required=True, help="comma-separated repo:task:f1:f2")
     ap.add_argument("--modes", default="off,enforce,peer", help="off | observe | enforce | peer (enforce + --peer-merge) | peeronly (peer merge without the contract layer) | regions (enforce + --regions: contracts plus region coherence, no peer merge)")
     ap.add_argument("--model", default="claude-haiku-5-5")
@@ -59,7 +59,7 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    concord = str(Path(args.concord).resolve())
+    seamlock = str(Path(args.seamlock).resolve())
     results = args.out / "results.jsonl"
     # Resume: skip (pair, mode) combinations that already have a result.
     done = set()
@@ -115,7 +115,7 @@ def main() -> int:
             print(f"{spec} [{mode}] ...", file=sys.stderr, flush=True)
             r = subprocess.run(
                 [
-                    concord, "run", "--repo", str(repo), "--base", base, "--tasks", str(tasks_file),
+                    seamlock, "run", "--repo", str(repo), "--base", base, "--tasks", str(tasks_file),
                     "--mode", "enforce" if mode in ("peer", "peeronly", "regions") else mode,
                     *(["--peer-merge"] if mode in ("peer", "peeronly") else []),
                     *(["--no-contracts"] if mode == "peeronly" else []),
@@ -129,7 +129,7 @@ def main() -> int:
             )
             reports = sorted(run_out.glob("*/report.json"))
             if r.returncode != 0 or not reports:
-                print(f"  concord run failed: {r.stderr.strip()[-400:]}", file=sys.stderr)
+                print(f"  seamlock run failed: {r.stderr.strip()[-400:]}", file=sys.stderr)
                 continue
             rep = json.loads(reports[-1].read_text())
             # Provider failure (usage limit, API error before any work): not an

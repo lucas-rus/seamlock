@@ -1,26 +1,26 @@
 # Design
 
-This document summarises the model and protocol implemented in `concord-core` and how they map to the code. The thesis has the full motivation and the formal treatment.
+This document summarises the model and protocol implemented in `seamlock-core` and how they map to the code. The thesis has the full motivation and the formal treatment.
 
 ## Model
 
-- **Symbol** `σ`: a function, method, class or module/class-level variable, identified by its qualified name (`notify.email.send_email`). Code: `concord_core::Symbol`.
-- **Contract** `κ(σ)`: the normalised externally visible shape across all four front-ends (`concord_lang::{python, typescript, rust_lang, go_lang}`).
+- **Symbol** `σ`: a function, method, class or module/class-level variable, identified by its qualified name (`notify.email.send_email`). Code: `seamlock_core::Symbol`.
+- **Contract** `κ(σ)`: the normalised externally visible shape across all four front-ends (`seamlock_lang::{python, typescript, rust_lang, go_lang}`).
   - For functions/methods: decorators/attributes, `async`, receiver, name, type parameters, ordered parameters with annotations and defaults, and the return annotation.
   - For classes/structs/traits/interfaces: attributes/decorators, name, bases, annotated fields (Python dataclasses/Pydantic, TypeScript constructors/interfaces, Rust struct fields, Go structs/interfaces) and constructor signature.
   - For variables/constants/type aliases: name and type annotation.
 - **Body** `β(σ)`: everything else. For classes, only class-level statements count; methods are separate symbols, so a method edit never changes its class.
 - **Canonical digests.** Contracts and bodies are hashed (BLAKE3) over the tree-sitter token stream: leaves joined by single spaces, comments removed, string literals kept verbatim. Formatting and comments therefore never produce a change.
-- **Change classification.** Code: `concord_core::diff_symbols`.
+- **Change classification.** Code: `seamlock_core::diff_symbols`.
   - Contract change: the digests differ, or the symbol was removed, or it was renamed (a removed and an added symbol with an identical body in the same file).
   - Body change: same contract, different body.
   - Added symbol.
-- **Breaking vs. compatible.** Code: `concord_core::compat::classify`. Front-ends also extract a structured **signature**:
+- **Breaking vs. compatible.** Code: `seamlock_core::compat::classify`. Front-ends also extract a structured **signature**:
   - for functions: parameters with kind (positional-only, positional-or-keyword, `*args`, keyword-only, `**kwargs`), annotation and default; return annotation; decorators; `async`;
   - for classes: the constructor, taken from `__init__` without `self`, or synthesised from annotated fields; plus bases.
 
   A contract change is **breaking** if a call site valid against the old signature may be invalid against the new one. Examples: a removed or renamed parameter, a new required parameter, a parameter that became keyword-only, reordered positional parameters, a default removed, a changed annotation or return type, an added or removed decorator, a removed base. Otherwise it is **compatible**: new optional parameters, `*args`/`**kwargs`, relaxed parameter kinds, new bases. Without a signature (e.g. overloads), the rules are conservative and count the change as breaking. Compatible changes still produce informational notices but never close the finish gate. This is similar in spirit to API-breakage checkers such as [Griffe](https://github.com/mkdocstrings/griffe) and [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks), but applied to in-flight agent work and to call sites in other agents' branches.
-- **Uses.** `(τ, σ)` means the declaration or body of `τ` references `σ`: a call, attribute chain, name, import, decorator, base class or annotation. Code: `concord_lang::RepoIndex::resolve`. Resolution order:
+- **Uses.** `(τ, σ)` means the declaration or body of `τ` references `σ`: a call, attribute chain, name, import, decorator, base class or annotation. Code: `seamlock_lang::RepoIndex::resolve`. Resolution order:
   1. `self.x` / `cls.x` resolve to the enclosing class;
   2. import bindings, including `import a.b` chains, aliases, relative imports and `*`;
   3. module-level names;
@@ -44,7 +44,7 @@ Per (agent, symbol) state, with its MESI analogue:
 | `Body` | Modified (body) | changed only σ's body (or added it) | never blocks |
 | `Owner` | Modified/Exclusive | holds the contract lease of σ | other contract edits of σ get `LeaseHeld`; dependents get a heads-up |
 
-These are the operations of `concord_core::Directory`, which is pure and deterministic and does no I/O:
+These are the operations of `seamlock_core::Directory`, which is pure and deterministic and does no I/O:
 
 - `observe_footprint(agent, changes, uses)` (Algorithm 1 in the thesis):
   - It takes the agent's current footprint. Leases on reverted contract changes are released.
@@ -54,7 +54,7 @@ These are the operations of `concord_core::Directory`, which is pure and determi
 - **Duplicate-symbol guard**: the first agent to add a new symbol `σ` (`ChangeKind::Added`) claims `defined_by(σ)` even after finishing; any second agent independently adding `σ` receives `NoticeKind::DuplicateSymbol` and is gated (`Blocker::Contended`) until it renames its helper or removes the duplicate.
 - `negotiate(from, σ, proposal)`: routes a `NoticeKind::Negotiation` proposal directly to the live lease holder or definer of `σ`.
 - `publish(agent, σ)` / `publish_all(agent)` bump `σ`'s version and send **contract-change notices** to every interested agent, with the recipient's own use sites, and mark them `Stale`. Supports immediate or debounced (`--publish-debounce-ms`) publication, flushing immediately on `Bash` test runs or `Stop`.
-- `acknowledge(agent, σ)`: the agent has incorporated the new contract (automatically verified via `check_call` or explicitly via `concord_ack`).
+- `acknowledge(agent, σ)`: the agent has incorporated the new contract (automatically verified via `check_call` or explicitly via `seamlock_ack`).
 - `finish_gate(agent)` lists blockers: stale dependencies (U ∪ W), contended contracts, and duplicate symbol definitions.
 - `release(agent)` drops active edit leases while retaining `defined_by` ownership of newly added symbols.
 
@@ -67,16 +67,16 @@ Then no integrated program contains a call site written against an outdated cont
 
 ## Offline analysis
 
-`concord_core::conflict::analyze` compares branch footprints pairwise and reports these findings:
+`seamlock_core::conflict::analyze` compares branch footprints pairwise and reports these findings:
 
 - `ContractDependency` (with `file_disjoint` when the branches share no file, i.e. invisible to git and to file locks);
 - `FileOverlap` (with the shared symbols; none means a file lock would serialise needlessly);
 - `SameSymbol`;
 - `DuplicateDefinition`.
 
-`concord analyze` builds the footprints from git revisions. `--notices` replays them through the protocol (`concord_cli::simulate`). This is the instrument for RQ1 (where do parallel agents break each other?), applied to CooperBench gold patches.
+`seamlock analyze` builds the footprints from git revisions. `--notices` replays them through the protocol (`seamlock_cli::simulate`). This is the instrument for RQ1 (where do parallel agents break each other?), applied to CooperBench gold patches.
 
-## Live operation & integration (`concord-cli`)
+## Live operation & integration (`seamlock-cli`)
 
 ```text
 agent tool call --(Claude Code hook / OpenCode plugin)--> live::serve (TCP)

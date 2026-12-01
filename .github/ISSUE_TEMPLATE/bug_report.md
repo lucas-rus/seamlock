@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug in Concord CLI, MCP server, or language front-ends
+about: Report a bug in Seamlock CLI, MCP server, or language front-ends
 title: "[bug] "
 labels: bug
 ---
@@ -9,7 +9,7 @@ labels: bug
 A concise description of what went wrong.
 
 ## Reproduction
-- Concord version (`concord --version`):
+- Seamlock version (`seamlock --version`):
 - OS & git version:
 - Language(s) in repository:
 - Command or MCP tool call:

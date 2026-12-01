@@ -6,7 +6,7 @@ For every CooperBench task, this script:
 1. checks out the upstream repository at the task's base commit (blobless clone,
    cached across tasks);
 2. creates one branch per feature by applying `feature<N>/feature.patch`;
-3. runs `concord analyze --json` over all features of the task at once;
+3. runs `seamlock analyze --json` over all features of the task at once;
 4. emits one JSON line per feature pair with textual and symbol-level findings.
 
 It never executes CooperBench's scripts: it only reads `setup.sh` to find the
@@ -14,7 +14,7 @@ repository URL and base commit, and uses `git apply` on the patches.
 
 Usage:
     python3 eval/rq1/run_rq1.py --cooperbench PATH/TO/CooperBench \
-        --concord target/release/concord --cache /tmp/cb-repos \
+        --seamlock target/release/seamlock --cache /tmp/cb-repos \
         --repos pallets_click_task,samuelcolvin_dirty_equals_task \
         --out rq1.jsonl
 """
@@ -42,7 +42,7 @@ PY_REPOS = [
     "samuelcolvin_dirty_equals_task",
 ]
 
-GIT_ID = ["-c", "user.name=concord-rq1", "-c", "user.email=rq1@localhost"]
+GIT_ID = ["-c", "user.name=seamlock-rq1", "-c", "user.email=rq1@localhost"]
 
 
 def git(args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
@@ -194,7 +194,7 @@ def summarize(rows: list[dict], gold: dict[tuple, bool]) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cooperbench", required=True, type=Path)
-    ap.add_argument("--concord", default="target/release/concord")
+    ap.add_argument("--seamlock", default="target/release/seamlock")
     ap.add_argument("--cache", required=True, type=Path)
     ap.add_argument("--repos", default=",".join(PY_REPOS))
     ap.add_argument("--out", required=True, type=Path)
@@ -208,7 +208,7 @@ def main() -> int:
         if not r.get("error")
     }
     args.cache.mkdir(parents=True, exist_ok=True)
-    concord = str(Path(args.concord).resolve())
+    seamlock = str(Path(args.seamlock).resolve())
 
     all_rows: list[dict] = []
     with args.out.open("w") as out:
@@ -228,12 +228,12 @@ def main() -> int:
                 if len(names) < 2:
                     continue
                 r = subprocess.run(
-                    [concord, "analyze", "--repo", str(repo), "--base", base, *names, "--json"],
+                    [seamlock, "analyze", "--repo", str(repo), "--base", base, *names, "--json"],
                     capture_output=True,
                     text=True,
                 )
                 if r.returncode != 0:
-                    print(f"  concord failed: {r.stderr.strip()[:300]}", file=sys.stderr)
+                    print(f"  seamlock failed: {r.stderr.strip()[:300]}", file=sys.stderr)
                     continue
                 analysis = json.loads(r.stdout)["analysis"]
                 for w in analysis.get("parse_warnings", []):

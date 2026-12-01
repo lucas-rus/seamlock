@@ -7,18 +7,18 @@ Versions were verified on crates.io, PyPI, npm and GitHub on 2026-11-18. Pin exa
 | Concern | Choice | Version | Why / how |
 |---|---|---|---|
 | Core language | **Rust** (edition 2024) | MSRV 1.90 | ADR-0001 |
-| Parsing, contracts, bodies | `tree-sitter` + `tree-sitter-python` | 0.27.2 / 0.25.0 | Stable API, incremental, multi-language (TypeScript later via `tree-sitter-typescript` 0.23.2). The bundled `tags.scm` has no qualified names or parameters, so Concord walks the syntax tree itself. |
+| Parsing, contracts, bodies | `tree-sitter` + `tree-sitter-python` | 0.27.2 / 0.25.0 | Stable API, incremental, multi-language (TypeScript later via `tree-sitter-typescript` 0.23.2). The bundled `tags.scm` has no qualified names or parameters, so Seamlock walks the syntax tree itself. |
 | Precise references, type-checking | **ty** (`ty server` over LSP, `ty check`) | 0.0.x (beta, pin) | ADR-0002. LSP `references`, `callHierarchy/incomingCalls`, diagnostics. Fallbacks: basedpyright 1.40.x, pyrefly 1.4.x (stable). |
 | LSP client | `async-lsp` + `lsp-types` | 0.2.4 / 0.97 | Drive ty/basedpyright as subprocesses. |
 | Git | `git` CLI (≥ 2.38) now, **gitoxide** `gix` later | gix 0.90 (`merge`, `status`, `blob-diff`) | `git merge-tree --write-tree` is the reference behaviour. `gix::Repository::merge_trees` gives in-memory merges without subprocesses. Dirty worktrees are snapshotted with a temporary `GIT_INDEX_FILE`. |
 | Structured merge | **Mergiraf** as a subprocess / git merge driver only | 0.20 | GPL-3.0 and not a library, so it stays out of process. |
 | Daemon | `tokio` + an HTTP endpoint for hooks | tokio 1.54 | ADR-0003 |
 | Event log / state | SQLite via `rusqlite` | 0.43 | Every observation and notice is logged, so runs can be replayed and analysed for the thesis. |
-| Agent tool server | MCP via `rmcp` (stdio) | **=3.11.0** (pin; majors churned in 2026) | `concord_status`, `concord_negotiate`, `concord_ack`. |
+| Agent tool server | MCP via `rmcp` (stdio) | **=3.11.0** (pin; majors churned in 2026) | `seamlock_status`, `seamlock_negotiate`, `seamlock_ack`. |
 | Dashboard | `ratatui` TUI (agent × symbol coherence matrix) | 0.30 | For the demo and debugging. |
 | Hashing | `blake3` | 1.8 | Contract/body digests. |
 | CLI | `clap` 4 | 4.6 | |
-| Evaluation harness | Python ≥ 3.12 with `uv` | – | CooperBench is Python. Concord registers as an external CooperBench agent adapter (ADR-0003). |
+| Evaluation harness | Python ≥ 3.12 with `uv` | – | CooperBench is Python. Seamlock registers as an external CooperBench agent adapter (ADR-0003). |
 
 ## ADR-0001: Rust (not C++, not Python) for the core
 
@@ -33,7 +33,7 @@ Versions were verified on crates.io, PyPI, npm and GitHub on 2026-11-18. Pin exa
   - `rmcp` (the official MCP SDK);
   - tokio, ratatui and rusqlite.
   - The closest prior art is also Rust: Clash (gix + notify), Grove (gix + tree-sitter) and Mergiraf.
-- **Safety and concurrency.** The daemon is a concurrent state machine shared by many agents, and Rust rules out data races at compile time. The protocol core (`concord-core`) is pure and deterministic, so it can be tested exhaustively and later model-checked.
+- **Safety and concurrency.** The daemon is a concurrent state machine shared by many agents, and Rust rules out data races at compile time. The protocol core (`seamlock-core`) is pure and deterministic, so it can be tested exhaustively and later model-checked.
 - **Distribution.** A single static binary installs with `cargo install`, so it can be dropped into agent containers.
 - **Hook latency.** A `command` hook spawns a process on every tool call. Rust starts in milliseconds; Python adds interpreter start-up to every call.
 
@@ -68,7 +68,7 @@ Python stays for the evaluation, where CooperBench and the data analysis already
 
 ## ADR-0003: host daemon with HTTP hooks (fits CooperBench's one-container-per-agent model)
 
-**Decision:** Concord runs as a host daemon. Agents report tool events through Claude Code hooks:
+**Decision:** Seamlock runs as a host daemon. Agents report tool events through Claude Code hooks:
 - `http` hooks to `host.docker.internal` when agents run in containers;
 - `command` hooks locally.
 
@@ -85,4 +85,4 @@ The daemon replies with notices through `hookSpecificOutput.additionalContext` a
 
 ## Licensing
 
-Concord is MIT OR Apache-2.0. Dependencies must be permissive. GPL tools (Mergiraf, the Serena application) may only be invoked as separate programs.
+Seamlock is MIT OR Apache-2.0. Dependencies must be permissive. GPL tools (Mergiraf, the Serena application) may only be invoked as separate programs.

@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.lucas-rus/concord",
-  "title": "Concord",
-  "description": "Run a team of parallel AI coding agents on your repository, coordinated by Concord",
+  "name": "io.github.lucas-rus/seamlock",
+  "title": "Seamlock",
+  "description": "Run a team of parallel AI coding agents on your repository, coordinated by Seamlock",
   "repository": {
-    "url": "https://github.com/lucas-rus/concord",
+    "url": "https://github.com/lucas-rus/seamlock",
     "source": "github"
   },
   "version": "0.0.0",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/lucas-rus/concord/releases/download/v0.0.0/concord.mcpb",
+      "identifier": "https://github.com/lucas-rus/seamlock/releases/download/v0.0.0/seamlock.mcpb",
       "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "transport": {
         "type": "stdio"

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Have a team of three parallel agents build the `conta` project (examples/conta)
-from its scaffold through three milestones, with or without Concord.
+from its scaffold through three milestones, with or without Seamlock.
 
 Per run:
 - a fresh git repository is created from `examples/conta/scaffold`;
 - for each milestone, the three tasks in `examples/conta/milestones/mN.json`
-  run in parallel through `concord run`;
+  run in parallel through `seamlock run`;
 - the integrated result (the integration branch, including any partial merge)
   becomes the base of the next milestone, as in a real team;
 - after each milestone, the hidden acceptance tests of that milestone
@@ -15,7 +15,7 @@ Per run:
 Modes (as in eval/coop): off | enforce | peeronly | peer.
 
 Usage:
-    python3 eval/project/run_project.py --concord target/release/concord --modes off,enforce \
+    python3 eval/project/run_project.py --seamlock target/release/seamlock --modes off,enforce \
         --runs 3 --python /path/to/venv/bin/python --out DIR
 """
 
@@ -43,7 +43,7 @@ PROJECTS = {
         [(ROOT / "examples" / "conta" / "v2" / "tasks.json", HIDDEN / "test_v2.py")],
     ),
 }
-GIT_ID = ["-c", "user.name=concord-eval", "-c", "user.email=concord-eval@localhost"]
+GIT_ID = ["-c", "user.name=seamlock-eval", "-c", "user.email=seamlock-eval@localhost"]
 
 
 def git(args: list[str], cwd: Path) -> str:
@@ -68,7 +68,7 @@ def counts(tail: str) -> tuple[int, int]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--concord", required=True)
+    ap.add_argument("--seamlock", required=True)
     ap.add_argument("--modes", default="off,enforce,peeronly,peer")
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--first-run", type=int, default=1)
@@ -79,7 +79,7 @@ def main() -> int:
     ap.add_argument("--budget-usd", default="0.75")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
-    concord = str(Path(args.concord).resolve())
+    seamlock = str(Path(args.seamlock).resolve())
     args.out.mkdir(parents=True, exist_ok=True)
     results = args.out / "results.jsonl"
 
@@ -120,7 +120,7 @@ def main() -> int:
                 print(f"run{run} [{mode}] milestone {m} ...", file=sys.stderr, flush=True)
                 r = subprocess.run(
                     [
-                        concord, "run", "--repo", str(repo), "--base", base, "--tasks", str(tasks_file),
+                        seamlock, "run", "--repo", str(repo), "--base", base, "--tasks", str(tasks_file),
                         *mode_flags(mode), "--agent-cli", args.agent_cli, "--model", args.model,
                         "--budget-usd", args.budget_usd,
                         "--test-cmd", hidden, "--allow", f"Bash({tester} *)", "--allow", f"Bash({tester})",
@@ -131,7 +131,7 @@ def main() -> int:
                 )
                 reports = sorted(out.glob("*/report.json"))
                 if r.returncode != 0 or not reports:
-                    print(f"  concord run failed: {r.stderr.strip()[-600:]}", file=sys.stderr)
+                    print(f"  seamlock run failed: {r.stderr.strip()[-600:]}", file=sys.stderr)
                     break
                 rep = json.loads(reports[-1].read_text())
                 passed, failed = counts(rep["integration"]["tests_output_tail"])
@@ -169,7 +169,7 @@ def main() -> int:
                 with results.open("a") as fh:
                     fh.write(json.dumps(row) + "\n")
                 # Carry the integrated state forward.
-                base = git(["rev-parse", f"concord/{rep['run_id']}/integration"], repo)
+                base = git(["rev-parse", f"seamlock/{rep['run_id']}/integration"], repo)
     return 0
 
 

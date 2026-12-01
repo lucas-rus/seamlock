@@ -1,17 +1,20 @@
 # Changelog
 
-All notable changes to **Concord** are documented in this file.
+All notable changes to **Seamlock** are documented in this file.
+
+## [0.3.0] - 2026-12-01
+- **Renamed from Concord to Seamlock.** Updated the CLI binary (`seamlock`), Cargo crates (`seamlock-core`, `seamlock-git`, `seamlock-lang`, `seamlock-cli`), MCP tool names (`seamlock_*`), environment variables (`SEAMLOCK_*`), GitHub Action, plugin packaging, and Homebrew formula (`seamlock`).
 
 ## [0.2.4] - 2026-12-01
 - **The lean gate sends an agent back only for failures it caused.** A failing acceptance check whose failing tests all failed on the base commit too (a teammate's feature not built yet) no longer costs a turn; the repair pass after integration reruns every check with everyone's code. Measured on four DeepSeek runs of 12-agent CommonMark: such turns cost 3.6–13.5M tokens per run and reduced the agent's failures only 5 times out of 35.
 - **A check's leftover processes can no longer stall a run.** When a check's shell exits (or times out), every process it started is stopped, and reading its output has a deadline. Before, a script whose child kept running (here `npm exec next typegen`) held the output open and the gate waited for it for 40 minutes, past the check timeout.
 - **Scratch checkouts get a real `node_modules`** (a copy-on-write clone on macOS, hard links on Linux: no extra space) instead of a symlink, which Next.js refuses or hangs on. Virtual environments stay links.
-- **Union merges on older git:** `git merge-file --diff-algorithm` needs git 2.44 or later. On older git (Ubuntu 24.04 ships 2.43) every union merge used to fail silently, falling back to conflict markers; Concord now checks once, warns at the start of a run, and merges with git's default alignment. A usage error from git is no longer mistaken for a clean merge.
+- **Union merges on older git:** `git merge-file --diff-algorithm` needs git 2.44 or later. On older git (Ubuntu 24.04 ships 2.43) every union merge used to fail silently, falling back to conflict markers; Seamlock now checks once, warns at the start of a run, and merges with git's default alignment. A usage error from git is no longer mistaken for a clean merge.
 - **TAP test output** (`node --test`, `tap`, `prove`) is understood: failing tests are named (`not ok N - name`; TODO and SKIP are not failures).
 
 ## [0.2.3] - 2026-12-01
 - **Waiting for a teammate costs nothing.** An OpenCode agent that may only finish after a teammate still working on code it depends on is held without a turn until the teammate finishes (up to 45 min), instead of being handed a turn every `--max-wait-secs` with nothing to do. In a 12-agent DeepSeek run, such turns cost about 23M tokens (agents spent 40–60 steps "waiting"). Waits never count toward the gate's block limit under this mode, so a long wait never ends in an agent being let through uncoordinated.
-- **Agents don't merge each other's branches.** The coordination note tells agents never to merge, cherry-pick, rebase onto or check out a teammate's branch; if one does, Concord notices the command and explains why to undo it. In the same run one agent merged finished teammates' branches by hand and spent about 18M tokens on the duplicate definitions it created.
+- **Agents don't merge each other's branches.** The coordination note tells agents never to merge, cherry-pick, rebase onto or check out a teammate's branch; if one does, Seamlock notices the command and explains why to undo it. In the same run one agent merged finished teammates' branches by hand and spent about 18M tokens on the duplicate definitions it created.
 
 ## [0.2.2] - 2026-11-30
 - **No false contract holds from method calls on a name that shadows an import.** A call like `read.push(x)`, on a local list named like an imported function `read`, was checked against `read`'s signature ("missing required argument") and held the agent; a call now counts as a call of a symbol only when the symbol covers the whole call chain. Applies to every language front-end.
@@ -26,7 +29,7 @@ All notable changes to **Concord** are documented in this file.
 - **Progress rule for contract conformance:** an agent held again with exactly the same contracts and problems after a turn is not held a third time; the contracts are accepted with a `contract_unresolved` warning and the merged code is checked by the finished-peer check and the repair pass. `non_conforming` events now record the problems.
 - **Network outages no longer use up resume attempts:** when a turn ends because the provider's host cannot be resolved, the runner waits for the network to return (polling every 5 s, up to 30 min) without counting the attempt.
 - Opt-in, off by default: `--fresh-repairs` (repair turns start a fresh session) and `--gate-variant` (experimental gate turn variants).
-- Benchmark (12-agent CommonMark, n = 3 each): efficient Concord (`--regions --trim-outputs`) passed 652/652 with 0 conflicts in every run, in 20.6 min against 35.5 min for an AI integrator agent, with 36% fewer coordination tokens and 14% lower list-price cost.
+- Benchmark (12-agent CommonMark, n = 3 each): efficient Seamlock (`--regions --trim-outputs`) passed 652/652 with 0 conflicts in every run, in 20.6 min against 35.5 min for an AI integrator agent, with 36% fewer coordination tokens and 14% lower list-price cost.
 
 ## [0.2.0] - 2026-11-28
 - **Lean gate is the default** in enforce mode (`--no-lean` turns it off; `--lean` is still accepted). A hand-off whose merge breaks none of the agent's acceptance-check tests (run before and after the merge) needs no agent turn; the check sends an agent back at most once; the repair pass after integration covers the rest.
@@ -34,30 +37,30 @@ All notable changes to **Concord** are documented in this file.
 - **Conflicting region hand-offs leave git's conflict markers** in the agent's worktree and hold it until they are resolved (as peer merge does), instead of asking it to reconcile with a version it cannot see.
 - **Repair pass after integration** re-evaluates every ticket's check each round and resumes every still-failing ticket at once (was: the first four of the initial list).
 - **Agents that exit without finishing are never waited for**; OpenCode agents get enough turns for every block the gate may give.
-- **Bounded checks**: acceptance checks and test commands run with a timeout in their own process group (`CONCORD_CHECK_TIMEOUT_SECS`, default 120 s), so a hanging test cannot stall a run.
-- **`concord watch`**: each agent's latest action from its own stream, a Claude Code–style terminal view sized to the terminal with start, now and elapsed time, `--web` for a browser view with a live coordination graph, and following the newest run under a parent directory.
+- **Bounded checks**: acceptance checks and test commands run with a timeout in their own process group (`SEAMLOCK_CHECK_TIMEOUT_SECS`, default 120 s), so a hanging test cannot stall a run.
+- **`seamlock watch`**: each agent's latest action from its own stream, a Claude Code–style terminal view sized to the terminal with start, now and elapsed time, `--web` for a browser view with a live coordination graph, and following the newest run under a parent directory.
 
 ## [0.1.7] - 2026-11-25
-- `concord setup --client antigravity` registers the MCP server in Antigravity's global `~/.gemini/config/mcp_config.json`; `auto` detects an Antigravity installation.
+- `seamlock setup --client antigravity` registers the MCP server in Antigravity's global `~/.gemini/config/mcp_config.json`; `auto` detects an Antigravity installation.
 
 ## [0.1.6] - 2026-11-25
 - **C / C++ front-end** (`tree-sitter-cpp`): `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx` with header prototypes, namespaces, class/out-of-line methods, `#include` bindings, and call-conformance checks.
 - **Cross-language HTTP route contracts**: links FastAPI/Flask, Express/Hono/Fastify, and Next.js App Router handlers (`http.<METHOD>.<path>`) directly to frontend `fetch()` and `axios` calls.
-- **Multi-wave milestone runner**: `concord run --milestones waves.json` chains parallel agent waves automatically.
-- **Tier-2 type-check merge gate**: `concord merge --type-check` and `concord_smart_merge` (`type_check: true`).
-- **Authenticated container daemon IPC**: `serve_with_auth` + `CONCORD_AUTH_TOKEN`.
+- **Multi-wave milestone runner**: `seamlock run --milestones waves.json` chains parallel agent waves automatically.
+- **Tier-2 type-check merge gate**: `seamlock merge --type-check` and `seamlock_smart_merge` (`type_check: true`).
+- **Authenticated container daemon IPC**: `serve_with_auth` + `SEAMLOCK_AUTH_TOKEN`.
 - **Formal protocol verification**: bounded exhaustive BFS model checker verifying Lease Exclusivity, Soundness, Duplicate-Symbol Safety, and Deadlock-Freedom.
 
 ## [0.1.5] — 2026-11-25
-- Added one-command `concord setup` auto-configurator for OpenCode, Claude Code, and Cursor, plus `install.sh --setup`.
+- Added one-command `seamlock setup` auto-configurator for OpenCode, Claude Code, and Cursor, plus `install.sh --setup`.
 - Fixed single-line SQL `CREATE TABLE (...)` inline column extraction.
 
 ## [0.1.4] — 2026-11-25
 - Added **Schema & API contracts** (SQL DDL, Prisma, Protobuf, OpenAPI/Swagger).
-- Added conflict-aware task partitioner (`concord plan` CLI + `concord_plan` 12th MCP tool).
-- Added `concord typecheck` auto-detecting `tsc`, `ty`/`basedpyright`/`pyright`, `cargo check`, and `go vet`.
+- Added conflict-aware task partitioner (`seamlock plan` CLI + `seamlock_plan` 12th MCP tool).
+- Added `seamlock typecheck` auto-detecting `tsc`, `ty`/`basedpyright`/`pyright`, `cargo check`, and `go vet`.
 - Added reusable GitHub Cross-PR CI Action (`action.yml`).
 
 ## [0.1.3] — 2026-11-25
-- Added Rust & Go front-ends, TypeScript `@/` & `~/` root path-alias resolution, zero-config `--test-cmd` fallback, SASE Merge-Readiness Packs (`concord mrp`), `concord worktrees`, `concord merge`, and 11-tool MCP server.
-- Achieved **652/652 (100.0%)** on 12-agent Python CommonMark and **48/48 (100.0%)** on a private 6-agent TypeScript dispatch app (and `Orchestrator + Concord`).
+- Added Rust & Go front-ends, TypeScript `@/` & `~/` root path-alias resolution, zero-config `--test-cmd` fallback, SASE Merge-Readiness Packs (`seamlock mrp`), `seamlock worktrees`, `seamlock merge`, and 11-tool MCP server.
+- Achieved **652/652 (100.0%)** on 12-agent Python CommonMark and **48/48 (100.0%)** on a private 6-agent TypeScript dispatch app (and `Orchestrator + Seamlock`).

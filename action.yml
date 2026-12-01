@@ -1,4 +1,4 @@
-name: "Concord Cross-PR Coherence Check"
+name: "Seamlock Cross-PR Coherence Check"
 description: "Analyse concurrent open pull requests for cross-file contract breaks, duplicate symbols, and smart-merge readiness."
 inputs:
   base:
@@ -12,9 +12,9 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Install Concord
+    - name: Install Seamlock
       shell: bash
-      run: curl -fsSL https://raw.githubusercontent.com/lucas-rus/concord/main/install.sh | sh
+      run: curl -fsSL https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.sh | sh
     - name: Analyse open PRs
       shell: bash
       env:
@@ -32,7 +32,7 @@ runs:
           REFS+=("${ref#origin/}")
         done
         if [ "${#REFS[@]}" -ge 2 ]; then
-          concord analyze --base "origin/$BASE_BRANCH" "${REFS[@]}" --notices
+          seamlock analyze --base "origin/$BASE_BRANCH" "${REFS[@]}" --notices
         else
           echo "Fewer than 2 open PRs targeting $BASE_BRANCH; nothing to cross-check."
         fi

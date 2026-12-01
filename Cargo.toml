@@ -3,17 +3,17 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/lucas-rus/concord"
+repository = "https://github.com/lucas-rus/seamlock"
 authors = ["Lucas-Michael Rus-Gheorghiu"]
 
 [workspace.dependencies]
-concord-core = { path = "crates/concord-core" }
-concord-lang = { path = "crates/concord-lang" }
-concord-git = { path = "crates/concord-git" }
+seamlock-core = { path = "crates/seamlock-core" }
+seamlock-lang = { path = "crates/seamlock-lang" }
+seamlock-git = { path = "crates/seamlock-git" }
 
 tree-sitter = "0.27"
 tree-sitter-python = "0.25"

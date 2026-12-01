@@ -1,25 +1,25 @@
-# Literature review: what the bibliography says about improving Concord
+# Literature review: what the bibliography says about improving Seamlock
 
-This file records what the papers in [`../bibliography/references.txt`](../bibliography/references.txt) say about Concord's design: mechanisms, numbers, and baselines. It is the working memory of the project. Read it before designing or changing a mechanism, a baseline or an experiment.
+This file records what the papers in [`../bibliography/references.txt`](../bibliography/references.txt) say about Seamlock's design: mechanisms, numbers, and baselines. It is the working memory of the project. Read it before designing or changing a mechanism, a baseline or an experiment.
 
 Reviewed on 2026-11-23: all sections (1–7, 42 sources). Numbers come from the full texts unless marked *(abstract only)*.
 
-## 0. Concord against its own proposal (audit, 2026-11-23)
+## 0. Seamlock against its own proposal (audit, 2026-11-23)
 
 The thesis proposal ([`thesis-proposal/cap3.tex`](../../../thesis-proposal/cap3.tex)) designs four layers. What is implemented:
 
 | Proposal component | Status |
 |---|---|
-| Observed footprints, tree-sitter symbol graph, contract/body split | implemented (`concord-lang`, `concord-core/change.rs`) |
-| Coherence directory: leases, heads-up, LeaseHeld, read misses, stale state, notices with call sites | implemented (`concord-core/coherence.rs`) |
-| Finish gate | implemented (`concord-cli/live.rs`) |
+| Observed footprints, tree-sitter symbol graph, contract/body split | implemented (`seamlock-lang`, `seamlock-core/change.rs`) |
+| Coherence directory: leases, heads-up, LeaseHeld, read misses, stale state, notices with call sites | implemented (`seamlock-core/coherence.rs`) |
+| Finish gate | implemented (`seamlock-cli/live.rs`) |
 | Producer-first integration order | implemented (`run.rs::merge_order`) |
 | Peer merge at the finish gate (not in the proposal; added in development) | implemented (`live.rs`) |
 | **Speculative integration while agents work** (Alg. 2: background `merge-tree` of all worktrees, TextualConflict notice to both agents) | **missing** |
 | Type check of the speculative merge, affected tests, "fails together" notices | **missing** |
 | B state: same-symbol body overlap checked by structured merge | **missing** |
 | Mergiraf at integration; residual conflicts routed back to the agent | **missing** |
-| Publish debounce; `concord_negotiate`; batch-and-bisect merge queue | **missing** |
+| Publish debounce; `seamlock_negotiate`; batch-and-bisect merge queue | **missing** |
 
 The proposal itself says that the protocol "does not see behavioural interference or textual overlap inside the same function", and gives this job to speculative integration. In the measurements, contracts-only failed on CooperBench because of exactly that: 29 of 32 runs ended in a textual merge conflict at integration. **What we measured as "contracts-only" lacked its own safety net.**
 
@@ -40,7 +40,7 @@ Re-merged with **Mergiraf 0.20** (syntax-aware merge): **3/29** became clean. Fi
 ## 2. Problem papers (section 1)
 
 - **AgenticFlict** (Ogenrwot & Businge): 27.67% of 107,026 agent PRs conflict, 4.36 files and 11.36 regions per conflicting PR. The conflict rate grows with churn: about 9.9% at 2 changed lines, about 30% at 25 lines.
-  - Accioly et al. (cited there): conflicts concentrate inside shared method bodies, which is exactly Concord's free class of body edits.
+  - Accioly et al. (cited there): conflicts concentrate inside shared method bodies, which is exactly Seamlock's free class of body edits.
 - **Agent PRs** (Xu et al., v2 title "...Merge Conflict Rates"):
   - same-agent pairs conflict 19.8%, cross-agent pairs 41.7%;
   - conflict types: 57.6% content, 26.8% modify/delete, 15.1% add/add. About 42% are structural (file existence), so **contracts should also cover file creation and deletion**.
@@ -59,7 +59,7 @@ Re-merged with **Mergiraf 0.20** (syntax-aware merge): **3/29** became clean. Fi
   - Scaling: 68.6%, 46.5% and 30.0% success with 2, 3 and 4 agents. Retention (cooperative vs solo performance) 0.59.
 - **Passes Alone, Fails Together** (Xia et al.): an oracle message of about 130 tokens describing the completed change recovers 82% (real-derived tasks) to 98% (synthetic) of interference.
   - Agents told about a required-argument change sometimes **edit the definition itself and create a textual conflict**. Notices must say "adapt your call sites; do not edit the definition".
-  - Recovery from messages sent during the work is untested; Concord can be the first to measure it.
+  - Recovery from messages sent during the work is untested; Seamlock can be the first to measure it.
   - Method: Δblind on a common test set; discard agent test edits; count a pair only if each patch passes alone.
 - **SE 3.0** (Hassan et al.): its Merge-Readiness Pack is the conceptual twin of the finish gate.
 - **SWE-agent:** a guardrail at edit time (reject edits that fail lint, with concise feedback) is worth 3.0 points. **Feedback belongs in the edit tool's result.**
@@ -94,7 +94,7 @@ Re-merged with **Mergiraf 0.20** (syntax-aware merge): **3/29** became clean. Fi
 - A fair LLM-coordinator baseline must report both success **and** how much work it serialised (Claim Plane's "always serial" arm).
 - Design: a plan in MetaGPT style (file and region ownership, exact shared signatures, insertion points, shared defaults), filled into the plan slot, then parallel agents. Same model; count the coordinator's tokens.
 
-## 5. Ideas for Concord's contracts layer, with evidence
+## 5. Ideas for Seamlock's contracts layer, with evidence
 
 1. **Implement the proposal's speculative integration** (Crystal, Palantir, WeCode; proposal Alg. 2): snapshot the live worktrees, `merge-tree` them pairwise during the work, and send a TextualConflict notice with the peer's hunk to both agents.
 2. **Region coherence (the B state made real):** observed region leases on body edits. Use the enclosing symbol or a virtual atom (ATM), with a one-line margin, held until the holder is integrated (Token Coherence: no TTL). On overlap, **one-way ordering by rank** (CoAgent): the higher-ranked agent builds on the holder's hunk or moves its code elsewhere. Feedback goes in the edit tool's result (SWE-agent, AgentRoom).
@@ -109,7 +109,7 @@ Re-merged with **Mergiraf 0.20** (syntax-aware merge): **3/29** became clean. Fi
 
 Sources: clash @2ac931c, grove @0fce00c, mergiraf @0151074, gastown @94cc822, aura @8ced4ea, vibe-kanban @3f095f0, CooperBench @63b9d44, and the agent-teams and hooks docs (read 2026-11-23).
 
-- **`git merge-tree --write-tree` runs custom merge drivers** that are configured in `.git/config` plus `.git/info/attributes` (tested with git 2.48). So a structured driver plugs into Concord's `Repo::merge_tree` and `merge_keep_conflicts` without any code change. Use `.git/info/attributes`, not `.gitattributes`, so the setting does not show up in agents' diffs.
+- **`git merge-tree --write-tree` runs custom merge drivers** that are configured in `.git/config` plus `.git/info/attributes` (tested with git 2.48). So a structured driver plugs into Seamlock's `Repo::merge_tree` and `merge_keep_conflicts` without any code change. Use `.git/info/attributes`, not `.gitattributes`, so the setting does not show up in agents' diffs.
 - **Clash:** an in-memory merge of **committed HEADs only**; uncommitted work counts only as a file-level "active changes" flag. A PreToolUse hook returns `ask`, which a headless run turns into a deny, so Clash works as a file lock on any file a peer touched.
 - **Grove:** includes dirty work. It has five layers (file, hunk within 5 lines, symbol, schema, dependency) and a 500 ms watcher. Two bugs:
   - the hunk layer compares **new-side** line numbers across branches, which are not comparable; base coordinates are needed;
@@ -135,7 +135,7 @@ Sources: clash @2ac931c, grove @0fce00c, mergiraf @0151074, gastown @94cc822, au
   - a lead plus members, a task list, a PLAN.md with disjoint regions;
   - the lead applies the members' patches and resolves the conflicts;
   - headless `claude --print`, with ablation flags (`--team-no-task-list` and others).
-  - The lead integrates, so the fair comparison is Concord with peer merge. For concord-bench (OpenCode, Big Pickle) we build the equivalent condition ourselves.
+  - The lead integrates, so the fair comparison is Seamlock with peer merge. For seamlock-bench (OpenCode, Big Pickle) we build the equivalent condition ourselves.
 - **Other ideas:**
   - `asyncRewake` hooks: wake an agent with a warning between tool calls;
   - insertion-point arbitration for appends (end of module, class or list): the later agent takes a different anchor;
@@ -155,7 +155,7 @@ Full texts were read unless noted. WeCode: abstract only. Apel FSE'11: abstract 
   - with it, users found 31/39 indirect conflicts vs 5/39 without, and 12/14 direct conflicts vs 7/14; p<.05;
   - some notifications were ignored, so **advice needs a gate behind it**;
   - users' strategies (placeholders, soft locks via chat) are the informal versions of contract notices and region leases;
-  - **Concord has Palantír's indirect channel (contracts) but not the direct one**, and that missing channel is where 29 of 32 failures came from.
+  - **Seamlock has Palantír's indirect channel (contracts) but not the direct one**, and that missing channel is where 29 of 32 failures came from.
 - **WeCode** (abstract only):
   - continuously merges uncommitted and committed changes, then compiles and tests them;
   - reports only conflicts it has actually found (less noise than plain awareness);
@@ -169,7 +169,7 @@ Full texts were read unless noted. WeCode: abstract only. Apel FSE'11: abstract 
 - **SAM** (Da Silva et al.):
   - semantic interference = a test that passes on Left and fails on Base and on Merge;
   - found 9 of 29 conflicts, with 3 false positives;
-  - for Concord: run each agent's own new tests on the speculative merge to get "fails together" notices; this is the next step once textual conflicts are fixed.
+  - for Seamlock: run each agent's own new tests on the speculative merge to get "fails together" notices; this is the next step once textual conflicts are fixed.
 - **Optimistic concurrency control** (Kung & Robinson):
   - worktree = read phase, finish gate = validation, integration = write phase;
   - **the gate checks read-set staleness only and is missing the write-write check (condition 3)**: write-set validation means a dry-run merge against finished peers must be clean;
@@ -182,8 +182,8 @@ Full texts were read unless noted. WeCode: abstract only. Apel FSE'11: abstract 
 - **MESI** (Papamarcos & Patel):
   - every write needs exclusive ownership, and there is no Shared-Modified state;
   - exclusivity costs nothing when a line is not shared;
-  - **Concord's "Body never blocks" state is the departure from MESI that allows textual conflicts**;
-  - in Concord terms, a write miss on a modified region becomes one of: deny and redirect, hand over the holder's hunk text, or wait;
+  - **Seamlock's "Body never blocks" state is the departure from MESI that allows textual conflicts**;
+  - in Seamlock terms, a write miss on a modified region becomes one of: deny and redirect, hand over the holder's hunk text, or wait;
   - regions must be tracked in base coordinates and re-anchored (the bug in Grove).
 - **CRDTs** (Shapiro et al.):
   - a classifier for code constructs: top-level definitions, class members, imports, `__all__`, and keyed entries are **OR-Sets** (merge by union in a deterministic order);

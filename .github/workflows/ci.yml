@@ -31,4 +31,4 @@ jobs:
       - name: Running example
         run: |
           examples/running-example/setup.sh "$RUNNER_TEMP/demo"
-          cargo run -q -p concord-cli -- analyze --repo "$RUNNER_TEMP/demo" --base main agent-a agent-b agent-c --notices
+          cargo run -q -p seamlock-cli -- analyze --repo "$RUNNER_TEMP/demo" --base main agent-a agent-b agent-c --notices

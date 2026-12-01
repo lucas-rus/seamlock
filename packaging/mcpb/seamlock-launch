@@ -1,0 +1,5 @@
+#!/bin/sh
+# Pick the Seamlock binary for this machine (MCPB platform overrides cannot
+# distinguish CPU architectures).
+dir="$(cd "$(dirname "$0")" && pwd)"
+exec "$dir/bin/seamlock-$(uname -s)-$(uname -m)" "$@"

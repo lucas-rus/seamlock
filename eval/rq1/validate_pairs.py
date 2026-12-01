@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Do Concord's breaking-coupling flags predict "passes alone, fails together"?
+"""Do Seamlock's breaking-coupling flags predict "passes alone, fails together"?
 
 For every CooperBench gold pair that merges cleanly (from rq1 JSONL), this script:
 
@@ -7,7 +7,7 @@ For every CooperBench gold pair that merges cleanly (from rq1 JSONL), this scrip
 2. runs each feature's own tests (`tests.patch`) on its branch (passes alone?);
 3. merges the two branches, applies both tests patches, and runs both test sets
    (fails together?);
-4. reports interference against Concord's `breaking_deps` flag.
+4. reports interference against Seamlock's `breaking_deps` flag.
 
 It needs a Python environment per repository; it creates one with `uv` in the
 cache directory (`--python` selects the interpreter version).

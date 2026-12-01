@@ -1,5 +1,5 @@
 /target
 .DS_Store
-.concord/
+.seamlock/
 __pycache__/
 .venv/

@@ -1,7 +1,7 @@
 # RQ1 results: CooperBench gold patches (pilot, 2026-11-18)
 
 - **Data:** all 560 feature pairs of the 9 Python repositories of CooperBench. That is 560 of 652 pairs; the Go/TypeScript/Rust pairs are pending language support.
-- **Versions:** CooperBench commit `63b9d44`; Concord commit `7dbbbe5`.
+- **Versions:** CooperBench commit `63b9d44`; Seamlock commit `7dbbbe5`.
 - **Raw data:** [data/gold-pairs-2026-11-18.jsonl](data/gold-pairs-2026-11-18.jsonl).
 - **Sanity check:** our textual merge results agree with CooperBench's `gold_conflict_report.json` on **560/560** pairs.
 
@@ -36,7 +36,7 @@
    - **To verify:** running both features' tests on the clean merge (CooperBench Docker images) will confirm or refute each candidate.
 4. **CooperBench under-represents cross-file coupling.**
    - Every pair shares at least one file (100%), because the feature pools are built around one PR's area.
-   - As a result, no coupling across *disjoint* files occurs, unlike the thesis's running example. The evaluation therefore also needs tasks with cross-file dependencies: the constructed tier of *Passes Alone, Fails Together*, and Concord's own scenarios.
+   - As a result, no coupling across *disjoint* files occurs, unlike the thesis's running example. The evaluation therefore also needs tasks with cross-file dependencies: the constructed tier of *Passes Alone, Fails Together*, and Seamlock's own scenarios.
 
 ## Threats to validity
 
@@ -79,6 +79,6 @@ Re-run on all 560 pairs ([data/gold-pairs-2026-11-20.jsonl](data/gold-pairs-2026
 
 **What this means**
 - Semantic interference between *gold* feature pairs is rare. This agrees with *Passes Alone, Fails Together*, which found almost none among merged human pull request pairs. Gold patches were written to be combined.
-- The value of Concord on CooperBench should therefore be measured on **agent** patches, where the live runs show the failure mode clearly. The validation also gives the precision baseline for RQ4:
+- The value of Seamlock on CooperBench should therefore be measured on **agent** patches, where the live runs show the failure mode clearly. The validation also gives the precision baseline for RQ4:
   - the naive coupling definition would have produced 15 spurious gate blocks on this data;
   - the conformance-based definition produces at most 1.

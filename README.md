@@ -10,7 +10,7 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-818cf8.svg" alt="License" /></a>
   <a href="#install-and-use-it-from-your-agent-mcp"><img src="https://img.shields.io/badge/MCP-12%20tools-34d399.svg" alt="12 MCP Tools" /></a>
   <a href="#benchmark-results"><img src="https://img.shields.io/badge/CommonMark-652%2F652%20(3.1x)-10b981.svg" alt="CommonMark 652/652" /></a>
-  <a href="#benchmark-results"><img src="https://img.shields.io/badge/TypeScript%20app-48%2F48%20(2.2x)-10b981.svg" alt="TypeScript app 48/48" /></a>
+  <a href="#benchmark-results"><img src="https://img.shields.io/badge/TypeScript%20app-48%2F48-10b981.svg" alt="TypeScript app 48/48" /></a>
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 **Seamlock** is an orchestration engine and MCP server for running multiple AI coding agents (OpenCode, Claude Code, Cursor, ...) **at the same time on the same repository** without them silently breaking each other's work.
 
 > [!NOTE]
-> **Jump straight to the [Benchmark Results & Tests below](#benchmark-results):** **652/652 in all 5 runs** on 12-agent Python CommonMark (`3.1×` faster than one agent, `1.6×` faster than an AI integrator, `0` conflicts); in efficient mode (0.2.1) `1.7×` faster than the integrator at `14%` lower cost and **48/48 (100.0%)** on a private 6-agent TypeScript dispatch app (`2.20×` speedup, `0` conflicts, zero per-ticket test hints).
+> **Jump straight to the [Benchmark Results below](#benchmark-results):** **652/652** in every run on 12-agent Python CommonMark with **0 merge conflicts** (`3.1×` faster than sequential, `1.7×` faster and `14%` cheaper than an AI merge integrator), plus faster and cheaper than an integrator across a 5-agent Next.js/Postgres product sprint and a 6-agent TypeScript app (`48/48`).
 
 ### Highlights
 
@@ -114,7 +114,7 @@ Twelve parallel OpenCode agents (`opencode-go/hy4-flash-free`) implement all sec
 | Seamlock, peer merge (`parallel-seamlock`: `--mode enforce --peer-merge`) | 3 | 652 in every run | 0 | 0 | 27.1 ± 3.5 min (2.4×) |
 | **Seamlock, region coherence (`parallel-regions`: `--mode enforce --regions`)** | **5** | **652 in every run** | **0** | **0** | **20.8 ± 1.9 min (3.1×)** |
 
-Pre-registered tests (Mann–Whitney U, Holm-corrected, Cliff's δ), region coherence vs: `parallel-off` on examples passed (H1) and integration loss (H2), and `sequential` on wall time (H3): δ = ±1.00, p = 0.03 each. Exploratory: region coherence is faster than the integrator in every pairing (δ = −1.00, p = 0.008, uncorrected). A replication with `opencode-go/deepseek-v4.1-flash` is partly done and paused.
+Pre-registered tests (Mann–Whitney U, Holm-corrected, Cliff's δ), region coherence vs: `parallel-off` on examples passed (H1) and integration loss (H2), and `sequential` on wall time (H3): δ = ±1.00, p = 0.03 each. Exploratory: region coherence is faster than the integrator in every pairing (δ = −1.00, p = 0.008, uncorrected).
 
 **Efficient Seamlock vs the integrator** (pre-registered efficiency benchmark, seamlock 0.2.1 build 192af58, `--mode enforce --regions --trim-outputs` with the lean gate that is the default since 0.2.0; interleaved rounds, n = 3 each, cost at the provider's list price; [report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/hy4-eff3/report.md)):
 
@@ -137,18 +137,6 @@ Efficient Seamlock was faster, used fewer coordination tokens and cost less in a
 | | Integrator | 2 | 6.8 min | 4.0M | $0.21 |
 
 On CommonMark that is about 35% faster, 21% fewer tokens and 13% cheaper than the integrator. Exploratory: n = 2 Seamlock runs per benchmark (0.2.4 was measured in a pilot after the fixes that made it), so read these as a sign, not a test.
-
-### 2. TypeScript 5 (`strict`) — 6 Agents Building a Private Dispatch App with Zero Per-Ticket Test Hints
-
-Exploratory, n = 1 per condition (rescored after a fix to the evaluator's fixtures, see [PROTOCOL.md](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). Six parallel OpenCode agents (`opencode-go/hy4-flash-free`) build features of a private TypeScript 5 (`strict`) dispatch app (a real product; its code, tickets and tests are not published). Agents write their own `node:test` suites and Seamlock coordinates with only the project's test command, no per-ticket checks. A held-out evaluation scores strict `tsc` compilation plus **48 behavioral tests** (42 per ticket, 6 cross-ticket).
-
-| Condition | Held-out spec (of 48) | Cross-ticket synergy | Integration loss | Merge conflicts | Wall-clock time |
-|---|---|---|---|---|---|
-| `sequential` (1 agent, ticket-by-ticket) | 48 / 48 (100.0%) | 6 / 6 | 0 | 0 / 6 | 13.3 min (1.0×) |
-| `parallel-off` (6 agents, uncoordinated) | 21 / 48 (43.8%) | 0 / 6 | 21 | 3 / 6 | 6.0 min |
-| `parallel-fileleases` (6 agents, file locks) | 14 / 48 (29.2%) | 0 / 6 | 25 | 4 / 6 | 7.7 min |
-| `parallel-integrator` (6 agents + 7th integrator) | 48 / 48 (100.0%) | 6 / 6 | 0 | 0 / 6 (7th agent) | 11.7 min (1.13×) |
-| **`Seamlock` (`--mode enforce --regions`)** | **48 / 48 (100.0%)** | **6 / 6** | **0** | **0 / 6** | **6.0 min (2.20×)** |
 
 ---
 

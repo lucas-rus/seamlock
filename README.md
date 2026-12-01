@@ -10,7 +10,7 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-818cf8.svg" alt="License" /></a>
   <a href="#install-and-use-it-from-your-agent-mcp"><img src="https://img.shields.io/badge/MCP-12%20tools-34d399.svg" alt="12 MCP Tools" /></a>
   <a href="#benchmark-results"><img src="https://img.shields.io/badge/CommonMark-652%2F652%20(3.1x)-10b981.svg" alt="CommonMark 652/652" /></a>
-  <a href="#benchmark-results"><img src="https://img.shields.io/badge/Dispecerat%20TS-48%2F48%20(2.2x)-10b981.svg" alt="Dispecerat 48/48" /></a>
+  <a href="#benchmark-results"><img src="https://img.shields.io/badge/TypeScript%20app-48%2F48%20(2.2x)-10b981.svg" alt="TypeScript app 48/48" /></a>
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 **Concord** is an orchestration engine and MCP server for running multiple AI coding agents (OpenCode, Claude Code, Cursor, ...) **at the same time on the same repository** without them silently breaking each other's work.
 
 > [!NOTE]
-> **Jump straight to the [Benchmark Results & Tests below](#benchmark-results):** **652/652 in all 5 runs** on 12-agent Python CommonMark (`3.1×` faster than one agent, `1.6×` faster than an AI integrator, `0` conflicts); in efficient mode (0.2.1) `1.7×` faster than the integrator at `14%` lower cost and **48/48 (100.0%)** on 6-agent TypeScript `dispecerat` (`2.20×` speedup, `0` conflicts, zero per-ticket test hints).
+> **Jump straight to the [Benchmark Results & Tests below](#benchmark-results):** **652/652 in all 5 runs** on 12-agent Python CommonMark (`3.1×` faster than one agent, `1.6×` faster than an AI integrator, `0` conflicts); in efficient mode (0.2.1) `1.7×` faster than the integrator at `14%` lower cost and **48/48 (100.0%)** on a private 6-agent TypeScript dispatch app (`2.20×` speedup, `0` conflicts, zero per-ticket test hints).
 
 ### Highlights
 
@@ -125,7 +125,7 @@ Pre-registered tests (Mann–Whitney U, Holm-corrected, Cliff's δ), region cohe
 
 Efficient Concord was faster, used fewer coordination tokens and cost less in all nine pairings (Cliff's δ = −1.00, p = 0.10, the smallest possible with n = 3); total tokens do not differ clearly (δ = +0.11). Against the main study's region coherence (previous gate), it runs in about the same time with about 26% fewer tokens and 23% lower cost.
 
-**With a second model: DeepSeek V4.1 Flash** (`opencode-go/deepseek-v4.1-flash`; efficient Concord 0.2.4 against `parallel-integrator`; means per run, cost at the provider's list price; [protocol](https://github.com/lucas-rus/concord-bench/blob/main/PROTOCOL.md)). Correctness was the same as the integrator's on every benchmark (CommonMark 652/652 and dispecerat 48/48 in every run; on the real product sprint every miss was in an agent's own ticket code, under both conditions), and Concord had no merge conflicts where the integrator resolved 1–10 per run:
+**With a second model: DeepSeek V4.1 Flash** (`opencode-go/deepseek-v4.1-flash`; efficient Concord 0.2.4 against `parallel-integrator`; means per run, cost at the provider's list price; [protocol](https://github.com/lucas-rus/concord-bench/blob/main/PROTOCOL.md)). Correctness was the same as the integrator's on every benchmark (CommonMark 652/652 and the private TypeScript dispatch app 48/48 in every run; on the real product sprint every miss was in an agent's own ticket code, under both conditions), and Concord had no merge conflicts where the integrator resolved 1–10 per run:
 
 | Benchmark | Condition | n | Time | Tokens | Cost |
 |---|---|---|---|---|---|
@@ -133,14 +133,14 @@ Efficient Concord was faster, used fewer coordination tokens and cost less in al
 | | Integrator | 4 | 31.7 min | 43.8M | $1.15 |
 | Real product sprint (5 agents, a week of a private Next.js/Postgres app) | **Concord 0.2.4** | 2 | **16.7 min** | **31.5M** | **$0.69** |
 | | Integrator | 3 | 19.1 min | 33.6M | $0.76 |
-| 6-agent TypeScript dispecerat | **Concord 0.2.2** | 2 | **3.7 min** | **2.1M** | **$0.16** |
+| 6-agent private TypeScript dispatch app | **Concord 0.2.2** | 2 | **3.7 min** | **2.1M** | **$0.16** |
 | | Integrator | 2 | 6.8 min | 4.0M | $0.21 |
 
 On CommonMark that is about 35% faster, 21% fewer tokens and 13% cheaper than the integrator. Exploratory: n = 2 Concord runs per benchmark (0.2.4 was measured in a pilot after the fixes that made it), so read these as a sign, not a test.
 
-### 2. TypeScript 5 (`strict`) — 6 Agents Building `dispecerat` with Zero Per-Ticket Test Hints ([`concord-bench`](https://github.com/lucas-rus/concord-bench))
+### 2. TypeScript 5 (`strict`) — 6 Agents Building a Private Dispatch App with Zero Per-Ticket Test Hints
 
-Exploratory, n = 1 per condition (rescored after a fix to the evaluator's fixtures, see [PROTOCOL.md](https://github.com/lucas-rus/concord-bench/blob/main/PROTOCOL.md)). Six parallel OpenCode agents (`opencode-go/hy4-flash-free`) implement coupled features sharing `lib/types.ts`, `DemoBackend`, and `@/lib/...` tsconfig aliases with **no pre-written feature tests** and **no per-ticket `check` commands** (only `--test-cmd ./scripts/run-tests.sh`), judged by a held-out **48-test** suite (42 per-ticket + 6 cross-ticket runtime synergy tests):
+Exploratory, n = 1 per condition (rescored after a fix to the evaluator's fixtures, see [PROTOCOL.md](https://github.com/lucas-rus/concord-bench/blob/main/PROTOCOL.md)). Six parallel OpenCode agents (`opencode-go/hy4-flash-free`) build features of a private TypeScript 5 (`strict`) dispatch app (a real product; its code, tickets and tests are not published). Agents write their own `node:test` suites and Concord coordinates with only the project's test command, no per-ticket checks. A held-out evaluation scores strict `tsc` compilation plus **48 behavioral tests** (42 per ticket, 6 cross-ticket).
 
 | Condition | Held-out spec (of 48) | Cross-ticket synergy | Integration loss | Merge conflicts | Wall-clock time |
 |---|---|---|---|---|---|

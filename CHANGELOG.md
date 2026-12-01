@@ -60,4 +60,4 @@ All notable changes to **Concord** are documented in this file.
 
 ## [0.1.3] — 2026-11-25
 - Added Rust & Go front-ends, TypeScript `@/` & `~/` root path-alias resolution, zero-config `--test-cmd` fallback, SASE Merge-Readiness Packs (`concord mrp`), `concord worktrees`, `concord merge`, and 11-tool MCP server.
-- Achieved **652/652 (100.0%)** on 12-agent Python CommonMark and **48/48 (100.0%)** on 6-agent TypeScript `dispecerat` (and `Orchestrator + Concord`).
+- Achieved **652/652 (100.0%)** on 12-agent Python CommonMark and **48/48 (100.0%)** on a private 6-agent TypeScript dispatch app (and `Orchestrator + Concord`).

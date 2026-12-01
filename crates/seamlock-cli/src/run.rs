@@ -254,7 +254,10 @@ into your worktree so you can verify the change in the code, and it may ask you 
 Follow these notes. Seamlock's finish gate does all waiting for other agents itself: never sleep, poll, or schedule \
 wake-ups to wait for another agent; just finish when your work is done. Never merge, cherry-pick, rebase onto or check \
 out other agents' branches yourself: Seamlock brings in their finished code when yours depends on it, and a copy you \
-merge yourself duplicates their code.";
+merge yourself duplicates their code. Stay strictly inside your own worktree: never inspect sibling worktrees (../), \
+peer logs, or run manual trial merges. On a [seamlock] region conflict, restore the overlapping lines to the original \
+text and either place your code at least one unchanged line away or leave those lines for Seamlock to hand off when the \
+owner finishes.";
 
 /// Tools that let an agent wait or loop outside the finish gate (they turned
 /// a gate block into 20-minute self-scheduled polling loops).

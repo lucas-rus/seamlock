@@ -914,6 +914,28 @@ pub fn merged_peer_branch(st: &State, agent: &str, cmd: &str) -> Option<String> 
     None
 }
 
+/// Detect when an agent inspects sibling worktrees (`../<peer>`), Seamlock run
+/// logs (`events.jsonl`, `agents/`), or builds manual trial merges (`mergetest`)
+/// instead of staying in its own worktree.
+pub fn snooped_outside_worktree(st: &State, agent: &str, cmd: &str) -> Option<&'static str> {
+    if cmd.contains("events.jsonl") || cmd.contains("/agents/") || cmd.contains("../agents") {
+        return Some("peer/run logs");
+    }
+    if cmd.contains("mergetest") {
+        return Some("manual trial merge");
+    }
+    for peer in st.agents.keys() {
+        if peer == agent {
+            continue;
+        }
+        let sib = format!("../{peer}");
+        if cmd.contains(&sib) {
+            return Some("sibling worktree");
+        }
+    }
+    None
+}
+
 pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (String, i32) {
     match event {
         "PostToolUse" => post_tool_use(shared, agent, input),
@@ -1015,17 +1037,27 @@ fn post_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Bash" => {
             if tool == "Bash"
                 && let Some(cmd) = input.pointer("/tool_input/command").and_then(Value::as_str)
-                && let Some(peer) = merged_peer_branch(&st, agent, cmd)
             {
-                st.log("manual_peer_merge", json!({ "agent": agent, "peer": peer }));
-                if let Some(a) = st.agents.get_mut(agent) {
-                    a.file_notes.push(format!(
-                        "[seamlock] You just brought {peer}'s branch into yours yourself. Don't: Seamlock merges a \
-                         teammate's finished code into your worktree when yours depends on it, and a copy you merge \
-                         yourself duplicates their code (the gate then holds you for duplicate definitions). If that \
-                         command changed your branch, undo it (`git reset --hard ORIG_HEAD` right after a merge) and \
-                         keep to your own task."
-                    ));
+                if let Some(peer) = merged_peer_branch(&st, agent, cmd) {
+                    st.log("manual_peer_merge", json!({ "agent": agent, "peer": peer }));
+                    if let Some(a) = st.agents.get_mut(agent) {
+                        a.file_notes.push(format!(
+                            "[seamlock] You just brought {peer}'s branch into yours yourself. Don't: Seamlock merges a \
+                             teammate's finished code into your worktree when yours depends on it, and a copy you merge \
+                             yourself duplicates their code (the gate then holds you for duplicate definitions). If that \
+                             command changed your branch, undo it (`git reset --hard ORIG_HEAD` right after a merge) and \
+                             keep to your own task."
+                        ));
+                    }
+                } else if let Some(kind) = snooped_outside_worktree(&st, agent, cmd) {
+                    st.log("worktree_snoop", json!({ "agent": agent, "kind": kind }));
+                    if let Some(a) = st.agents.get_mut(agent) {
+                        a.file_notes.push(format!(
+                            "[seamlock] Stay inside your own worktree (avoid inspecting {kind} or running manual trial \
+                             merges). Seamlock tracks teammates and merges finished code automatically at the gate; \
+                             focus on your own ticket and finish."
+                        ));
+                    }
                 }
             }
             // Flush debounced contract publishes immediately on Bash (e.g. test runs).
@@ -2512,4 +2544,77 @@ pub fn now_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_plugin_maps_shell_and_execute_to_bash() {
+        let js = include_str!("opencode_plugin.js");
+        assert!(
+            js.contains("shell: \"Bash\""),
+            "OpenCode 2.x shell tool must map to Bash"
+        );
+        assert!(js.contains("execute: \"Bash\""), "execute tool must map to Bash");
+    }
+
+    #[test]
+    fn detects_worktree_snooping_without_false_positives() {
+        // Check log/trial-merge/sibling patterns directly via a minimal State helper.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::fs::write(dir.join("a.py"), "x = 1\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        let repo = Repo::open(dir).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_secs(5)).unwrap();
+        st.add_agent("alpha", dir.to_path_buf(), "seamlock/test/alpha".into(), "task a");
+        st.add_agent("beta", dir.to_path_buf(), "seamlock/test/beta".into(), "task b");
+
+        assert_eq!(
+            snooped_outside_worktree(&st, "alpha", "git -C ../beta diff"),
+            Some("sibling worktree")
+        );
+        assert_eq!(
+            snooped_outside_worktree(&st, "alpha", "cat ../events.jsonl"),
+            Some("peer/run logs")
+        );
+        assert_eq!(
+            snooped_outside_worktree(&st, "alpha", "grep foo ../../agents/beta.0.turn1.jsonl"),
+            Some("peer/run logs")
+        );
+        assert_eq!(
+            snooped_outside_worktree(&st, "alpha", "mkdir -p /tmp/opencode/mergetest"),
+            Some("manual trial merge")
+        );
+        // Normal in-worktree commands must NOT trigger.
+        assert_eq!(snooped_outside_worktree(&st, "alpha", "pytest -q"), None);
+        assert_eq!(snooped_outside_worktree(&st, "alpha", "git diff --stat"), None);
+        assert_eq!(snooped_outside_worktree(&st, "alpha", "git -C ../alpha diff"), None);
+    }
 }

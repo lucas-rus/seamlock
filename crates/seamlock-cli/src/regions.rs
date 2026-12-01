@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// Most lines of the owner's code quoted per hunk in a notice.
-const QUOTE_LINES: usize = 12;
+const QUOTE_LINES: usize = 6;
 
 /// One file in which two snapshots conflict, with the colliding hunks.
 pub struct FileConflict {
@@ -158,49 +158,37 @@ fn span(h: &Hunk) -> String {
     }
 }
 
-/// Notice for the yielding agent. `owner_finished` decides the remedy offered.
+/// Compact notice for the yielding agent (general conflict rules live once in
+/// `ENFORCE_NOTE` so runtime notices stay small in the conversation context).
 pub fn render(owner: &str, owner_finished: bool, files: &[FileConflict]) -> String {
-    let mut t = format!(
-        "[seamlock] region conflict: your changes overlap code that agent `{owner}` has changed in the same place. \
-         Git cannot merge two different changes to the same lines, or two insertions at the same point (not even \
-         if one copies the other), so `{owner}` keeps these lines and you must not change them.\n"
-    );
+    let mut t = format!("[seamlock] region conflict: `{owner}` owns these lines:\n");
     for f in files {
         let _ = writeln!(t, "  {}:", f.file);
         if f.mine.is_empty() && f.theirs.is_empty() {
-            let _ = writeln!(t, "    both of you created or deleted this file");
+            let _ = writeln!(t, "    both created/deleted this file");
             continue;
         }
         for h in &f.theirs {
-            let _ = writeln!(
-                t,
-                "    `{owner}` changed {} (line numbers of the original file):",
-                span(h)
-            );
+            let _ = writeln!(t, "    `{owner}` changed {}:", span(h));
             for l in h.new_lines.iter().take(QUOTE_LINES) {
                 let _ = writeln!(t, "      | {l}");
             }
             if h.new_lines.len() > QUOTE_LINES {
-                let _ = writeln!(t, "      | ... ({} more lines)", h.new_lines.len() - QUOTE_LINES);
+                let _ = writeln!(t, "      | ... (+{} lines)", h.new_lines.len() - QUOTE_LINES);
             }
         }
         let mine: Vec<String> = f.mine.iter().map(span).collect();
         let _ = writeln!(t, "    you changed {}", mine.join(", "));
     }
-    t.push_str(
-        "  What to do: restore those lines of yours to the original text, and put your code at least one \
-         unchanged line away from their change (for example after another function or at a different place in \
-         the list).",
-    );
     if owner_finished {
         t.push_str(
-            " If your feature must change these very lines, restore them first and finish again: Seamlock will then \
-             bring their finished version into your worktree and you add your change on top of it.\n",
+            "  Restore these lines to the original text and move your code >=1 unchanged line away, or finish now so \
+             Seamlock hands off their finished version.\n",
         );
     } else {
         t.push_str(
-            " If your feature must change these very lines, leave them for now and do the rest of your work: \
-             when they finish, Seamlock brings their version into your worktree and you add your change on top.\n",
+            "  Restore these lines to the original text and move your code >=1 unchanged line away, or leave them for \
+             Seamlock to hand off when they finish.\n",
         );
     }
     t

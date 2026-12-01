@@ -30,6 +30,8 @@ const TOOLS = {
   patch: "Edit",
   multiedit: "MultiEdit",
   bash: "Bash",
+  shell: "Bash",
+  execute: "Bash",
 };
 
 function toolInput(tool, input) {

@@ -2,7 +2,7 @@
 
 All notable changes to **Concord** are documented in this file.
 
-## [Unreleased]
+## [0.2.4] - 2026-12-01
 - **The lean gate sends an agent back only for failures it caused.** A failing acceptance check whose failing tests all failed on the base commit too (a teammate's feature not built yet) no longer costs a turn; the repair pass after integration reruns every check with everyone's code. Measured on four DeepSeek runs of 12-agent CommonMark: such turns cost 3.6–13.5M tokens per run and reduced the agent's failures only 5 times out of 35.
 - **A check's leftover processes can no longer stall a run.** When a check's shell exits (or times out), every process it started is stopped, and reading its output has a deadline. Before, a script whose child kept running (here `npm exec next typegen`) held the output open and the gate waited for it for 40 minutes, past the check timeout.
 - **Scratch checkouts get a real `node_modules`** (a copy-on-write clone on macOS, hard links on Linux: no extra space) instead of a symlink, which Next.js refuses or hangs on. Virtual environments stay links.

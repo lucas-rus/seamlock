@@ -601,6 +601,7 @@ impl OpencodeJob {
             // SILENT_WAIT_MAX the agent gets its turn as before.
             let waiting_since = Instant::now();
             let decision: Value = loop {
+                let call_start = Instant::now();
                 let (stdout, _) = live::handle(&self.shared, &self.name, "Stop", &input);
                 let d: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
                 let wait = d.get("decision").and_then(Value::as_str) == Some("block")
@@ -611,6 +612,9 @@ impl OpencodeJob {
                         .lock()
                         .expect("state")
                         .log("silent_wait", json!({ "agent": self.name }));
+                    if call_start.elapsed() < Duration::from_secs(1) {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
                     continue;
                 }
                 break d;

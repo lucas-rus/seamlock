@@ -1763,9 +1763,10 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                             std::thread::sleep(Duration::from_secs(2));
                             continue;
                         }
-                        let silent = st.silent_waits;
+                        let waited = !waitable.is_empty();
+                        let can_silent_wait = st.silent_waits && waited;
                         if let Some(a) = st.agents.get_mut(agent)
-                            && !silent
+                            && !can_silent_wait
                         {
                             a.stats.gate_blocks += 1;
                         }
@@ -1774,7 +1775,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                             json!({ "agent": agent, "decision": "block", "reason": "region_owner_running", "owners": owners }),
                         );
                         return (
-                            json!({ "decision": "block", "reason": text, "wait": true }).to_string(),
+                            json!({ "decision": "block", "reason": text, "wait": waited }).to_string(),
                             0,
                         );
                     }
@@ -1939,13 +1940,11 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             // Never wait for a producer that is itself waiting for us: adapt to
             // the contract as published instead (below).
             let waitable: BTreeSet<String> = running.iter().filter(|p| st.may_wait(agent, p)).cloned().collect();
-            if !waitable.is_empty()
-                && Instant::now() < deadline
-                && gate_state
-                    .blockers
-                    .iter()
-                    .all(|b| matches!(b, seamlock_core::Blocker::Stale { .. }))
-            {
+            let all_stale = gate_state
+                .blockers
+                .iter()
+                .all(|b| matches!(b, seamlock_core::Blocker::Stale { .. }));
+            if !waitable.is_empty() && Instant::now() < deadline && all_stale {
                 st.log("wait", json!({ "agent": agent, "for": running }));
                 st.waiting.insert(agent.to_owned(), waitable);
                 drop(st);
@@ -1984,9 +1983,10 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                         reason.push_str(&format!("    {p}\n"));
                     }
                 }
-                let silent = st.silent_waits;
+                let waited = !waitable.is_empty() && all_stale;
+                let can_silent_wait = st.silent_waits && waited;
                 if let Some(a) = st.agents.get_mut(agent)
-                    && !silent
+                    && !can_silent_wait
                 {
                     a.stats.gate_blocks += 1;
                 }
@@ -1995,7 +1995,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                     json!({ "agent": agent, "decision": "block", "reason": "producer_running" }),
                 );
                 return (
-                    json!({ "decision": "block", "reason": reason, "wait": true }).to_string(),
+                    json!({ "decision": "block", "reason": reason, "wait": waited }).to_string(),
                     0,
                 );
             }
@@ -2616,5 +2616,94 @@ mod tests {
         assert_eq!(snooped_outside_worktree(&st, "alpha", "pytest -q"), None);
         assert_eq!(snooped_outside_worktree(&st, "alpha", "git diff --stat"), None);
         assert_eq!(snooped_outside_worktree(&st, "alpha", "git -C ../alpha diff"), None);
+    }
+
+    #[test]
+    fn non_waitable_cycle_never_returns_silent_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("lib.py"), "def f(a):\n    return a\n").unwrap();
+        std::fs::write(
+            root.join("use_f.py"),
+            "from lib import f\n\ndef g():\n    return f(1)\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ]);
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(
+            repo.clone(),
+            base.clone(),
+            Mode::Enforce,
+            None,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        st.silent_waits = true;
+        // `y` has lower rank (0) than `owner` (1), so when `owner` is already
+        // waiting on `y`, `may_wait("y", "owner")` is false.
+        let mut wts = std::collections::HashMap::new();
+        for name in ["y", "owner"] {
+            let wt = tmp.path().join("wt").join(name);
+            repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+            st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+            wts.insert(name, wt);
+        }
+        let shared: Shared = std::sync::Arc::new(std::sync::Mutex::new(st));
+        let edit = |agent: &str, wt: &Path, file: &str, src: &str| {
+            let p = wt.join(file);
+            std::fs::write(&p, src).unwrap();
+            let (out, _) = handle(
+                &shared,
+                agent,
+                "PostToolUse",
+                &json!({ "tool_name": "Edit", "tool_input": { "file_path": p.to_string_lossy() } }),
+            );
+            out
+        };
+        // `y` edits `use_f.py` (depends on `lib.f`), then `owner` makes a
+        // breaking signature change to `lib.f` while still running.
+        edit(
+            "y",
+            &wts["y"],
+            "use_f.py",
+            "from lib import f\n\ndef g():\n    return f(2)\n",
+        );
+        edit("owner", &wts["owner"], "lib.py", "def f(a, b):\n    return a + b\n");
+        // Simulate a wait cycle: `owner` is already waiting on `y`.
+        shared
+            .lock()
+            .unwrap()
+            .waiting
+            .insert("owner".into(), BTreeSet::from(["y".into()]));
+
+        let (out, _) = handle(&shared, "y", "Stop", &json!({ "session_id": "s-y" }));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["decision"], "block");
+        assert_eq!(
+            v["wait"], false,
+            "a non-waitable cycle must not return wait:true under silent_waits: {v}"
+        );
+        assert_eq!(shared.lock().unwrap().agents["y"].stats.gate_blocks, 1);
     }
 }

@@ -1,5 +1,6 @@
 //! The repair pass after integration resumes every ticket whose acceptance
 //! check still fails on the integrated tree, not only the first few.
+#![cfg(unix)]
 
 use seamlock_cli::live::Mode;
 use seamlock_cli::run::{self, AgentCli, RunConfig, Task};

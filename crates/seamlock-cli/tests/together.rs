@@ -1,6 +1,7 @@
 //! Fails-together check of the finish gate, end to end through the hooks: a
 //! test that passes on the agent's own work but fails once it is merged with a
 //! finished peer blocks the agent, until it adapts.
+#![cfg(unix)]
 
 use seamlock_cli::live::{self, Mode, Shared, State};
 use seamlock_git::Repo;

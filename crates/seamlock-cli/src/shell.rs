@@ -181,7 +181,7 @@ mod tests {
         assert!(ok.output.contains("hello"));
         assert!(ok.output.contains("err"));
 
-        let fail = run_shell_timeout("echo bad; exit 3", &dir, Duration::from_secs(5)).unwrap();
+        let fail = run_shell_timeout("echo bad && exit 3", &dir, Duration::from_secs(5)).unwrap();
         assert!(!fail.ok);
         assert!(!fail.timed_out);
         assert!(fail.output.contains("bad"));
@@ -191,7 +191,12 @@ mod tests {
     fn shell_timeout_kills_hanging_command_and_children() {
         let dir = std::env::temp_dir();
         let start = Instant::now();
-        let res = run_shell_timeout("sleep 30 & wait", &dir, Duration::from_millis(400)).unwrap();
+        let cmd = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30 & wait"
+        };
+        let res = run_shell_timeout(cmd, &dir, Duration::from_millis(400)).unwrap();
         let elapsed = start.elapsed();
         assert!(!res.ok);
         assert!(res.timed_out);

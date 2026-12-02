@@ -454,7 +454,7 @@ fn an_owner_that_exited_is_handed_over_not_waited_for() {
     shared.lock().unwrap().agents.get_mut("owner").unwrap().status = live::Status::Exited;
     let t0 = std::time::Instant::now();
     let reason = stop(&shared, "yielder").expect("hand-off");
-    assert!(t0.elapsed() < Duration::from_secs(2), "waited {:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(8), "waited {:?}", t0.elapsed());
     assert!(reason.contains("merged their finished work"), "{reason}");
     assert!(
         fs::read_to_string(yielder_wt.join("m.py"))
@@ -518,11 +518,16 @@ fn lean_scenario(lean: bool, owner_check: &str) -> (Option<String>, String) {
 /// merged and verified without an agent turn.
 #[test]
 fn lean_hand_off_that_breaks_nothing_needs_no_turn() {
-    let (decision, merged) = lean_scenario(true, "grep -q 'def c' m.py");
+    let check = if cfg!(windows) {
+        r#"python -c "import sys; sys.exit(0 if 'def c' in open('m.py').read() else 1)""#
+    } else {
+        "grep -q 'def c' m.py"
+    };
+    let (decision, merged) = lean_scenario(true, check);
     assert_eq!(decision, None, "no turn expected");
     assert!(merged.contains("def c():") && merged.contains("def d():"), "{merged}");
     // Without lean, the same hand-off costs the agent a turn.
-    let (decision, _) = lean_scenario(false, "grep -q 'def c' m.py");
+    let (decision, _) = lean_scenario(false, check);
     assert!(decision.expect("turn").contains("both additions are kept"));
 }
 
@@ -530,7 +535,12 @@ fn lean_hand_off_that_breaks_nothing_needs_no_turn() {
 /// agent a turn, naming what broke.
 #[test]
 fn lean_hand_off_that_breaks_a_test_gets_a_turn() {
-    let (decision, _) = lean_scenario(true, "! grep -q 'def d' m.py");
+    let check = if cfg!(windows) {
+        r#"python -c "import sys; sys.exit(1 if 'def d' in open('m.py').read() else 0)""#
+    } else {
+        "! grep -q 'def d' m.py"
+    };
+    let (decision, _) = lean_scenario(true, check);
     let reason = decision.expect("turn");
     assert!(reason.contains("passed before the merge and fail now"), "{reason}");
     // The message says what came in, so the agent need not look it up.

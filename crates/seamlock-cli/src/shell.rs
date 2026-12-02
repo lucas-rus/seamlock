@@ -76,8 +76,10 @@ pub fn kill_process_group(pid: u32) {
 pub fn run_shell_timeout(cmd: &str, dir: &Path, timeout: Duration) -> std::io::Result<ShellOutput> {
     #[cfg(windows)]
     let mut command = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(cmd);
+        // Use raw_arg so Rust does not backslash-escape quotes inside the shell command string.
+        c.arg("/C").raw_arg(cmd);
         c
     };
     #[cfg(not(windows))]

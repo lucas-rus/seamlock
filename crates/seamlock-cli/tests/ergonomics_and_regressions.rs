@@ -416,6 +416,11 @@ fn mcp_tools_worktrees_and_smart_merge_end_to_end() {
     );
 
     // 3. `seamlock_smart_merge` union-merges `b/mul` and `b/sub` cleanly and bisects `b/sub` as the test culprit!
+    let test_cmd = if cfg!(windows) {
+        r#"python -c "import calc; assert calc.mul(2, 3) == 6; assert (not hasattr(calc, 'sub')) or calc.sub(5, 3) == 2""#
+    } else {
+        "python3 -c 'import calc; assert calc.mul(2, 3) == 6; assert (not hasattr(calc, \"sub\")) or calc.sub(5, 3) == 2'"
+    };
     let merge_out = mcp::dispatch(
         &cfg,
         &root,
@@ -424,7 +429,7 @@ fn mcp_tools_worktrees_and_smart_merge_end_to_end() {
             "base": "main",
             "branches": ["b/mul", "b/sub"],
             "into_branch": "merged-out",
-            "test_cmd": "python3 -c 'import calc; assert calc.mul(2, 3) == 6; assert (not hasattr(calc, \"sub\")) or calc.sub(5, 3) == 2'"
+            "test_cmd": test_cmd
         }),
     )
     .unwrap();

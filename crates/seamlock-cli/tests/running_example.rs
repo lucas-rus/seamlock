@@ -1,5 +1,6 @@
 //! End-to-end test on the running example of the thesis
 //! (examples/running-example/setup.sh).
+#![cfg(unix)]
 
 use seamlock_cli::{analyze_branches, simulate};
 use seamlock_core::{Finding, NoticeKind};

@@ -9,7 +9,7 @@ const PLATFORMS = {
   "darwin-x64": { pkg: "seamlock-darwin-x64", bin: "seamlock" },
   "linux-arm64": { pkg: "seamlock-linux-arm64", bin: "seamlock" },
   "linux-x64": { pkg: "seamlock-linux-x64", bin: "seamlock" },
-  "win32-x64": { pkg: "seamlock-win32-x64", bin: "seamlock.exe" },
+  "win32-x64": { pkg: "seamlock-windows-x64", bin: "seamlock.exe" },
 };
 
 const key = `${process.platform}-${process.arch}`;

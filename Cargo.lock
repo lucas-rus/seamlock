@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "seamlock-cli"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "seamlock-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "blake3",
  "serde",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "seamlock-git"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "seamlock-lang"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "seamlock-core",
  "serde",

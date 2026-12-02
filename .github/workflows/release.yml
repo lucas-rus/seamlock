@@ -161,7 +161,7 @@ jobs:
             echo "NPM_TOKEN secret is not configured; skipping npm publish."
             exit 0
           fi
-          for pkg in seamlock-darwin-arm64 seamlock-darwin-x64 seamlock-linux-arm64 seamlock-linux-x64 seamlock-win32-x64 seamlock; do
+          for pkg in seamlock-darwin-arm64 seamlock-darwin-x64 seamlock-linux-arm64 seamlock-linux-x64 seamlock-windows-x64 seamlock; do
             echo "Publishing $pkg..."
             (cd "build/npm/$pkg" && npm publish --access public --provenance)
           done

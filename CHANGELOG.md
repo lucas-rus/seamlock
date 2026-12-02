@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.3.4] - 2026-12-02
+- **Windows npm package (`seamlock-windows-x64`):** renamed from `seamlock-win32-x64` so `npx seamlock` and `npm install -g seamlock` publish cleanly on Windows without triggering npm's unscoped `win32` spam filter.
+
 ## [0.3.3] - 2026-12-02
 - **Native Windows support (`x86_64-pc-windows-msvc`):** `cmd /C` with `CommandExt::raw_arg`, `taskkill /T /F` process-tree cleanup, `DETACHED_PROCESS` MCP background workers, NTFS directory junctions (`mklink /J`) + `robocopy` for scratch checkouts, `USERPROFILE` / `where` / `\\?\` path normalization, prebuilt Windows `.zip` binaries on GitHub Releases, npm (`seamlock-win32-x64`), PyPI (`win_amd64` wheel), `cargo-binstall`, and PowerShell `install.ps1`.
 - **Universal 8-client `seamlock setup`:** added auto-detection and one-command MCP registration for **OpenAI Codex CLI** (`~/.codex/config.toml`), **Windsurf** (`~/.codeium/windsurf/mcp_config.json`), **Gemini CLI** (`~/.gemini/settings.json`), and **VS Code / GitHub Copilot** (`.vscode/mcp.json`) alongside OpenCode, Claude Code, Cursor, and Antigravity.

@@ -54,7 +54,7 @@ const TARGETS = [
   },
   {
     rustTarget: "x86_64-pc-windows-msvc",
-    pkgName: "seamlock-win32-x64",
+    pkgName: "seamlock-windows-x64",
     os: ["win32"],
     cpu: ["x64"],
     binName: "seamlock.exe",

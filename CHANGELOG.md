@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.3.2] - 2026-12-02
+- **Multi-registry distribution:** automated publishing to **npm** (`npm install -g seamlock` / `npx seamlock`), **PyPI** (`uvx seamlock` / `pipx install seamlock`), **crates.io** (`cargo install seamlock-cli` / `cargo binstall seamlock-cli`), and **Homebrew** (`brew install lucas-rus/tap/seamlock`) from GitHub Releases.
+
 ## [0.3.1] - 2026-12-02
 - **OpenCode 2.x shell hook mapping:** `opencode_plugin.js` now maps `shell` and `execute` to `"Bash"` so `PostToolUse` hooks, peer-branch-merge guards, and worktree guards fire reliably on OpenCode 2.x.
 - **Worktree isolation guard:** detects and warns against cross-worktree inspection, peer/run log reading, and manual trial merges outside an agent's own worktree.

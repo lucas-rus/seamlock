@@ -40,11 +40,20 @@ Install Seamlock and auto-connect it to your coding agents (macOS and Linux):
 # Homebrew (macOS & Linux)
 brew install lucas-rus/tap/seamlock && seamlock setup
 
+# npm / npx
+npm install -g seamlock && seamlock setup
+
+# PyPI (uvx / pipx)
+pipx install seamlock && seamlock setup
+
+# crates.io (prebuilt via cargo-binstall, or cargo install seamlock-cli)
+cargo binstall seamlock-cli && seamlock setup
+
 # Or curl installer
 curl -fsSL https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.sh | sh -s -- --setup
 ```
 
-*(From source with Rust >= 1.90: `cargo install --git https://github.com/lucas-rus/seamlock seamlock-cli && seamlock setup`.)*
+*(From source with Rust >= 1.90: `cargo install seamlock-cli && seamlock setup`.)*
 
 Run a parallel team on any repository:
 

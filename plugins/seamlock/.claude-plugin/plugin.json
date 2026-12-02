@@ -1,6 +1,6 @@
 {
   "name": "seamlock",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Contract-level & region coherence for parallel AI coding agents across Python, TypeScript/JS, Rust, and Go: 11 MCP tools for symbol inspection, live worktree analysis, smart merging, contract negotiation, parallel team orchestration, and SASE Merge-Readiness Packs.",
   "author": {
     "name": "Lucas-Michael Rus-Gheorghiu"

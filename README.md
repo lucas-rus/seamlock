@@ -1,16 +1,14 @@
-<h1 align="center">Seamlock</h1>
-
 <p align="center">
-  <strong>Contract-level coherence and smart merging for parallel AI coding agents.</strong>
+  <img src="docs/assets/banner.png" alt="Seamlock — Contract-level coherence and smart merging for parallel AI coding agents" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/lucas-rus/seamlock/actions/workflows/ci.yml"><img src="https://github.com/lucas-rus/seamlock/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/lucas-rus/seamlock/releases/latest"><img src="https://img.shields.io/github/v/release/lucas-rus/seamlock?color=38bdf8&label=release" alt="Latest Release" /></a>
+  <a href="https://www.npmjs.com/package/seamlock"><img src="https://img.shields.io/npm/v/seamlock?color=38bdf8&label=npm" alt="npm" /></a>
+  <a href="https://pypi.org/project/seamlock/"><img src="https://img.shields.io/pypi/v/seamlock?color=34d399&label=PyPI" alt="PyPI" /></a>
+  <a href="https://crates.io/crates/seamlock-cli"><img src="https://img.shields.io/crates/v/seamlock-cli?color=f59e0b&label=crates.io" alt="crates.io" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-818cf8.svg" alt="License" /></a>
-  <a href="#mcp-integration"><img src="https://img.shields.io/badge/MCP-12%20tools-34d399.svg" alt="12 MCP Tools" /></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/CommonMark-652%2F652%20(0%20conflicts)-10b981.svg" alt="CommonMark 652/652" /></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/Full--Stack-30%2F30%20(0%20conflicts)-10b981.svg" alt="Full-Stack 30/30" /></a>
 </p>
 
 <p align="center">
@@ -135,6 +133,10 @@ Seamlock treats each agent's worktree like a CPU cache and each symbol like a ca
 ---
 
 ## Benchmarks
+
+<p align="center">
+  <img src="docs/assets/benchmarks.png" alt="Seamlock v0.3.2 vs AI Merge Integrator across 4 multi-agent suites" width="100%" />
+</p>
 
 Evaluated in [`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench) against a strong baseline: **`parallel-integrator`** (the same parallel agents in isolated worktrees, followed by an extra AI Integrator agent that resolves all merge conflicts and fixes regressions).
 
@@ -322,6 +324,10 @@ Protocol simulation (notices each agent would receive)
 </details>
 
 ### Watch a Team Live
+
+<p align="center">
+  <img src="docs/assets/seamlock-watch-demo.gif" alt="seamlock watch live terminal dashboard coordinating 12 parallel agents" width="100%" />
+</p>
 
 ```bash
 seamlock watch .seamlock/runs/            # follow the latest run in a live terminal dashboard

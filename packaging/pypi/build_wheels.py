@@ -16,10 +16,11 @@ import tarfile
 import zipfile
 
 TARGETS = [
-    ("aarch64-apple-darwin", "macosx_11_0_arm64"),
-    ("x86_64-apple-darwin", "macosx_10_12_x86_64"),
-    ("x86_64-unknown-linux-gnu", "manylinux_2_17_x86_64"),
-    ("aarch64-unknown-linux-gnu", "manylinux_2_17_aarch64"),
+    ("aarch64-apple-darwin", "macosx_11_0_arm64", "seamlock", ".tar.gz"),
+    ("x86_64-apple-darwin", "macosx_10_12_x86_64", "seamlock", ".tar.gz"),
+    ("x86_64-unknown-linux-gnu", "manylinux_2_17_x86_64", "seamlock", ".tar.gz"),
+    ("aarch64-unknown-linux-gnu", "manylinux_2_17_aarch64", "seamlock", ".tar.gz"),
+    ("x86_64-pc-windows-msvc", "win_amd64", "seamlock.exe", ".zip"),
 ]
 
 
@@ -31,12 +32,13 @@ def record_entry(path: str, data: bytes) -> str:
 def build_wheel(
     version: str,
     wheel_tag: str,
+    bin_name: str,
     binary_bytes: bytes,
     readme_text: str,
     out_dir: pathlib.Path,
 ) -> pathlib.Path:
     dist_info = f"seamlock-{version}.dist-info"
-    script_path = f"seamlock-{version}.data/scripts/seamlock"
+    script_path = f"seamlock-{version}.data/scripts/{bin_name}"
     wheel_path = out_dir / f"seamlock-{version}-py3-none-{wheel_tag}.whl"
 
     metadata = (
@@ -109,17 +111,21 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     readme_text = args.readme.read_text(encoding="utf-8") if args.readme.exists() else ""
 
-    for rust_target, wheel_tag in TARGETS:
-        tarball = args.dist / f"seamlock-v{args.version}-{rust_target}.tar.gz"
-        if not tarball.exists():
-            raise FileNotFoundError(f"Missing release tarball: {tarball}")
-        member_name = f"seamlock-v{args.version}-{rust_target}/seamlock"
-        with tarfile.open(tarball, "r:gz") as tf:
-            f = tf.extractfile(member_name)
-            if f is None:
-                raise FileNotFoundError(f"Missing {member_name} inside {tarball}")
-            binary_bytes = f.read()
-        whl = build_wheel(args.version, wheel_tag, binary_bytes, readme_text, args.out)
+    for rust_target, wheel_tag, bin_name, ext in TARGETS:
+        archive = args.dist / f"seamlock-v{args.version}-{rust_target}{ext}"
+        if not archive.exists():
+            raise FileNotFoundError(f"Missing release archive: {archive}")
+        member_name = f"seamlock-v{args.version}-{rust_target}/{bin_name}"
+        if ext == ".zip":
+            with zipfile.ZipFile(archive, "r") as zf:
+                binary_bytes = zf.read(member_name)
+        else:
+            with tarfile.open(archive, "r:gz") as tf:
+                f = tf.extractfile(member_name)
+                if f is None:
+                    raise FileNotFoundError(f"Missing {member_name} inside {archive}")
+                binary_bytes = f.read()
+        whl = build_wheel(args.version, wheel_tag, bin_name, binary_bytes, readme_text, args.out)
         print(f"Built {whl}")
 
 

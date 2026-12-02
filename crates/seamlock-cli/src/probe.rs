@@ -106,7 +106,7 @@ pub fn running_command(table: &[Proc], pid: u32) -> Option<(String, u64)> {
 
 /// Claude Code's transcript directory for a worktree.
 fn transcript_dir(worktree: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let enc: String = worktree
         .to_string_lossy()
         .chars()

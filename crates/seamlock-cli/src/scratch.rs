@@ -63,9 +63,12 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // Links and copies go first: a link is removed as a link, never followed; a copy is its own tree.
+        // Links and copies go first: a link/junction is removed without following; a copy is its own tree.
         for l in &self.links {
             if l.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                #[cfg(windows)]
+                let _ = std::fs::remove_dir(l).or_else(|_| std::fs::remove_file(l));
+                #[cfg(not(windows))]
                 let _ = std::fs::remove_file(l);
             } else {
                 let _ = std::fs::remove_dir_all(l);
@@ -118,7 +121,24 @@ fn link_deps(repo: &Repo, checkout: &Path) -> Vec<PathBuf> {
         if std::os::unix::fs::symlink(&src, &target).is_ok() {
             made.push(target);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // NTFS directory junctions work without Administrator privileges.
+            let src_clean = src.to_string_lossy();
+            let src_clean = src_clean.strip_prefix(r"\\?\").unwrap_or(&src_clean);
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&target)
+                .arg(src_clean)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                made.push(target);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = src;
     }
     made
@@ -126,21 +146,45 @@ fn link_deps(repo: &Repo, checkout: &Path) -> Vec<PathBuf> {
 
 /// A clone or a hard-link copy of `src` at `dst`; false (and nothing left behind) when neither works.
 fn copy_tree(src: &Path, dst: &Path) -> bool {
-    for flags in [["-cR"], ["-al"]] {
-        let ok = std::process::Command::new("cp")
-            .args(flags)
-            .arg(src)
+    #[cfg(windows)]
+    {
+        let src_clean = src.to_string_lossy();
+        let src_clean = src_clean.strip_prefix(r"\\?\").unwrap_or(&src_clean);
+        // Robocopy returns 0..=7 for success, >= 8 for errors.
+        let ok = std::process::Command::new("robocopy")
+            .arg(src_clean)
             .arg(dst)
+            .args(["/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS", "/NP"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
+            .ok()
+            .and_then(|s| s.code())
+            .is_some_and(|c| (0..8).contains(&c));
         if ok {
             return true;
         }
         let _ = std::fs::remove_dir_all(dst);
+        false
     }
-    false
+    #[cfg(not(windows))]
+    {
+        for flags in [["-cR"], ["-al"]] {
+            let ok = std::process::Command::new("cp")
+                .args(flags)
+                .arg(src)
+                .arg(dst)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return true;
+            }
+            let _ = std::fs::remove_dir_all(dst);
+        }
+        false
+    }
 }
 
 #[cfg(test)]

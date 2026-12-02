@@ -32,8 +32,8 @@ pub struct ShellOutput {
     pub output: String,
 }
 
-/// Terminate an entire process group on Unix (SIGTERM, brief grace, SIGKILL).
-/// No-op on non-Unix platforms.
+/// Terminate an entire process group on Unix (SIGTERM, brief grace, SIGKILL),
+/// or the full process tree on Windows (`taskkill /T /F`).
 pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
@@ -53,22 +53,40 @@ pub fn kill_process_group(pid: u32) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
     }
 }
 
-/// Run `sh -c <cmd>` in `dir` with a hard wall-clock `timeout`.
+/// Run a shell command in `dir` with a hard wall-clock `timeout`.
 ///
-/// The child runs in its own process group (on Unix) so that grandchildren
-/// spawned by the shell (such as `pytest` or `python`) are killed together on
-/// timeout rather than left spinning as orphans.
+/// Uses `sh -c <cmd>` on Unix and `cmd /C <cmd>` on Windows. The child runs in
+/// its own process group so grandchildren (such as `pytest` or `python`) are
+/// killed together on timeout rather than left spinning as orphans.
 pub fn run_shell_timeout(cmd: &str, dir: &Path, timeout: Duration) -> std::io::Result<ShellOutput> {
-    let mut command = Command::new("sh");
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(cmd);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
     command
-        .arg("-c")
-        .arg(cmd)
         .current_dir(dir)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
@@ -79,6 +97,12 @@ pub fn run_shell_timeout(cmd: &str, dir: &Path, timeout: Duration) -> std::io::R
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
 
     let mut child = command.spawn()?;

@@ -16,6 +16,9 @@ pkg-url = "{ repo }/releases/download/v{ version }/seamlock-v{ version }-{ targe
 bin-dir = "seamlock-v{ version }-{ target }/{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [[bin]]
 name = "seamlock"
 path = "src/main.rs"

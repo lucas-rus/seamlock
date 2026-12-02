@@ -658,6 +658,13 @@ fn start_run(cfg: &McpConfig, repo: &Repo, root: &Path, args: &Value) -> Result<
         use std::os::unix::process::CommandExt;
         cmd.process_group(0); // survive the MCP client closing
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
     let child = cmd.spawn().context("starting seamlock run")?;
     std::fs::write(dir.join("pid"), child.id().to_string())?;
     std::fs::write(
@@ -692,12 +699,30 @@ fn is_alive(dir: &Path) -> bool {
     else {
         return false;
     };
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        let pid_s = pid.to_string();
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid_s}"), "/NH"])
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&pid_s))
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 fn status(root: &Path, id: &str) -> Result<String> {
@@ -820,8 +845,9 @@ fn list_runs(root: &Path) -> Result<String> {
 
 fn cancel(root: &Path, id: &str) -> Result<String> {
     let dir = run_dir(root, id)?;
-    let pid = std::fs::read_to_string(dir.join("pid"))?.trim().to_owned();
-    let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).status();
+    if let Ok(pid) = std::fs::read_to_string(dir.join("pid"))?.trim().parse::<u32>() {
+        crate::shell::kill_process_group(pid);
+    }
     Ok(format!("Sent stop signal to run `{id}`."))
 }
 

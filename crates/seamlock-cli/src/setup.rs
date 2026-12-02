@@ -39,7 +39,8 @@ pub struct SetupOptions {
 }
 
 fn has_bin(name: &str) -> bool {
-    Command::new("which")
+    let finder = if cfg!(windows) { "where" } else { "which" };
+    Command::new(finder)
         .arg(name)
         .output()
         .is_ok_and(|o| o.status.success())
@@ -47,8 +48,9 @@ fn has_bin(name: &str) -> bool {
 
 fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .context("HOME environment variable is not set")
+        .context("neither HOME nor USERPROFILE environment variable is set")
 }
 
 pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {

@@ -5,32 +5,33 @@ const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 
 const PLATFORMS = {
-  "darwin-arm64": "seamlock-darwin-arm64",
-  "darwin-x64": "seamlock-darwin-x64",
-  "linux-arm64": "seamlock-linux-arm64",
-  "linux-x64": "seamlock-linux-x64",
+  "darwin-arm64": { pkg: "seamlock-darwin-arm64", bin: "seamlock" },
+  "darwin-x64": { pkg: "seamlock-darwin-x64", bin: "seamlock" },
+  "linux-arm64": { pkg: "seamlock-linux-arm64", bin: "seamlock" },
+  "linux-x64": { pkg: "seamlock-linux-x64", bin: "seamlock" },
+  "win32-x64": { pkg: "seamlock-win32-x64", bin: "seamlock.exe" },
 };
 
 const key = `${process.platform}-${process.arch}`;
-const pkg = PLATFORMS[key];
+const entry = PLATFORMS[key];
 
-if (!pkg) {
+if (!entry) {
   console.error(
     `seamlock: unsupported platform ${key}. Supported platforms: ${Object.keys(PLATFORMS).join(", ")}.\n` +
-      "Install from source with: cargo install --git https://github.com/lucas-rus/seamlock seamlock-cli"
+      "Install from source with: cargo install seamlock-cli"
   );
   process.exit(1);
 }
 
 let binPath;
 try {
-  const pkgDir = path.dirname(require.resolve(`${pkg}/package.json`));
-  binPath = path.join(pkgDir, "bin", "seamlock");
+  const pkgDir = path.dirname(require.resolve(`${entry.pkg}/package.json`));
+  binPath = path.join(pkgDir, "bin", entry.bin);
 } catch {
   console.error(
-    `seamlock: platform package "${pkg}" is not installed.\n` +
-      "Try reinstalling without --omit=optional or install via Homebrew:\n" +
-      "  brew install lucas-rus/tap/seamlock"
+    `seamlock: platform package "${entry.pkg}" is not installed.\n` +
+      "Try reinstalling without --omit=optional, or install from crates.io:\n" +
+      "  cargo binstall seamlock-cli"
   );
   process.exit(1);
 }

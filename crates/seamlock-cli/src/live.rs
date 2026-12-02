@@ -2516,7 +2516,17 @@ pub fn hook_client(addr: &str, agent: &str, event: &str) -> i32 {
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        #[cfg(windows)]
+        {
+            let s = p.to_string_lossy();
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+        p
+    };
     let (root, path) = (canon(root), canon(path));
     path.strip_prefix(&root)
         .ok()

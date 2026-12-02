@@ -279,7 +279,7 @@ pub fn apply_claude(act: &mut AgentActivity, agent: &str, line: &str) {
 
 /// Claude Code's transcript directory for a worktree.
 fn transcript_dir(worktree: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let enc: String = worktree
         .to_string_lossy()
         .chars()

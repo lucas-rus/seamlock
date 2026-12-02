@@ -49,6 +49,16 @@ const TARGETS = [
     os: ["linux"],
     cpu: ["x64"],
     libc: ["glibc"],
+    binName: "seamlock",
+    archiveExt: ".tar.gz",
+  },
+  {
+    rustTarget: "x86_64-pc-windows-msvc",
+    pkgName: "seamlock-win32-x64",
+    os: ["win32"],
+    cpu: ["x64"],
+    binName: "seamlock.exe",
+    archiveExt: ".zip",
   },
 ];
 
@@ -72,9 +82,11 @@ fs.mkdirSync(outDir, { recursive: true });
 const optionalDependencies = {};
 
 for (const t of TARGETS) {
-  const tarball = path.join(distDir, `seamlock-v${version}-${t.rustTarget}.tar.gz`);
-  if (!fs.existsSync(tarball)) {
-    throw new Error(`Missing release tarball: ${tarball}`);
+  const ext = t.archiveExt || ".tar.gz";
+  const binName = t.binName || "seamlock";
+  const archive = path.join(distDir, `seamlock-v${version}-${t.rustTarget}${ext}`);
+  if (!fs.existsSync(archive)) {
+    throw new Error(`Missing release archive: ${archive}`);
   }
 
   const pkgDir = path.join(outDir, t.pkgName);
@@ -83,10 +95,14 @@ for (const t of TARGETS) {
 
   const extractDir = path.join(outDir, `_extract_${t.rustTarget}`);
   fs.mkdirSync(extractDir, { recursive: true });
-  execFileSync("tar", ["-xzf", tarball, "-C", extractDir]);
+  if (ext === ".zip") {
+    execFileSync("unzip", ["-q", archive, "-d", extractDir]);
+  } else {
+    execFileSync("tar", ["-xzf", archive, "-C", extractDir]);
+  }
 
-  const srcBin = path.join(extractDir, `seamlock-v${version}-${t.rustTarget}`, "seamlock");
-  const dstBin = path.join(binDir, "seamlock");
+  const srcBin = path.join(extractDir, `seamlock-v${version}-${t.rustTarget}`, binName);
+  const dstBin = path.join(binDir, binName);
   fs.copyFileSync(srcBin, dstBin);
   fs.chmodSync(dstBin, 0o755);
   fs.rmSync(extractDir, { recursive: true, force: true });
@@ -98,7 +114,7 @@ for (const t of TARGETS) {
     os: t.os,
     cpu: t.cpu,
     ...(t.libc ? { libc: t.libc } : {}),
-    files: ["bin/seamlock"],
+    files: [`bin/${binName}`],
   };
   fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n");
   optionalDependencies[t.pkgName] = version;

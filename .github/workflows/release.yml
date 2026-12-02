@@ -21,6 +21,7 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -32,15 +33,23 @@ jobs:
       - name: Package
         shell: bash
         run: |
+          set -euo pipefail
           name="seamlock-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/seamlock" README.md LICENSE* "dist/$name/" 2>/dev/null || cp "target/${{ matrix.target }}/release/seamlock" "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/seamlock.exe" README.md LICENSE* "dist/$name/" 2>/dev/null || cp "target/${{ matrix.target }}/release/seamlock.exe" "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null && sha256sum "$name.zip" > "$name.zip.sha256")
+          else
+            cp "target/${{ matrix.target }}/release/seamlock" README.md LICENSE* "dist/$name/" 2>/dev/null || cp "target/${{ matrix.target }}/release/seamlock" "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: dist/*.tar.gz*
+          path: |
+            dist/*.tar.gz*
+            dist/*.zip*
 
   release:
     needs: build
@@ -152,7 +161,7 @@ jobs:
             echo "NPM_TOKEN secret is not configured; skipping npm publish."
             exit 0
           fi
-          for pkg in seamlock-darwin-arm64 seamlock-darwin-x64 seamlock-linux-arm64 seamlock-linux-x64 seamlock; do
+          for pkg in seamlock-darwin-arm64 seamlock-darwin-x64 seamlock-linux-arm64 seamlock-linux-x64 seamlock-win32-x64 seamlock; do
             echo "Publishing $pkg..."
             (cd "build/npm/$pkg" && npm publish --access public --provenance)
           done

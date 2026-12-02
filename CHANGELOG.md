@@ -2,6 +2,13 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.3.1] - 2026-12-02
+- **OpenCode 2.x shell hook mapping:** `opencode_plugin.js` now maps `shell` and `execute` to `"Bash"` so `PostToolUse` hooks, peer-branch-merge guards, and worktree guards fire reliably on OpenCode 2.x.
+- **Worktree isolation guard:** detects and warns against cross-worktree inspection, peer/run log reading, and manual trial merges outside an agent's own worktree.
+- **Compact region-conflict notices:** moved repeated boilerplate into the one-time coordination note and tightened `regions::render` quote windows (`QUOTE_LINES = 6`), cutting notice overhead across multi-agent runs.
+- **Fixed `silent_wait` busy-loop livelock:** `Stop` now returns `"wait": true` only when it actually waited on a running teammate (`!waitable.is_empty()` and, for `producer_running`, all blockers are `Stale`), with a 2 s defense-in-depth sleep in `run.rs`.
+- **Benchmarks (DeepSeek V4.1 Flash):** 12-agent CommonMark reached `652/652`, `0` conflicts in `20.0 min` (`34.0M` tokens, `$0.99` list cost); 6-agent polyglot full-stack reached `30/30`, `0` conflicts in `8.8 min` (`7.7M` tokens, `$0.40` list cost — `-34%` wall time and `-31%` tokens vs `0.3.0`).
+
 ## [0.3.0] - 2026-12-01
 - **Renamed from Concord to Seamlock.** Updated the CLI binary (`seamlock`), Cargo crates (`seamlock-core`, `seamlock-git`, `seamlock-lang`, `seamlock-cli`), MCP tool names (`seamlock_*`), environment variables (`SEAMLOCK_*`), GitHub Action, plugin packaging, and Homebrew formula (`seamlock`).
 

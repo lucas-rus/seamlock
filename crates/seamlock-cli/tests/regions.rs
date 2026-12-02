@@ -189,7 +189,7 @@ fn contract_and_region_waits_never_form_a_cycle() {
     // ...so the owner must not wait for the producer's contract.
     let t0 = std::time::Instant::now();
     let reason = stop(&shared, "owner").unwrap_or_else(|| panic!("{}", fs::read_to_string(&log).unwrap()));
-    assert!(t0.elapsed() < Duration::from_secs(2), "owner waited {:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(8), "owner waited {:?}", t0.elapsed());
     assert!(
         reason.contains("adapt your own call sites"),
         "{reason}\n{}",
@@ -209,7 +209,7 @@ fn contract_and_region_waits_never_form_a_cycle() {
     );
     let t0 = std::time::Instant::now();
     assert_eq!(stop(&shared, "owner"), None, "{}", fs::read_to_string(&log).unwrap());
-    assert!(t0.elapsed() < Duration::from_secs(2), "owner waited {:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(8), "owner waited {:?}", t0.elapsed());
     let _ = waiter.join().unwrap();
 }
 

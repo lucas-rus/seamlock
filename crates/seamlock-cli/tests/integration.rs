@@ -85,7 +85,7 @@ fn a_branch_holding_everything_integrated_so_far_is_taken_as_its_agent_left_it()
     assert_eq!(integration.conflicts.keys().collect::<Vec<_>>(), ["p2"]);
     assert_eq!(done.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["p1", "x"]);
     assert_eq!(
-        fs::read_to_string(iwt.join("m.py")).unwrap(),
+        fs::read_to_string(iwt.join("m.py")).unwrap().replace("\r\n", "\n"),
         "a = 1\nb = 2\nc = 30 + 300\nd = 4\ne = 5\nf = 6\n"
     );
     let head = repo.rev_parse("seamlock/r1/integration").unwrap();
@@ -116,7 +116,7 @@ fn a_branch_missing_something_already_integrated_is_never_taken_whole() {
     assert_eq!(integration.conflicts.keys().collect::<Vec<_>>(), ["p1"]);
     assert!(integration.adopted.is_empty());
     assert_eq!(
-        fs::read_to_string(iwt.join("m.py")).unwrap(),
+        fs::read_to_string(iwt.join("m.py")).unwrap().replace("\r\n", "\n"),
         "a = 1\nb = 2\nc = 300\nd = 4\ne = 5\n"
     );
 }
@@ -189,7 +189,7 @@ fn branches_combined_differently_during_the_run_are_not_merged_again() {
     );
     assert_eq!(done.len(), 3);
     assert_eq!(
-        fs::read_to_string(iwt.join("m.py")).unwrap(),
+        fs::read_to_string(iwt.join("m.py")).unwrap().replace("\r\n", "\n"),
         x,
         "unions {:?} adopted {:?}",
         integration.unions,

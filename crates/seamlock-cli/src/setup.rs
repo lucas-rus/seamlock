@@ -1,7 +1,8 @@
 //! One-command MCP client setup (`seamlock setup`).
 //!
 //! Automatically connects Seamlock's MCP server to OpenCode, Claude Code,
-//! and/or Cursor with zero manual JSON editing.
+//! OpenAI Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code / Copilot,
+//! and Antigravity with zero manual config editing.
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
@@ -13,7 +14,11 @@ pub enum ClientTarget {
     All,
     Opencode,
     Claude,
+    Codex,
     Cursor,
+    Windsurf,
+    GeminiCli,
+    Vscode,
     Antigravity,
 }
 
@@ -24,9 +29,15 @@ impl std::str::FromStr for ClientTarget {
             "all" | "auto" => Ok(Self::All),
             "opencode" => Ok(Self::Opencode),
             "claude" | "claude-code" => Ok(Self::Claude),
+            "codex" | "openai-codex" => Ok(Self::Codex),
             "cursor" => Ok(Self::Cursor),
-            "antigravity" | "agy" | "gemini" => Ok(Self::Antigravity),
-            other => anyhow::bail!("unknown client {other:?} (expected: auto, opencode, claude, cursor, antigravity)"),
+            "windsurf" => Ok(Self::Windsurf),
+            "gemini-cli" | "gemini" => Ok(Self::GeminiCli),
+            "vscode" | "copilot" => Ok(Self::Vscode),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            other => anyhow::bail!(
+                "unknown client {other:?} (expected: auto, opencode, claude, codex, cursor, windsurf, gemini-cli, vscode, antigravity)"
+            ),
         }
     }
 }
@@ -59,7 +70,14 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {
 
     let want_opencode = matches!(opts.client, ClientTarget::All | ClientTarget::Opencode);
     let want_claude = matches!(opts.client, ClientTarget::All | ClientTarget::Claude);
+    let want_codex = matches!(opts.client, ClientTarget::All | ClientTarget::Codex);
     let want_cursor = matches!(opts.client, ClientTarget::All | ClientTarget::Cursor);
+    let want_windsurf = matches!(opts.client, ClientTarget::All | ClientTarget::Windsurf);
+    let want_gemini_cli = matches!(opts.client, ClientTarget::All | ClientTarget::GeminiCli);
+    let want_vscode = matches!(opts.client, ClientTarget::All | ClientTarget::Vscode);
+    let want_agy = matches!(opts.client, ClientTarget::All | ClientTarget::Antigravity);
+
+    let home = home_dir()?;
 
     if want_opencode && (opts.client == ClientTarget::Opencode || has_bin("opencode")) {
         actions.push(setup_opencode(&exe, opts.model.as_deref(), opts.project_local)?);
@@ -69,21 +87,50 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {
         actions.push(setup_claude(&exe, opts.model.as_deref(), opts.project_local)?);
     }
 
-    let cursor_dir = home_dir()?.join(".cursor");
+    let codex_dir = home.join(".codex");
+    if want_codex && (opts.client == ClientTarget::Codex || has_bin("codex") || codex_dir.is_dir()) {
+        actions.push(setup_codex(
+            &codex_dir,
+            &exe,
+            opts.model.as_deref(),
+            opts.project_local,
+        )?);
+    }
+
+    let cursor_dir = home.join(".cursor");
     if want_cursor && (opts.client == ClientTarget::Cursor || cursor_dir.is_dir()) {
         actions.push(setup_cursor(&cursor_dir, &exe, opts.model.as_deref())?);
     }
 
-    let agy_dir = home_dir()?.join(".gemini");
-    let want_agy = matches!(opts.client, ClientTarget::All | ClientTarget::Antigravity);
-    if want_agy && (opts.client == ClientTarget::Antigravity || agy_dir.join("antigravity").is_dir()) {
-        actions.push(setup_antigravity(&agy_dir, &exe, opts.model.as_deref())?);
+    let windsurf_dir = home.join(".codeium").join("windsurf");
+    if want_windsurf && (opts.client == ClientTarget::Windsurf || windsurf_dir.is_dir()) {
+        actions.push(setup_windsurf(&windsurf_dir, &exe, opts.model.as_deref())?);
+    }
+
+    let gemini_dir = home.join(".gemini");
+    if want_gemini_cli
+        && (opts.client == ClientTarget::GeminiCli || has_bin("gemini") || gemini_dir.join("settings.json").is_file())
+    {
+        actions.push(setup_gemini_cli(
+            &gemini_dir,
+            &exe,
+            opts.model.as_deref(),
+            opts.project_local,
+        )?);
+    }
+
+    if want_vscode && (opts.client == ClientTarget::Vscode || Path::new(".vscode").is_dir()) {
+        actions.push(setup_vscode(Path::new(".vscode"), &exe, opts.model.as_deref())?);
+    }
+
+    if want_agy && (opts.client == ClientTarget::Antigravity || gemini_dir.join("antigravity").is_dir()) {
+        actions.push(setup_antigravity(&gemini_dir, &exe, opts.model.as_deref())?);
     }
 
     if actions.is_empty() {
         // Default fallback: write global OpenCode config so it's ready as soon as OpenCode is installed.
         actions.push(write_opencode_json(
-            &home_dir()?.join(".config").join("opencode").join("opencode.json"),
+            &home.join(".config").join("opencode").join("opencode.json"),
             &exe,
             opts.model.as_deref(),
         )?);
@@ -181,6 +228,128 @@ fn setup_claude(exe: &str, model: Option<&str>, project_local: bool) -> Result<S
         "Claude Code: run `/plugin marketplace add lucas-rus/seamlock && /plugin install seamlock@lucas-rus-seamlock`"
             .into(),
     )
+}
+
+fn default_worker() -> &'static str {
+    if !has_bin("opencode") && has_bin("claude") {
+        "claude"
+    } else {
+        "opencode"
+    }
+}
+
+/// OpenAI Codex CLI reads `[mcp_servers.seamlock]` from `~/.codex/config.toml`
+/// (or project-local `.codex/config.toml`).
+fn setup_codex(codex_dir: &Path, exe: &str, model: Option<&str>, project_local: bool) -> Result<String> {
+    let path = if project_local {
+        PathBuf::from(".codex").join("config.toml")
+    } else {
+        codex_dir.join("config.toml")
+    };
+    write_codex_toml(&path, exe, model)
+}
+
+pub fn write_codex_toml(path: &Path, exe: &str, model: Option<&str>) -> Result<String> {
+    let existing = if path.is_file() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    // Strip any previous `[mcp_servers.seamlock]` section while preserving all other TOML tables.
+    let mut kept = Vec::new();
+    let mut skipping = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            skipping = trimmed == "[mcp_servers.seamlock]" || trimmed.starts_with("[mcp_servers.seamlock.");
+        }
+        if !skipping {
+            kept.push(line);
+        }
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let args = build_mcp_args(default_worker(), model);
+    let toml_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+    let args_list: Vec<String> = args.iter().map(|a| toml_str(a)).collect();
+    out.push_str(&format!(
+        "[mcp_servers.seamlock]\ncommand = {}\nargs = [{}]\n",
+        toml_str(exe),
+        args_list.join(", ")
+    ));
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, out)?;
+    Ok(format!("Codex CLI: wrote `seamlock` MCP entry to {}", path.display()))
+}
+
+fn setup_windsurf(windsurf_dir: &Path, exe: &str, model: Option<&str>) -> Result<String> {
+    let path = windsurf_dir.join("mcp_config.json");
+    write_mcp_servers_json(&path, "mcpServers", exe, model, "Windsurf")
+}
+
+fn setup_gemini_cli(gemini_dir: &Path, exe: &str, model: Option<&str>, project_local: bool) -> Result<String> {
+    let path = if project_local {
+        PathBuf::from(".gemini").join("settings.json")
+    } else {
+        gemini_dir.join("settings.json")
+    };
+    write_mcp_servers_json(&path, "mcpServers", exe, model, "Gemini CLI")
+}
+
+fn setup_vscode(vscode_dir: &Path, exe: &str, model: Option<&str>) -> Result<String> {
+    let path = vscode_dir.join("mcp.json");
+    let mut root = read_json_object(&path)?;
+    let servers = root
+        .entry("servers")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .context("`servers` field in .vscode/mcp.json is not an object")?;
+    servers.insert(
+        "seamlock".into(),
+        json!({
+            "type": "stdio",
+            "command": exe,
+            "args": build_mcp_args(default_worker(), model)
+        }),
+    );
+    std::fs::create_dir_all(vscode_dir)?;
+    std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(root))? + "\n")?;
+    Ok(format!(
+        "VS Code / Copilot: wrote `seamlock` MCP entry to {}",
+        path.display()
+    ))
+}
+
+fn write_mcp_servers_json(path: &Path, key: &str, exe: &str, model: Option<&str>, label: &str) -> Result<String> {
+    let mut root = read_json_object(path)?;
+    let servers = root
+        .entry(key)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| format!("`{key}` field in {} is not an object", path.display()))?;
+    servers.insert(
+        "seamlock".into(),
+        json!({
+            "command": exe,
+            "args": build_mcp_args(default_worker(), model)
+        }),
+    );
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&Value::Object(root))? + "\n")?;
+    Ok(format!("{label}: wrote `seamlock` MCP entry to {}", path.display()))
 }
 
 fn setup_cursor(cursor_dir: &Path, exe: &str, model: Option<&str>) -> Result<String> {
@@ -291,5 +460,40 @@ mod tests {
         assert!(parsed["mcp"]["other"].is_object());
         assert_eq!(parsed["mcp"]["seamlock"]["enabled"], true);
         assert_eq!(parsed["mcp"]["seamlock"]["command"][0], "/usr/local/bin/seamlock");
+    }
+
+    #[test]
+    fn write_codex_toml_preserves_other_tables_and_replaces_seamlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"npx\"\nargs = [\"-y\", \"other\"]\n\n[mcp_servers.seamlock]\ncommand = \"old\"\nargs = []\n",
+        )
+        .unwrap();
+        let msg = write_codex_toml(&cfg, "/usr/local/bin/seamlock", None).unwrap();
+        assert!(msg.contains("Codex CLI"));
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        assert!(raw.contains("model = \"o3\""), "{raw}");
+        assert!(raw.contains("[mcp_servers.other]"), "{raw}");
+        assert!(!raw.contains("command = \"old\""), "{raw}");
+        assert!(raw.contains("[mcp_servers.seamlock]"), "{raw}");
+        assert!(raw.contains("command = \"/usr/local/bin/seamlock\""), "{raw}");
+    }
+
+    #[test]
+    fn windsurf_and_vscode_entries_merge_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_msg = setup_windsurf(tmp.path(), "seamlock", None).unwrap();
+        assert!(ws_msg.contains("Windsurf"));
+        let ws: Value =
+            serde_json::from_str(&std::fs::read_to_string(tmp.path().join("mcp_config.json")).unwrap()).unwrap();
+        assert_eq!(ws["mcpServers"]["seamlock"]["command"], "seamlock");
+
+        let vs_msg = setup_vscode(tmp.path(), "seamlock", None).unwrap();
+        assert!(vs_msg.contains("VS Code"));
+        let vs: Value = serde_json::from_str(&std::fs::read_to_string(tmp.path().join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(vs["servers"]["seamlock"]["type"], "stdio");
+        assert_eq!(vs["servers"]["seamlock"]["command"], "seamlock");
     }
 }

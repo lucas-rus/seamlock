@@ -24,7 +24,7 @@
 
 ---
 
-**Seamlock** is a local Rust orchestration engine and [MCP](https://modelcontextprotocol.io) server for running multiple AI coding agents (OpenCode, Claude Code, Cursor, Antigravity) **in parallel on the same repository** without merge conflicts or silent cross-file breakage.
+**Seamlock** is a local Rust orchestration engine and [MCP](https://modelcontextprotocol.io) server for running multiple AI coding agents (**Claude Code, OpenAI Codex CLI, OpenCode, Cursor, Windsurf, Gemini CLI, VS Code / Copilot, Antigravity, or any MCP client**) **in parallel on the same repository** without merge conflicts or silent cross-file breakage.
 
 Instead of locking whole files or relying on a slow post-hoc merge agent, Seamlock tracks **symbol contracts** (signatures, types, exports, schemas, HTTP routes) and **live edit regions** across git worktrees, sending surgical notices only to affected agents and verifying every merge before it lands.
 
@@ -32,23 +32,24 @@ Instead of locking whole files or relying on a slow post-hoc merge agent, Seamlo
 
 ## Quick Start
 
-Install Seamlock and auto-connect it to your coding agents (macOS and Linux):
+Install Seamlock and auto-connect it to your coding agents (macOS, Linux, and Windows):
 
 ```bash
 # Homebrew (macOS & Linux)
 brew install lucas-rus/tap/seamlock && seamlock setup
 
-# npm / npx
+# npm / npx (macOS, Linux, Windows)
 npm install -g seamlock && seamlock setup
 
-# PyPI (uvx / pipx)
+# PyPI (uvx / pipx — macOS, Linux, Windows)
 pipx install seamlock && seamlock setup
 
 # crates.io (prebuilt via cargo-binstall, or cargo install seamlock-cli)
 cargo binstall seamlock-cli && seamlock setup
 
-# Or curl installer
+# Shell installer (macOS / Linux) or PowerShell (Windows)
 curl -fsSL https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.sh | sh -s -- --setup
+# irm https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.ps1 | iex
 ```
 
 *(From source with Rust >= 1.90: `cargo install seamlock-cli && seamlock setup`.)*
@@ -224,9 +225,15 @@ Seamlock runs locally next to your repository as a 12-tool [MCP](https://modelco
 
 ### Connect Your Client
 
-- **Automatic (OpenCode, Claude Code, Cursor, Antigravity):**
+- **Automatic (auto-detects OpenCode, Claude Code, Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code / Copilot, Antigravity):**
   ```bash
   seamlock setup
+  ```
+- **Any other MCP client (Cline, Roo Code, Zed, Continue, etc.):**
+  Add a standard stdio MCP server running `seamlock mcp` (or `npx -y seamlock mcp`).
+- **OpenAI Codex CLI (`~/.codex/config.toml`):**
+  ```bash
+  seamlock setup --client codex
   ```
 - **OpenCode (CLI):**
   ```bash

@@ -1,91 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="360" viewBox="0 0 1600 360">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#070d19"/>
-      <stop offset="55%" stop-color="#0d1729"/>
-      <stop offset="100%" stop-color="#0a192f"/>
-    </linearGradient>
-    <radialGradient id="glow1" cx="22%" cy="50%" r="45%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glow2" cx="82%" cy="35%" r="42%">
-      <stop offset="0%" stop-color="#34d399" stop-opacity="0.13"/>
-      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="markGlow" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#34d399"/>
-    </linearGradient>
-    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <circle cx="1.5" cy="1.5" r="1.1" fill="#334155" opacity="0.35"/>
-    </pattern>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="340" viewBox="0 0 1600 340">
+  <rect width="1600" height="340" rx="14" fill="#09090b"/>
+  <rect x="1" y="1" width="1598" height="338" rx="13" fill="none" stroke="#27272a" stroke-width="1.5"/>
 
-  <rect width="1600" height="360" rx="18" fill="url(#bg)"/>
-  <rect width="1600" height="360" rx="18" fill="url(#grid)"/>
-  <rect width="1600" height="360" rx="18" fill="url(#glow1)"/>
-  <rect width="1600" height="360" rx="18" fill="url(#glow2)"/>
-  <rect x="1.5" y="1.5" width="1597" height="357" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <!-- Subtle architectural vertical rule -->
+  <line x1="1120" y1="36" x2="1120" y2="304" stroke="#27272a" stroke-width="1"/>
 
-  
-    <g transform="translate(150,180) scale(1.35)">
-      <rect x="-46" y="-46" width="92" height="92" rx="22" fill="#0f172a" stroke="#1e293b" stroke-width="2.5"/>
-      <rect x="-46" y="-46" width="92" height="92" rx="22" fill="url(#markGlow)" opacity="0.22"/>
-      <!-- Left interlocking bracket (branch A) -->
-      <path d="M -22 -20 L -4 -20 C 4 -20 8 -14 8 -6 L 8 4 C 8 10 4 14 -2 14 L -10 14"
-            fill="none" stroke="#38bdf8" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
-      <!-- Right interlocking bracket (branch B) -->
-      <path d="M 22 20 L 4 20 C -4 20 -8 14 -8 6 L -8 -4 C -8 -10 -4 -14 2 -14 L 10 -14"
-            fill="none" stroke="#34d399" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
-      <!-- Center seam lock node -->
-      <circle cx="0" cy="0" r="5" fill="#f8fafc"/>
-      <circle cx="-22" cy="-20" r="4" fill="#38bdf8"/>
-      <circle cx="22" cy="20" r="4" fill="#34d399"/>
+  <!-- Geometric mark -->
+  <g transform="translate(86, 100)">
+    <rect width="140" height="140" rx="26" fill="#111114" stroke="#27272a" stroke-width="1.5"/>
+    
+    <g transform="translate(20,20) scale(1.0)">
+      <!-- Top-left interlocking half (Branch A) -->
+      <path d="M 18 22 C 18 15 23 10 30 10 H 78 C 82 10 84 14 81 17 L 69 29 H 37 V 43 H 56 L 43 56 H 26 C 21 56 18 52 18 47 Z"
+            fill="#fafafa"/>
+      <!-- Bottom-right interlocking half (Branch B) -->
+      <path d="M 82 78 C 82 85 77 90 70 90 H 22 C 18 90 16 86 19 83 L 31 71 H 63 V 57 H 44 L 57 44 H 74 C 79 44 82 48 82 53 Z"
+            fill="#fafafa" opacity="0.45"/>
+      <!-- Precision vermilion seam-lock diagonal bar -->
+      <path d="M 38 56 L 56 38 L 62 44 L 44 62 Z" fill="#e85d3f"/>
     </g>
     
-
-  <!-- Wordmark & tagline -->
-  <text x="255" y="156" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="76" font-weight="800" fill="#f8fafc" letter-spacing="-2">Seamlock</text>
-  <text x="257" y="206" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="400" fill="#94a3b8">Contract-level coherence and smart merging for parallel AI coding agents.</text>
-
-  <!-- Proof pills -->
-  <g transform="translate(257, 240)">
-    <rect x="0" y="0" width="215" height="38" rx="19" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45"/>
-    <circle cx="20" cy="19" r="5" fill="#34d399"/>
-    <text x="34" y="25" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="600" fill="#a7f3d0">652/652 CommonMark</text>
-
-    <rect x="231" y="0" width="205" height="38" rx="19" fill="#0c2236" stroke="#38bdf8" stroke-opacity="0.45"/>
-    <circle cx="251" cy="19" r="5" fill="#38bdf8"/>
-    <text x="265" y="25" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="600" fill="#bae6fd">0 Merge Conflicts</text>
-
-    <rect x="452" y="0" width="165" height="38" rx="19" fill="#171e31" stroke="#64748b" stroke-opacity="0.45"/>
-    <text x="472" y="25" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="600" fill="#cbd5e1">12 MCP Tools</text>
-
-    <rect x="633" y="0" width="175" height="38" rx="19" fill="#171e31" stroke="#64748b" stroke-opacity="0.45"/>
-    <text x="653" y="25" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="600" fill="#cbd5e1">npx seamlock</text>
   </g>
 
-  <!-- Subtle right-side flow graphic -->
-  <g transform="translate(1195, 76)" opacity="0.92">
-    <rect x="0" y="0" width="335" height="208" rx="14" fill="#09101d" stroke="#1e293b" stroke-width="1.5"/>
-    <circle cx="20" cy="18" r="4.5" fill="#ef4444" opacity="0.75"/>
-    <circle cx="35" cy="18" r="4.5" fill="#f59e0b" opacity="0.75"/>
-    <circle cx="50" cy="18" r="4.5" fill="#10b981" opacity="0.75"/>
-    <text x="72" y="22" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748b">seamlock watch</text>
-    <line x1="0" y1="34" x2="335" y2="34" stroke="#1e293b" stroke-width="1"/>
-    <text x="16" y="60" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="13" fill="#38bdf8">12/12 agents</text>
-    <text x="130" y="60" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="13" fill="#34d399">0 conflicts</text>
-    <text x="235" y="60" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="13" fill="#94a3b8">20.0 min</text>
-    <text x="16" y="92" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#38bdf8">region</text>
-    <text x="82" y="92" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#cbd5e1">inlines.py → code-spans</text>
-    <text x="16" y="118" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#a78bfa">combine</text>
-    <text x="82" y="118" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#cbd5e1">lists + headings (union)</text>
-    <text x="16" y="144" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#fbbf24">notice</text>
-    <text x="82" y="144" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#cbd5e1">send_email sig → agent-b</text>
-    <text x="16" y="170" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#34d399">done</text>
-    <text x="82" y="170" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#a7f3d0">652/652 spec tests pass</text>
-    <rect x="16" y="185" width="303" height="6" rx="3" fill="#1e293b"/>
-    <rect x="16" y="185" width="303" height="6" rx="3" fill="url(#markGlow)"/>
+  <!-- Crisp Swiss typography -->
+  <text x="268" y="162" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', Arial, sans-serif" font-size="80" font-weight="700" fill="#fafafa" letter-spacing="-3">seamlock</text>
+  <text x="272" y="214" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', Arial, sans-serif" font-size="23" font-weight="400" fill="#a1a1aa" letter-spacing="-0.2">Contract-level coherence and smart merging for parallel AI coding agents.</text>
+
+  <!-- Right-hand technical spec column (like a hardware/engineering spec plate) -->
+  <g transform="translate(1162, 82)">
+    <text x="0" y="18" font-family="'SF Mono', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace" font-size="13" fill="#71717a" letter-spacing="1.2">BENCHMARKED</text>
+    <text x="0" y="50" font-family="'SF Mono', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="700" fill="#fafafa">652/652 <tspan fill="#e85d3f" font-size="15" font-weight="600">0 CONFLICTS</tspan></text>
+
+    <line x1="0" y1="74" x2="365" y2="74" stroke="#27272a" stroke-width="1"/>
+
+    <text x="0" y="106" font-family="'SF Mono', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace" font-size="13" fill="#71717a" letter-spacing="1.2">INSTALL</text>
+    <text x="0" y="136" font-family="'SF Mono', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace" font-size="17" fill="#a1a1aa">npx seamlock  ·  uvx seamlock</text>
+    <text x="0" y="164" font-family="'SF Mono', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace" font-size="17" fill="#a1a1aa">brew install lucas-rus/tap/seamlock</text>
   </g>
 </svg>

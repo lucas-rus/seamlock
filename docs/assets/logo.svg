@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 100 100">
+  <rect width="100" height="100" rx="20" fill="#09090b"/>
+  
+    <g transform="translate(0,0) scale(1.0)">
+      <!-- Top-left interlocking half (Branch A) -->
+      <path d="M 18 22 C 18 15 23 10 30 10 H 78 C 82 10 84 14 81 17 L 69 29 H 37 V 43 H 56 L 43 56 H 26 C 21 56 18 52 18 47 Z"
+            fill="#fafafa"/>
+      <!-- Bottom-right interlocking half (Branch B) -->
+      <path d="M 82 78 C 82 85 77 90 70 90 H 22 C 18 90 16 86 19 83 L 31 71 H 63 V 57 H 44 L 57 44 H 74 C 79 44 82 48 82 53 Z"
+            fill="#fafafa" opacity="0.45"/>
+      <!-- Precision vermilion seam-lock diagonal bar -->
+      <path d="M 38 56 L 56 38 L 62 44 L 44 62 Z" fill="#e85d3f"/>
+    </g>
+    
+</svg>

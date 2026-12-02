@@ -1,12 +1,20 @@
 [package]
 name = "seamlock-cli"
-description = "The `seamlock` command-line tool"
+description = "Contract-level coherence and smart merging for parallel AI coding agents"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 authors.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/seamlock-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "seamlock-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [[bin]]
 name = "seamlock"

@@ -8,12 +8,15 @@ edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/lucas-rus/seamlock"
+readme = "README.md"
+keywords = ["ai", "agents", "git", "mcp", "merge"]
+categories = ["development-tools", "command-line-utilities"]
 authors = ["Lucas-Michael Rus-Gheorghiu"]
 
 [workspace.dependencies]
-seamlock-core = { path = "crates/seamlock-core" }
-seamlock-lang = { path = "crates/seamlock-lang" }
-seamlock-git = { path = "crates/seamlock-git" }
+seamlock-core = { path = "crates/seamlock-core", version = "0.3.1" }
+seamlock-lang = { path = "crates/seamlock-lang", version = "0.3.1" }
+seamlock-git = { path = "crates/seamlock-git", version = "0.3.1" }
 
 tree-sitter = "0.27"
 tree-sitter-python = "0.25"

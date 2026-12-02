@@ -122,3 +122,140 @@ jobs:
         run: |
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish
+
+  publish-npm:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Build npm packages
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          node packaging/npm/build_npm.mjs --version "$version" --dist dist --out build/npm --root .
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish."
+            exit 0
+          fi
+          for pkg in seamlock-darwin-arm64 seamlock-darwin-x64 seamlock-linux-arm64 seamlock-linux-x64 seamlock; do
+            echo "Publishing $pkg..."
+            (cd "build/npm/$pkg" && npm publish --access public --provenance)
+          done
+
+  publish-crates:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
+            exit 0
+          fi
+          for crate in seamlock-core seamlock-git seamlock-lang seamlock-cli; do
+            echo "Publishing $crate..."
+            cargo publish --locked -p "$crate"
+            if [ "$crate" != "seamlock-cli" ]; then
+              sleep 20
+            fi
+          done
+
+  publish-pypi:
+    needs: release
+    if: ${{ vars.ENABLE_PYPI == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Build PEP 427 binary wheels
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          python3 packaging/pypi/build_wheels.py \
+            --version "$version" \
+            --dist dist \
+            --out build/wheels \
+            --readme README.md
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: build/wheels
+
+  publish-homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Update lucas-rus/homebrew-tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          sha_mac_arm="$(cut -d' ' -f1 "dist/seamlock-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz.sha256")"
+          sha_mac_x64="$(cut -d' ' -f1 "dist/seamlock-${GITHUB_REF_NAME}-x86_64-apple-darwin.tar.gz.sha256")"
+          sha_lin_arm="$(cut -d' ' -f1 "dist/seamlock-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.tar.gz.sha256")"
+          sha_lin_x64="$(cut -d' ' -f1 "dist/seamlock-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz.sha256")"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/lucas-rus/homebrew-tap.git" tap
+          cd tap
+          python3 - "$version" "$sha_mac_arm" "$sha_mac_x64" "$sha_lin_arm" "$sha_lin_x64" <<'PY'
+          import pathlib, re, sys
+          ver, mac_arm, mac_x64, lin_arm, lin_x64 = sys.argv[1:6]
+          p = pathlib.Path("Formula/seamlock.rb")
+          text = p.read_text()
+          text = re.sub(r'version "[^"]+"', f'version "{ver}"', text, count=1)
+          shas = [mac_arm, mac_x64, lin_arm, lin_x64]
+          idx = 0
+          def repl(m):
+              nonlocal idx
+              val = f'sha256 "{shas[idx]}"'
+              idx += 1
+              return val
+          text = re.sub(r'sha256 "[0-9a-f]+"', repl, text)
+          assert idx == 4, f"Expected 4 sha256 entries, replaced {idx}"
+          p.write_text(text)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/seamlock.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "Update seamlock formula to v${version}"
+            git push origin main
+          fi

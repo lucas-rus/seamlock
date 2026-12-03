@@ -175,7 +175,7 @@ enum Command {
         /// Tools the agents may use without asking (besides file edits).
         #[arg(long, default_values_t = ["Bash(python3 -m unittest *)".to_string(), "Bash(python3 -m pytest *)".to_string()])]
         allow: Vec<String>,
-        /// Where runs are stored (default: <repo>/.seamlock/runs).
+        /// Where runs are stored (default: `<repo>/.seamlock/runs`).
         #[arg(long)]
         out: Option<PathBuf>,
         /// How long a finishing agent may wait for producers it depends on.

@@ -7,7 +7,7 @@ Versions were verified on crates.io, PyPI, npm and GitHub on 2026-11-18. Pin exa
 | Concern | Choice | Version | Why / how |
 |---|---|---|---|
 | Core language | **Rust** (edition 2024) | MSRV 1.90 | ADR-0001 |
-| Parsing, contracts, bodies | `tree-sitter` + `tree-sitter-python` | 0.27.2 / 0.25.0 | Stable API, incremental, multi-language (TypeScript later via `tree-sitter-typescript` 0.23.2). The bundled `tags.scm` has no qualified names or parameters, so Seamlock walks the syntax tree itself. |
+| Parsing, contracts, bodies | `tree-sitter` + Python, TS/JS, Rust, Go, C/C++ grammars + schema/route extractors | 0.27.x | Stable API, incremental, multi-language (`.py`, `.ts`/`.js`, `.rs`, `.go`, `.c`/`.cpp`/`.h`, `.sql`, `.prisma`, `.proto`, OpenAPI, HTTP routes). Seamlock walks the syntax tree directly to extract qualified names, structured signatures, and call sites. |
 | Precise references, type-checking | **ty** (`ty server` over LSP, `ty check`) | 0.0.x (beta, pin) | ADR-0002. LSP `references`, `callHierarchy/incomingCalls`, diagnostics. Fallbacks: basedpyright 1.40.x, pyrefly 1.4.x (stable). |
 | LSP client | `async-lsp` + `lsp-types` | 0.2.4 / 0.97 | Drive ty/basedpyright as subprocesses. |
 | Git | `git` CLI (≥ 2.38) now, **gitoxide** `gix` later | gix 0.90 (`merge`, `status`, `blob-diff`) | `git merge-tree --write-tree` is the reference behaviour. `gix::Repository::merge_trees` gives in-memory merges without subprocesses. Dirty worktrees are snapshotted with a temporary `GIT_INDEX_FILE`. |

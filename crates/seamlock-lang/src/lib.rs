@@ -3,8 +3,9 @@
 //! Language front-ends that turn source files into Seamlock symbols (with
 //! contract and body digests), import bindings and resolved references.
 //! Supported: Python ([`python`]), TypeScript/JavaScript ([`typescript`]),
-//! Rust ([`rust_lang`]), and Go ([`go_lang`]); [`index_file`] picks the
-//! front-end by file extension.
+//! Rust ([`rust_lang`]), Go ([`go_lang`]), C/C++ ([`cpp_lang`]), schema/API
+//! contracts ([`schema`]: SQL, Prisma, Protobuf, OpenAPI), and cross-language
+//! HTTP routes ([`routes`]); [`index_file`] picks the front-end by file extension.
 
 pub mod cpp_lang;
 pub mod go_lang;
@@ -74,7 +75,7 @@ pub fn is_supported_path(path: &str) -> bool {
 }
 
 /// True if `path` follows standard test-file naming conventions across
-/// Python, TypeScript/JavaScript, Rust, or Go.
+/// Python, TypeScript/JavaScript, Rust, Go, or C/C++.
 pub fn is_test_path(path: &str) -> bool {
     let p = path.trim_start_matches("./");
     let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();

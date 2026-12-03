@@ -102,7 +102,7 @@ fn symbol_def_count(display: &str) -> usize {
 }
 
 /// AST-backed symbol definition counts per `(SymbolKind, SymbolId)` for any
-/// supported language (Python, TypeScript/JavaScript, Rust, Go). Nested helper
+/// supported language (Python, TypeScript/JavaScript, Rust, Go, C/C++). Nested helper
 /// functions inside function bodies are ignored by the AST indexers, avoiding
 /// false-positive collisions on local closures.
 fn definitions(path: &str, text: &str) -> BTreeMap<(SymbolKind, String), usize> {
@@ -138,7 +138,7 @@ pub fn verify_union(path: &str, merged: &str, ours: &str, theirs: &str) -> bool 
     parses(path, merged) && duplicate_definitions(path, merged, ours, theirs).is_empty()
 }
 
-/// Whether a file's content still parses (Python, TypeScript/JavaScript, Rust, Go);
+/// Whether a file's content still parses (Python, TypeScript/JavaScript, Rust, Go, C/C++);
 /// languages Seamlock does not parse are accepted.
 pub fn parses(path: &str, content: &str) -> bool {
     match seamlock_lang::index_file(path, content) {

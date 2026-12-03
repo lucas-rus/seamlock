@@ -54,7 +54,8 @@ fn index_source(path: &str, src: &str) -> Result<FileIndex, LangError> {
 }
 
 /// Index every source file of `rev` in a supported language (Python,
-/// TypeScript/JavaScript).
+/// TypeScript/JavaScript, Rust, Go, C/C++, SQL/Prisma/Protobuf/OpenAPI schemas,
+/// and cross-language HTTP routes).
 pub fn index_revision(repo: &Repo, rev: &str, warnings: &mut Vec<String>) -> Result<BTreeMap<String, FileIndex>> {
     let paths: Vec<String> = repo
         .list_files(rev)?

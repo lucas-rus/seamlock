@@ -38,7 +38,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "seamlock_symbols",
-            "description": "List symbol contracts (functions, methods, classes/structs/traits/interfaces, types, module constants) with line spans and signatures—without function bodies. Supports Python, TypeScript/JS, Rust, and Go. Use this instead of reading whole files when checking APIs before editing or merging.",
+            "description": "List symbol contracts (functions, methods, classes/structs/traits/interfaces, types, schemas, HTTP routes, module constants) with line spans and signatures—without function bodies. Supports Python, TypeScript/JS, Rust, Go, C/C++, and SQL/Prisma/Protobuf/OpenAPI schemas. Use this instead of reading whole files when checking APIs before editing or merging.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -217,7 +217,7 @@ pub fn serve(cfg: McpConfig) -> Result<()> {
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "seamlock", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Seamlock coordinates and merges parallel coding work at the symbol/contract level (Python, TypeScript/JS, Rust, Go). Use seamlock_symbols and seamlock_diff_contracts to inspect APIs concisely, seamlock_worktrees or seamlock_analyze to detect cross-branch contract breaks, seamlock_smart_merge to merge branches safely, or seamlock_run to launch coordinated parallel agents."
+                    "instructions": "Seamlock coordinates and merges parallel coding work at the symbol/contract level (Python, TypeScript/JS, Rust, Go, C/C++, SQL/Prisma/Protobuf/OpenAPI schemas, and HTTP routes). Use seamlock_symbols and seamlock_diff_contracts to inspect APIs concisely, seamlock_worktrees or seamlock_analyze to detect cross-branch contract breaks, seamlock_smart_merge to merge branches safely, or seamlock_run to launch coordinated parallel agents."
                 }})
             }
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),

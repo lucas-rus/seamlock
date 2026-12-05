@@ -147,9 +147,10 @@ All DeepSeek runs use `opencode-go/deepseek-v4.1-flash` with default Seamlock (`
 
 | Benchmark Suite | Condition | Tests Passed | Conflicts | Wall Time | Total Tokens | List Cost |
 |---|---|---:|---:|---:|---:|---:|
-| **12-agent Python CommonMark** (652 official spec examples) | **Seamlock** | **652/652** | **0** | **20.0 min** | **34.0M** | **$0.99** |
-| | `parallel-integrator` (n=4) | 652/652 | ~9 resolved | 31.7 min | 43.8M | $1.15 |
-| | `sequential` (1 agent, `hy4` n=5) | 651.2/652 | 0 | 65.1 min *(3.1× slower)* | 34.0M | — |
+| **12-agent Python CommonMark** (652 official spec examples) | **Seamlock** (`hy4-flash`, n=3) | **652/652** | **0** | **16.3 min** | 55.3M | **$0.41** |
+| | **Seamlock** (`deepseek-v4.1-flash`) | **652/652** | **0** | **20.0 min** | **34.0M** | **$0.99** |
+| | `parallel-integrator` (`deepseek-v4.1-flash`, n=4) | 652/652 | ~9 resolved | 31.7 min | 43.8M | $1.15 |
+| | `sequential` (1 agent, `hy4` n=5) | 651.2/652 | 0 | 65.1 min *(4.0× slower)* | 34.0M | — |
 | | `parallel-off` (uncoordinated, `hy4` n=5) | 199/652 *(broken)* | ~9 unresolved | 13.7 min | 48.0M | — |
 | **6-agent Polyglot Full-Stack** (SQL + Python + TS `@/`, 30 live E2E) | **Seamlock** (n=2) | **30/30** | **0** | **8.8 min** | **7.7M** | $0.40 |
 | | `parallel-integrator` (n=3) | 30/30 | 5–6 resolved | 13.8 min | 8.2M | **$0.33** |
@@ -158,7 +159,25 @@ All DeepSeek runs use `opencode-go/deepseek-v4.1-flash` with default Seamlock (`
 | **6-agent TypeScript Dispatch App** (48 integration tests) | **Seamlock** (n=2) | **48/48** | **0** | **3.7 min** | **2.1M** | **$0.16** |
 | | `parallel-integrator` (n=2) | 48/48 | 2–3 resolved | 6.8 min | 4.0M | $0.21 |
 
-On 12-agent CommonMark, Seamlock is **37% faster**, uses **22% fewer tokens**, and costs **14% less** than an AI merge integrator. On the 6-agent polyglot full-stack suite, the current engine cuts wall time by **34%** and total tokens by **31%** compared to `v0.3.0` (`8.8 min` vs `13.3 min`, `7.7M` vs `11.1M`), running faster and using fewer total tokens than the integrator.
+On 12-agent CommonMark, Seamlock is **37% faster**, uses **22% fewer tokens**, and costs **14% less** than an AI merge integrator on DeepSeek—and with our latest early-read tracking and MRO fixes on `hy4-flash`, reaches **652/652 in 16.3 min** (`4.0×` faster than sequential, **$0.41/run**). On the 6-agent polyglot full-stack suite, the current engine cuts wall time by **34%** and total tokens by **31%** compared to `v0.3.0` (`8.8 min` vs `13.3 min`, `7.7M` vs `11.1M`), running faster and using fewer total tokens than the integrator.
+
+### Why Every Layer Matters (21-Run Controlled Ablation Study)
+
+To verify whether simpler coordination mechanisms—whole-file locks, passive overlap warnings, or turning off individual Seamlock layers—could achieve the same result, we ran 7 conditions interleaved across 3 rounds (**21 valid runs**, 12-agent CommonMark, `opencode-go/hy4-flash`; [full report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/hy4-ablations/report.md)):
+
+| Condition | What It Tests | Spec Passed | Conflicts | Wall Time | Total Tokens | Serialisation | Notice Prec. |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`parallel-regions`** | **Full Seamlock** (contracts + regions + gate + notices) | **652.0/652** | **0.0** | **16.3 min** | **55.3M** | **6.8%** | **98.9%** |
+| `parallel-allcontracts` | No contract vs. body split (every edit = contract) | 652.0/652 | 0.0 | 23.5 min *(+44%)* | 64.0M | 25.1% | 97.2% |
+| `parallel-no-notices` | Finish gate only (suppresses live notices) | 605.7/652 | 0.7 | 25.8 min *(+58%)* | 71.3M | 22.9% | — |
+| `parallel-no-gate` | Live notices only (no finish-gate enforcement) | 503.7/652 | 1.7 | 10.7 min | 34.6M | 0.0% | 93.5% |
+| `parallel-contracts` | Contracts only (no live region coherence) | 367.7/652 | 4.7 | 10.4 min | 33.6M | 0.0% | 97.6% |
+| `parallel-fileleases` | Whole-file exclusive locks (pessimistic locking) | 309.7/652 | 6.3 | 12.8 min | 41.4M | 15.9% | — |
+| `parallel-overlaps` | Passive textual overlap warnings (no gate/ownership) | 246.3/652 | 6.3 | 10.2 min | 35.0M | 0.0% | — |
+
+- **Contract vs. body separation** cuts notice volume **7.3×** (`329.7 → 45.0`), serialisation **3.7×** (`25.1% → 6.8%`), and wall time **31%** (`23.5 → 16.3 min`).
+- **Live notices + finish gate** are both required: removing notices adds **+9.5 min** and **+16M tokens** while dropping accuracy (`605.7/652`); removing the gate collapses accuracy to `503.7/652`.
+- **Whole-file locks (`fileleases`) and passive warnings (`overlaps`) fail badly** (`309.7/652` and `246.3/652`, `6.3` unresolved conflicts each)—locking a file stalls other agents (`15.9%` vs. `6.8%` serialisation) without integrating the lock holder's commits into waiting worktrees.
 
 ### Release & Benchmark History
 

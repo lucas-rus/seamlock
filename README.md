@@ -143,7 +143,7 @@ Evaluated in [`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench). On
 
 ### Latest Benchmarks (DeepSeek V4.1 Flash + Pre-Registered Baselines)
 
-All DeepSeek runs use `opencode-go/deepseek-v4.1-flash` with default Seamlock (`--mode enforce --regions --trim-outputs`) and list-price API cost ([protocol](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). The coordination engine has been unchanged since `v0.3.1` (`v0.3.2–v0.3.4` added npm/PyPI/crates.io packaging, native Windows support, and 8-client auto-setup). Across every suite, Seamlock achieved **0 merge conflicts** where the integrator had to resolve 1–10 conflicts per run:
+All DeepSeek runs use `opencode-go/deepseek-v4.1-flash` with default Seamlock (`--mode enforce --regions --trim-outputs`) and list-price API cost ([protocol](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). Across every suite, Seamlock achieved **0 merge conflicts** where the integrator had to resolve 1–10 conflicts per run:
 
 | Benchmark Suite | Condition | Tests Passed | Conflicts | Wall Time | Total Tokens | List Cost |
 |---|---|---:|---:|---:|---:|---:|
@@ -182,7 +182,7 @@ To verify whether simpler coordination mechanisms—whole-file locks, passive ov
 ### Release & Benchmark History
 
 <details>
-<summary><strong>Version-by-version progression (v0.1 → v0.3.4)</strong></summary>
+<summary><strong>Version-by-version progression (v0.1 → v0.3.5)</strong></summary>
 
 Each milestone was validated empirically on [`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench) before shipping as default:
 
@@ -192,7 +192,8 @@ Each milestone was validated empirically on [`seamlock-bench`](https://github.co
 | **v0.2.0 – v0.2.4** | Lean finish gate by default (`--no-lean` to opt out), `--trim-outputs` (8,000-char head/tail), finish-order integration, silent waits for OpenCode, base-failure filtering, process-group check timeouts. | `652/652`, `0` conflicts, `20.6 min`, `61.2M` tok, `$0.41` (`hy4`, n=3) · `20.6 min`, `34.6M` tok, `$1.00` (DeepSeek) | — |
 | **v0.3.0** | Renamed from Concord to Seamlock; added public polyglot full-stack benchmark (`projects/fullstack`, SQL + Python + TS `@/`, 30 live E2E tests). | `652/652`, `0` conflicts, `22.3 min`, `39.8M` tok, `$1.09` (DeepSeek) | `30/30`, `0` conflicts, `13.3 min`, `11.1M` tok, `$0.44` (n=3; [report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/ds-fullstack-030/report.md)) |
 | **v0.3.1** | Fixed OpenCode 2.x `shell`/`execute` hook mapping, blocked cross-worktree/log snooping, compact region-conflict notices (rules once in system note), fixed `silent_wait` livelock on rank-broken wait cycles. | `652/652`, `0` conflicts, **`20.0 min`**, **`34.0M` tok**, **`$0.99`** (DeepSeek) | `30/30`, `0` conflicts, **`8.8 min`**, **`7.7M` tok**, **`$0.40`** (n=2) |
-| **v0.3.2 – v0.3.4** *(current)* | Multi-registry distribution (npm, PyPI, crates.io, Homebrew, MCP Registry), native Windows support (`x86_64-pc-windows-msvc` + `install.ps1`), and 8-client `seamlock setup` (OpenCode, Claude Code, Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code, Antigravity). | Same coordination engine as `v0.3.1` | Same coordination engine as `v0.3.1` |
+| **v0.3.2 – v0.3.4** | Multi-registry distribution (npm, PyPI, crates.io, Homebrew, MCP Registry), native Windows support (`x86_64-pc-windows-msvc` + `install.ps1`), and 8-client `seamlock setup` (OpenCode, Claude Code, Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code, Antigravity). | Same coordination engine as `v0.3.1` | Same coordination engine as `v0.3.1` |
+| **v0.3.5** *(current)* | Mechanical Peer-Hunk Survival Gate, diff-against-base polyglot `--type-check` in gate & MRP, incremental `RepoIndex` + lock-free daemon refresh, first-class file-existence leases, early `Read`/`Grep` tracking, cycle-safe re-exports, MRO lookup, C++/Rust/Go contract fixes. | `652/652`, `0` conflicts, **`16.3 min`**, `55.3M` tok, **`$0.41`** (`hy4`, n=3; [report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/hy4-ablations/report.md)) | — |
 
 </details>
 

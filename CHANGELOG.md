@@ -2,6 +2,14 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.3.5] - 2026-12-05
+- **Mechanical Peer-Hunk Survival Gate:** after an agent removes conflict markers from a peer merge, `finish_pending_merge` now verifies zero AST syntax errors, blocks silent `git checkout --ours` resolutions that discard a peer's changes, and verifies every AST symbol newly added by the peer survives in the resolved file (`peer_hunk_clobbered`).
+- **Diff-Against-Base Polyglot Tier-2 Typecheck:** `seamlock run --type-check`, `seamlock merge --type-check`, and `seamlock typecheck --base <rev>` run native checkers (`tsc`, `ty`/`basedpyright`/`pyright`, `cargo check`, `go vet`) across root and polyglot subdirectories (`frontend/`, `backend/`, etc.) with 120 s timeouts, subtracting pre-existing baseline diagnostics via line-normalized multiset diffing and embedding results in `mrp.json` / `mrp.md`.
+- **Incremental `RepoIndex` & Lock-Free Daemon Refresh:** `RepoIndex::upsert`, `remove`, and `apply_updates` update lookup tables in `O(symbols_in_file)` instead of rebuilding the entire index per file; `PostToolUse` and `Stop` now run worktree snapshotting, base revision indexing, footprint indexing, and pairwise `regions::after_edit_unlocked` checks outside `State`'s mutex.
+- **First-Class File-Existence Leases & Finish-Gate Enforcement:** persistent `file_deleted_by` and `file_added_by` leases track deletions and new creations across both code and non-code files, delivering live notices and enforcing modify/delete and add/add conflicts at the finish gate (`file_existence_gate`).
+- **Multi-Language Contract & Resolver Hardening:** fixed early `Read`/`Grep` subscription before the first edit; added cycle-safe bounded wildcard re-export traversal (`typst` Rust resolution dropped from 4+ min hang to ~1 s); added MRO inherited `self.method()` resolution; fixed C++ pointer/reference parameter types, Rust `&self`/`&mut self`/`pub` visibility, Go pointer receivers, positional-only parameter matching, executable (`100755`) file mode preservation in union merges, and strict `ready_to_merge` / `--into` gating on `seamlock merge`.
+- **Verification & Benchmarks:** expanded bounded model checking (3-agent protocol BFS + exhaustive 4,096-topology 4-agent wait-graph deadlock check + 3-agent live git concurrency test) and completed a 21-run controlled ablation & baseline study on 12-agent CommonMark (`652/652`, `0` conflicts, `16.3 min`, `55.3M` tokens, `$0.41` list cost, `98.9%` notice precision).
+
 ## [0.3.4] - 2026-12-02
 - **Windows npm package (`seamlock-windows-x64`):** renamed from `seamlock-win32-x64` so `npx seamlock` and `npm install -g seamlock` publish cleanly on Windows without triggering npm's unscoped `win32` spam filter.
 

@@ -572,3 +572,113 @@ fn render_smart_merge_never_prints_pass_when_contract_violations_exist() {
         "must not claim branch updated when violations exist: {rendered}"
     );
 }
+
+#[test]
+fn file_existence_leases_detect_and_gate_modify_delete_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("legacy.py"), "def old():\n    return 1\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let wt_a = tmp.path().join("wt_a");
+    let wt_b = tmp.path().join("wt_b");
+    repo.worktree_add(&wt_a, "b/a", &base).unwrap();
+    repo.worktree_add(&wt_b, "b/b", &base).unwrap();
+
+    let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_millis(60)).unwrap();
+    st.add_agent("a", wt_a.clone(), "b/a".into(), "delete legacy module");
+    st.add_agent("b", wt_b.clone(), "b/b".into(), "patch legacy module");
+    let shared: Shared = Arc::new(Mutex::new(st));
+
+    // Agent `a` (rank 0) deletes `legacy.py`.
+    fs::remove_file(wt_a.join("legacy.py")).unwrap();
+    post_edit(&shared, "a", &wt_a.join("legacy.py"));
+
+    // Agent `b` (rank 1) edits `legacy.py` -> gets immediate file-existence notice.
+    fs::write(wt_b.join("legacy.py"), "def old():\n    return 2\n").unwrap();
+    let b_notice = post_edit(&shared, "b", &wt_b.join("legacy.py"));
+    assert!(
+        b_notice.contains("file-existence conflict") && b_notice.contains("legacy.py"),
+        "expected modify/delete notice, got: {b_notice}"
+    );
+
+    // While `a` is still running, `b` is held at the finish gate (waits, then blocks).
+    let b_wait = stop(&shared, "b").expect("b must be blocked while deleter `a` is running");
+    assert!(
+        b_wait.contains("file-existence conflict") && b_wait.contains("legacy.py"),
+        "{b_wait}"
+    );
+
+    // Owner `a` finishes unimpeded.
+    assert_eq!(stop(&shared, "a"), None);
+
+    // After `a` finishes, `b` (in contracts-only mode) is still blocked until it drops its edit to deleted `legacy.py`.
+    let b_block = stop(&shared, "b").expect("b must be blocked against finished deleter `a`");
+    assert!(
+        b_block.contains("deleted by finished agent `a`") && b_block.contains("legacy.py"),
+        "{b_block}"
+    );
+
+    // Once `b` removes its edit (restores base or deletes the file to align with `a`), `b` finishes cleanly.
+    fs::remove_file(wt_b.join("legacy.py")).unwrap();
+    post_edit(&shared, "b", &wt_b.join("legacy.py"));
+    assert_eq!(stop(&shared, "b"), None);
+}
+
+#[test]
+fn file_existence_leases_detect_and_gate_add_add_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("README.md"), "# base\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let wt_a = tmp.path().join("wt_a");
+    let wt_b = tmp.path().join("wt_b");
+    repo.worktree_add(&wt_a, "b/a", &base).unwrap();
+    repo.worktree_add(&wt_b, "b/b", &base).unwrap();
+
+    let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_millis(60)).unwrap();
+    st.add_agent("a", wt_a.clone(), "b/a".into(), "add config and helper");
+    st.add_agent("b", wt_b.clone(), "b/b".into(), "also add config and helper");
+    let shared: Shared = Arc::new(Mutex::new(st));
+
+    // `a` claims first-creator leases for both non-code (`config.json`) and code (`helper.py`).
+    fs::write(wt_a.join("config.json"), "{\"v\": 1}\n").unwrap();
+    fs::write(wt_a.join("helper.py"), "def f1():\n    return 1\n").unwrap();
+    post_edit(&shared, "a", &wt_a.join("config.json"));
+
+    // `b` creates the exact same paths (even with disjoint symbol names in `helper.py`!).
+    fs::write(wt_b.join("config.json"), "{\"v\": 2}\n").unwrap();
+    fs::write(wt_b.join("helper.py"), "def f2():\n    return 2\n").unwrap();
+    let b_notice = post_edit(&shared, "b", &wt_b.join("config.json"));
+    assert!(
+        b_notice.contains("config.json") && b_notice.contains("helper.py"),
+        "expected add/add notices for both non-code and code files, got: {b_notice}"
+    );
+
+    // First creator `a` finishes cleanly.
+    assert_eq!(stop(&shared, "a"), None);
+
+    // Late creator `b` is gated until it renames both colliding paths.
+    let b_block = stop(&shared, "b").expect("b must be blocked on add/add lease conflict");
+    assert!(
+        b_block.contains("config.json") && b_block.contains("helper.py"),
+        "{b_block}"
+    );
+
+    // Rename `b`'s newly created files to distinct paths -> clears gate.
+    fs::rename(wt_b.join("config.json"), wt_b.join("config_b.json")).unwrap();
+    fs::rename(wt_b.join("helper.py"), wt_b.join("helper_b.py")).unwrap();
+    post_edit(&shared, "b", &wt_b.join("config_b.json"));
+    assert_eq!(stop(&shared, "b"), None);
+}

@@ -88,6 +88,7 @@ fn every_ticket_failing_after_integration_is_repaired() {
         publish_debounce: Duration::from_millis(0),
         speculative_secs: None,
         fails_together: false,
+        type_check: false,
         lean: false,
         trim_outputs: false,
         fresh_repairs: false,

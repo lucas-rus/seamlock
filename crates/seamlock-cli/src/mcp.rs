@@ -167,7 +167,8 @@ fn tools() -> Value {
                         "enum": ["regions", "full", "contracts", "peer-merge", "file-leases", "overlap-warnings", "off"],
                         "description": "regions (default, recommended): contract coherence + region coherence + verified insertion union; full: contract coherence + peer merge; contracts: contract layer only; file-leases: exclusive whole-file locks; overlap-warnings: passive overlap alerts; off: uncoordinated baseline."
                     },
-                    "fails_together": { "type": "boolean", "description": "Run fails-together semantic verification with peer bisection at finish gate (requires test_cmd)." }
+                    "fails_together": { "type": "boolean", "description": "Run fails-together semantic verification with peer bisection at finish gate (requires test_cmd)." },
+                    "type_check": { "type": "boolean", "description": "Run Tier-2 diff-against-base native type checking (tsc, ty/pyright, cargo check, go vet) at finish gate and in MRP." }
                 },
                 "required": ["tasks"]
             }
@@ -645,6 +646,9 @@ fn start_run(cfg: &McpConfig, repo: &Repo, root: &Path, args: &Value) -> Result<
         }
     } else if args.get("fails_together").and_then(Value::as_bool).unwrap_or(false) {
         bail!("fails_together needs test_cmd");
+    }
+    if args.get("type_check").and_then(Value::as_bool).unwrap_or(false) {
+        cmd_args.push("--type-check".into());
     }
     let log = std::fs::File::create(dir.join("seamlock.log"))?;
     let mut cmd = Command::new(&cfg.seamlock_exe);

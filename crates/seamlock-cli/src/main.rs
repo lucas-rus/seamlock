@@ -139,6 +139,9 @@ enum Command {
         /// Directory to check.
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// Optional git base revision: report only newly introduced errors relative to `--base`.
+        #[arg(long)]
+        base: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -230,6 +233,10 @@ enum Command {
         /// together but pass alone (with O(log k) peer bisection).
         #[arg(long)]
         fails_together: bool,
+        /// Run Tier-2 diff-against-base native type checking (`tsc`, `ty`/`pyright`,
+        /// `cargo check`, `go vet`) at the finish gate and in the Merge-Readiness Pack.
+        #[arg(long)]
+        type_check: bool,
         /// Turn off the lean gate (on by default in enforce mode). The lean
         /// gate verifies hand-offs with the agent's acceptance check instead of
         /// an agent turn, and the check sends an agent back at most once; the
@@ -349,18 +356,12 @@ fn main() -> Result<()> {
             root,
             json,
         } => {
-            let base_root = root.or_else(|| {
-                (files.len() == 1 && files[0].is_dir()).then(|| files[0].clone())
-            });
+            let base_root = root.or_else(|| (files.len() == 1 && files[0].is_dir()).then(|| files[0].clone()));
             let mut all = Vec::new();
             for f in expand_paths(&files) {
                 let src = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
                 let rel_path = match &base_root {
-                    Some(r) => f
-                        .strip_prefix(r)
-                        .unwrap_or(&f)
-                        .to_string_lossy()
-                        .replace('\\', "/"),
+                    Some(r) => f.strip_prefix(r).unwrap_or(&f).to_string_lossy().replace('\\', "/"),
                     None => f.to_string_lossy().replace('\\', "/"),
                 };
                 let idx = index_any(&rel_path, &src)?;
@@ -371,10 +372,8 @@ fn main() -> Result<()> {
             }
             if uses {
                 let repo_idx = seamlock_lang::RepoIndex::new(all);
-                let all_syms: std::collections::BTreeSet<_> =
-                    repo_idx.symbols().map(|s| s.id.clone()).collect();
-                let all_files: std::collections::BTreeSet<_> =
-                    repo_idx.files().map(|f| f.path.clone()).collect();
+                let all_syms: std::collections::BTreeSet<_> = repo_idx.symbols().map(|s| s.id.clone()).collect();
+                let all_files: std::collections::BTreeSet<_> = repo_idx.files().map(|f| f.path.clone()).collect();
                 let resolved = repo_idx.uses_from(&all_syms, &all_files);
                 if json {
                     let syms: Vec<_> = repo_idx.symbols().cloned().collect();
@@ -501,7 +500,7 @@ fn main() -> Result<()> {
                 let ic = r_repo.rev_parse(&format!("seamlock/{run_id}/integration")).ok();
                 // Reconstruct a minimal RunReport view if only report.json exists.
                 let report_typed: RunReport = reconstruct_report(&rep_val, &dir);
-                build_mrp_for_run(&r_repo, &report_typed, ic, None)
+                build_mrp_for_run(&r_repo, &report_typed, ic, None, None)
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&mrp)?);
@@ -533,6 +532,7 @@ fn main() -> Result<()> {
             publish_debounce_ms,
             speculative_secs,
             fails_together,
+            type_check,
             no_lean,
             lean: _,
             trim_outputs,
@@ -598,6 +598,7 @@ fn main() -> Result<()> {
                     publish_debounce: Duration::from_millis(publish_debounce_ms),
                     speculative_secs,
                     fails_together,
+                    type_check,
                     lean: !no_lean,
                     trim_outputs,
                     fresh_repairs,
@@ -646,29 +647,44 @@ fn main() -> Result<()> {
                 print!("{}", seamlock_cli::plan::render_plan(&plan));
             }
         }
-        Command::Typecheck { repo, json } => match seamlock_cli::typecheck::run_type_check(&repo) {
-            Some(res) => {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
-                } else if !res.available {
-                    println!("{} not found on PATH; skipping Tier-2 type check.", res.tool);
-                } else if res.ok {
-                    println!("{} passed (0 errors).", res.tool);
-                } else {
-                    for d in &res.diagnostics {
-                        println!("{d}");
+        Command::Typecheck { repo, base, json } => {
+            let res_opt = match base {
+                Some(rev) => {
+                    let r = Repo::open(&repo)?;
+                    let base_sha = r.rev_parse(&rev)?;
+                    seamlock_cli::typecheck::run_type_check_diff(&r, &base_sha, &repo)
+                }
+                None => seamlock_cli::typecheck::run_type_check(&repo),
+            };
+            match res_opt {
+                Some(res) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if !res.available {
+                        println!("{} not found on PATH; skipping Tier-2 type check.", res.tool);
+                    } else if res.ok && res.preexisting_count > 0 {
+                        println!(
+                            "{} passed (0 new errors; {} pre-existing on base).",
+                            res.tool, res.preexisting_count
+                        );
+                    } else if res.ok {
+                        println!("{} passed (0 errors).", res.tool);
+                    } else {
+                        for d in &res.diagnostics {
+                            println!("{d}");
+                        }
+                        std::process::exit(1);
                     }
-                    std::process::exit(1);
+                }
+                None => {
+                    if json {
+                        println!("null");
+                    } else {
+                        println!("No native type checker detected.");
+                    }
                 }
             }
-            None => {
-                if json {
-                    println!("null");
-                } else {
-                    println!("No native type checker detected.");
-                }
-            }
-        },
+        }
         Command::Setup { client, model, project } => {
             let target = client.parse()?;
             let actions = seamlock_cli::setup::run_setup(&seamlock_cli::setup::SetupOptions {

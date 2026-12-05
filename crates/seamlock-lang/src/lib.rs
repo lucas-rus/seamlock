@@ -126,56 +126,166 @@ pub fn index_file(path: &str, source: &str) -> Option<Result<FileIndex, LangErro
 pub struct RepoIndex {
     files: BTreeMap<String, FileIndex>,
     by_id: HashMap<SymbolId, (String, usize)>,
+    /// Secondary entries when multiple files define the same `SymbolId`
+    /// (e.g., C++ header/source pairs or duplicate definitions).
+    by_id_dups: HashMap<SymbolId, Vec<(String, usize)>>,
     callables_by_name: HashMap<String, Vec<SymbolId>>,
     /// Module name -> its re-exports (exported name or `*`, target).
     reexports: HashMap<String, Vec<(String, String)>>,
     /// Distinct Go package module names present in the repository.
     go_modules: BTreeSet<String>,
+    /// Reference counts backing `go_modules` for O(1) incremental updates.
+    go_module_counts: HashMap<String, usize>,
 }
 
 impl RepoIndex {
     pub fn new(files: impl IntoIterator<Item = FileIndex>) -> Self {
         let mut idx = RepoIndex::default();
         for f in files {
-            idx.files.insert(f.path.clone(), f);
+            idx.upsert(f);
         }
-        idx.rebuild();
         idx
     }
 
-    /// Replace (or add) a file and rebuild lookup tables.
+    /// Replace (or add) a file and incrementally update lookup tables in
+    /// `O(symbols_in_file)` instead of rebuilding the entire repository index.
     pub fn upsert(&mut self, file: FileIndex) {
-        self.files.insert(file.path.clone(), file);
-        self.rebuild();
+        let path = file.path.clone();
+        if let Some(old) = self.files.remove(&path) {
+            self.unindex_file_entries(&path, &old);
+        }
+        self.index_file_entries(&path, &file);
+        self.files.insert(path, file);
     }
 
+    /// Remove a file and incrementally drop its entries from lookup tables.
     pub fn remove(&mut self, path: &str) {
-        self.files.remove(path);
-        self.rebuild();
+        if let Some(old) = self.files.remove(path) {
+            self.unindex_file_entries(path, &old);
+        }
     }
 
-    fn rebuild(&mut self) {
-        self.by_id.clear();
-        self.callables_by_name.clear();
-        self.reexports.clear();
-        self.go_modules.clear();
-        for (path, f) in &self.files {
-            if go_lang::is_go_path(path) && !f.module.is_empty() {
-                self.go_modules.insert(f.module.clone());
+    /// Apply a batch of file deletions and additions/modifications incrementally.
+    pub fn apply_updates(&mut self, removed: &[String], upserted: impl IntoIterator<Item = FileIndex>) {
+        for p in removed {
+            self.remove(p);
+        }
+        for f in upserted {
+            self.upsert(f);
+        }
+    }
+
+    fn insert_by_id(&mut self, id: SymbolId, path: &str, idx: usize) {
+        match self.by_id.get_mut(&id) {
+            None => {
+                self.by_id.insert(id, (path.to_owned(), idx));
             }
-            for e in &f.exports {
-                self.reexports
-                    .entry(f.module.clone())
+            Some(cur) if cur.0 == path => {
+                cur.1 = idx;
+            }
+            Some(cur) => {
+                // Match deterministic BTreeMap path order: the lexicographically
+                // greater path wins `by_id`, and the other is retained in `by_id_dups`.
+                if path > cur.0.as_str() {
+                    let old = std::mem::replace(cur, (path.to_owned(), idx));
+                    let dups = self.by_id_dups.entry(id).or_default();
+                    if let Some(existing) = dups.iter_mut().find(|(p, _)| *p == old.0) {
+                        existing.1 = old.1;
+                    } else {
+                        dups.push(old);
+                    }
+                } else {
+                    let dups = self.by_id_dups.entry(id).or_default();
+                    if let Some(existing) = dups.iter_mut().find(|(p, _)| p == path) {
+                        existing.1 = idx;
+                    } else {
+                        dups.push((path.to_owned(), idx));
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove_by_id(&mut self, id: &SymbolId, path: &str) {
+        if let Some(dups) = self.by_id_dups.get_mut(id) {
+            dups.retain(|(p, _)| p != path);
+            if dups.is_empty() {
+                self.by_id_dups.remove(id);
+            }
+        }
+        let mut promoted = None;
+        if self.by_id.get(id).is_some_and(|(p, _)| p == path) {
+            self.by_id.remove(id);
+            if let Some(dups) = self.by_id_dups.get_mut(id) {
+                if let Some((best_pos, _)) = dups.iter().enumerate().max_by(|(_, a), (_, b)| a.0.cmp(&b.0)) {
+                    promoted = Some(dups.swap_remove(best_pos));
+                }
+                if dups.is_empty() {
+                    self.by_id_dups.remove(id);
+                }
+            }
+        }
+        if let Some(entry) = promoted {
+            self.by_id.insert(id.clone(), entry);
+        }
+    }
+
+    fn index_file_entries(&mut self, path: &str, f: &FileIndex) {
+        if go_lang::is_go_path(path) && !f.module.is_empty() {
+            *self.go_module_counts.entry(f.module.clone()).or_insert(0) += 1;
+            self.go_modules.insert(f.module.clone());
+        }
+        for e in &f.exports {
+            self.reexports
+                .entry(f.module.clone())
+                .or_default()
+                .push((e.local.clone(), e.target.clone()));
+        }
+        for (i, s) in f.symbols.iter().enumerate() {
+            self.insert_by_id(s.id.clone(), path, i);
+            if matches!(s.kind, SymbolKind::Method | SymbolKind::Function) {
+                self.callables_by_name
+                    .entry(s.id.name().to_owned())
                     .or_default()
-                    .push((e.local.clone(), e.target.clone()));
+                    .push(s.id.clone());
             }
-            for (i, s) in f.symbols.iter().enumerate() {
-                self.by_id.insert(s.id.clone(), (path.clone(), i));
-                if matches!(s.kind, SymbolKind::Method | SymbolKind::Function) {
-                    self.callables_by_name
-                        .entry(s.id.name().to_owned())
-                        .or_default()
-                        .push(s.id.clone());
+        }
+    }
+
+    fn unindex_file_entries(&mut self, path: &str, f: &FileIndex) {
+        if go_lang::is_go_path(path)
+            && !f.module.is_empty()
+            && let Some(cnt) = self.go_module_counts.get_mut(&f.module)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.go_module_counts.remove(&f.module);
+                self.go_modules.remove(&f.module);
+            }
+        }
+        if !f.exports.is_empty()
+            && let Some(list) = self.reexports.get_mut(&f.module)
+        {
+            for e in &f.exports {
+                if let Some(pos) = list.iter().position(|(l, t)| l == &e.local && t == &e.target) {
+                    list.swap_remove(pos);
+                }
+            }
+            if list.is_empty() {
+                self.reexports.remove(&f.module);
+            }
+        }
+        for s in &f.symbols {
+            self.remove_by_id(&s.id, path);
+            if matches!(s.kind, SymbolKind::Method | SymbolKind::Function) {
+                let name = s.id.name();
+                if let Some(list) = self.callables_by_name.get_mut(name) {
+                    if let Some(pos) = list.iter().position(|id| id == &s.id) {
+                        list.swap_remove(pos);
+                    }
+                    if list.is_empty() {
+                        self.callables_by_name.remove(name);
+                    }
                 }
             }
         }
@@ -466,7 +576,12 @@ impl RepoIndex {
                         .then(|| self.longest_prefix(&format!("{}.{head}", file.module), tail))
                         .flatten()
                 })
-                .or_else(|| file.module.is_empty().then(|| self.longest_prefix(head, tail)).flatten())
+                .or_else(|| {
+                    file.module
+                        .is_empty()
+                        .then(|| self.longest_prefix(head, tail))
+                        .flatten()
+                })
                 .or_else(|| {
                     file.imports
                         .iter()
@@ -967,7 +1082,10 @@ mod tests {
         let files = [
             ("src/a.rs", "pub use crate::b::*;\npub use crate::c::*;\n"),
             ("src/b.rs", "pub use crate::a::*;\npub use crate::c::*;\n"),
-            ("src/c.rs", "pub use crate::a::*;\npub use crate::b::*;\npub fn real() {}\n"),
+            (
+                "src/c.rs",
+                "pub use crate::a::*;\npub use crate::b::*;\npub fn real() {}\n",
+            ),
             (
                 "src/app.rs",
                 "use crate::a::missing_fn;\nuse crate::a::real;\npub fn run() { missing_fn(); real(); }\n",
@@ -977,5 +1095,76 @@ mod tests {
         let from: BTreeSet<SymbolId> = [SymbolId::new("app.run")].into();
         let uses = r.uses_from(&from, &BTreeSet::new());
         assert!(uses.contains_key(&SymbolId::new("c.real")), "{uses:?}");
+    }
+
+    #[test]
+    fn incremental_updates_match_fresh_rebuild_across_languages() {
+        let initial = [
+            (
+                "pkg/notify/email.go",
+                "package notify\nfunc Send(to string) error { return nil }\n",
+            ),
+            (
+                "pkg/notify/sms.go",
+                "package notify\nfunc SendSms(to string) error { return nil }\n",
+            ),
+            (
+                "pkg/app/main.go",
+                "package app\nimport \"acme/pkg/notify\"\nfunc Run() { _ = notify.Send(\"a\") }\n",
+            ),
+            (
+                "lib/core.ts",
+                "export function helper(x: number): number { return x; }\n",
+            ),
+            ("lib/index.ts", "export { helper } from './core';\n"),
+            (
+                "lib/use.ts",
+                "import { helper } from './index';\nexport function go() { return helper(1); }\n",
+            ),
+            ("m.py", "def unique_fn(x):\n    return x\n"),
+            ("caller.py", "def run(obj):\n    return obj.unique_fn(1)\n"),
+        ];
+        let mut inc = RepoIndex::new(initial.iter().map(|(p, s)| crate::index_file(p, s).unwrap().unwrap()));
+
+        // Modify Go + TS files, remove one Go file (leaving pkg.notify still present via sms.go),
+        // add a second `unique_fn` (breaking uniqueness) then remove it (restoring uniqueness).
+        let updated_core = crate::index_file(
+            "lib/core.ts",
+            "export function helper(x: number, y: number): number { return x + y; }\nexport function extra() {}\n",
+        )
+        .unwrap()
+        .unwrap();
+        let updated_barrel = crate::index_file("lib/index.ts", "export * from './core';\n")
+            .unwrap()
+            .unwrap();
+        let dup_py = crate::index_file("other.py", "def unique_fn(x, y):\n    return x + y\n")
+            .unwrap()
+            .unwrap();
+        inc.apply_updates(
+            &["pkg/notify/email.go".to_owned()],
+            vec![updated_core.clone(), updated_barrel.clone(), dup_py],
+        );
+        // With two `unique_fn` definitions, unique-name fallback must NOT match.
+        let uses_dup = inc.uses_from(&[SymbolId::new("caller.run")].into(), &BTreeSet::new());
+        assert!(!uses_dup.contains_key(&SymbolId::new("m.unique_fn")), "{uses_dup:?}");
+
+        // Now remove `other.py` and `pkg/notify/sms.go` (last Go file in `pkg.notify`).
+        inc.apply_updates(&["other.py".to_owned(), "pkg/notify/sms.go".to_owned()], Vec::new());
+
+        let fresh = RepoIndex::new(inc.files().cloned());
+        let all_from: BTreeSet<SymbolId> = fresh.symbols().map(|s| s.id.clone()).collect();
+        let all_paths: BTreeSet<String> = fresh.files().map(|f| f.path.clone()).collect();
+        assert_eq!(
+            inc.uses_from(&all_from, &all_paths),
+            fresh.uses_from(&all_from, &all_paths),
+            "incremental uses_from must match fresh RepoIndex::new"
+        );
+        assert_eq!(inc.go_modules, fresh.go_modules);
+        assert!(!inc.go_modules.contains("pkg.notify"));
+        assert!(inc.go_modules.contains("pkg.app"));
+        assert!(inc.symbol(&SymbolId::new("lib.core.extra")).is_some());
+        assert!(inc.symbol(&SymbolId::new("pkg.notify.Send")).is_none());
+        let uses_restored = inc.uses_from(&[SymbolId::new("caller.run")].into(), &BTreeSet::new());
+        assert!(uses_restored.contains_key(&SymbolId::new("m.unique_fn")));
     }
 }

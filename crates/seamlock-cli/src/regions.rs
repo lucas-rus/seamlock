@@ -21,7 +21,7 @@
 //!   not finish while its work conflicts with a finished peer or with a
 //!   running lower-ranked one.
 
-use crate::live::{State, Status};
+use crate::live::{Shared, State, Status};
 use seamlock_core::SymbolKind;
 use seamlock_git::{Hunk, Repo};
 use serde_json::json;
@@ -212,23 +212,39 @@ fn can_union_cleanly(repo: &Repo, a: &str, b: &str) -> bool {
     repo.virtual_merge_union(a, b, &verify_union).ok().flatten().is_some()
 }
 
-/// After an edit of `agent`: check its latest snapshot against every peer's,
-/// and queue a notice for the yielding side of every new collision.
-pub fn after_edit(st: &mut State, agent: &str) {
-    let Some(me) = st.agents.get(agent).and_then(|a| a.snapshot.clone()) else {
-        return;
-    };
-    let peers: Vec<(String, String)> = st
-        .agents
-        .values()
-        .filter(|p| p.name != agent)
-        .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
-        .collect();
+struct PeerEditCheck {
+    peer: String,
+    found: Vec<FileConflict>,
+    pair_can_union: bool,
+}
+
+fn compute_peer_checks(repo: &Repo, me: &str, peers: &[(String, String)]) -> Vec<PeerEditCheck> {
+    let mut out = Vec::new();
     for (peer, snap) in peers {
-        if st.repo.is_ancestor(&snap, &me) || st.repo.is_ancestor(&me, &snap) {
+        if repo.is_ancestor(snap, me) || repo.is_ancestor(me, snap) {
             continue;
         }
-        let found = conflicts(&st.repo, &me, &snap);
+        let found = conflicts(repo, me, snap);
+        let pair_can_union = !found.is_empty() && found.iter().all(insert_only) && can_union_cleanly(repo, me, snap);
+        out.push(PeerEditCheck {
+            peer: peer.clone(),
+            found,
+            pair_can_union,
+        });
+    }
+    out
+}
+
+fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
+    for PeerEditCheck {
+        peer,
+        found,
+        pair_can_union,
+    } in checks
+    {
+        if !st.agents.contains_key(&peer) {
+            continue;
+        }
         let (owner, yielder) = owner_of(st, agent, &peer);
         let (owner, yielder) = (owner.to_owned(), yielder.to_owned());
         // Forget alerts of this pair that no longer conflict, so a new
@@ -249,8 +265,7 @@ pub fn after_edit(st: &mut State, agent: &str) {
         }
         // Insert/insert collisions that pass verified union merge need no
         // action at all: integration keeps both insertions (union merge).
-        let union_ok = new.iter().all(insert_only) && can_union_cleanly(&st.repo, &me, &snap);
-        if union_ok {
+        if pair_can_union && new.iter().all(insert_only) {
             for f in &new {
                 st.region_alerted
                     .insert((yielder.clone(), owner.clone(), f.file.clone()));
@@ -259,13 +274,6 @@ pub fn after_edit(st: &mut State, agent: &str) {
                 "region_union",
                 json!({ "yielder": yielder, "owner": owner, "files": new.iter().map(|f| &f.file).collect::<Vec<_>>() }),
             );
-            continue;
-        }
-        let new: Vec<FileConflict> = new
-            .into_iter()
-            .filter(|f| !insert_only(f) || !can_union_cleanly(&st.repo, &me, &snap))
-            .collect();
-        if new.is_empty() {
             continue;
         }
         // Hunks are oriented from `agent`'s side; flip them for the notice if
@@ -297,6 +305,50 @@ pub fn after_edit(st: &mut State, agent: &str) {
             a.stats.region_conflicts += 1;
         }
     }
+}
+
+/// After an edit of `agent`: check its latest snapshot against every peer's,
+/// and queue a notice for the yielding side of every new collision.
+pub fn after_edit(st: &mut State, agent: &str) {
+    let Some(me) = st.agents.get(agent).and_then(|a| a.snapshot.clone()) else {
+        return;
+    };
+    let peers: Vec<(String, String)> = st
+        .agents
+        .values()
+        .filter(|p| p.name != agent)
+        .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
+        .collect();
+    let checks = compute_peer_checks(&st.repo, &me, &peers);
+    apply_peer_checks(st, agent, checks);
+}
+
+/// Lock-free variant of [`after_edit`] for live daemon `PostToolUse` hooks:
+/// runs all pairwise `git merge-tree`, `git diff`, and `virtual_merge_union`
+/// checks outside `shared.lock()`, holding the mutex only for metadata read/write.
+pub fn after_edit_unlocked(shared: &Shared, agent: &str) {
+    let (repo, me, peers) = {
+        let st = shared.lock().expect("state");
+        let Some(me) = st.agents.get(agent).and_then(|a| a.snapshot.clone()) else {
+            return;
+        };
+        let peers: Vec<(String, String)> = st
+            .agents
+            .values()
+            .filter(|p| p.name != agent)
+            .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
+            .collect();
+        (st.repo.clone(), me, peers)
+    };
+    if peers.is_empty() {
+        return;
+    }
+    let checks = compute_peer_checks(&repo, &me, &peers);
+    let mut st = shared.lock().expect("state");
+    if st.agents.get(agent).and_then(|a| a.snapshot.as_deref()) != Some(me.as_str()) {
+        return;
+    }
+    apply_peer_checks(&mut st, agent, checks);
 }
 
 /// A hand-off just merged into an agent's worktree.

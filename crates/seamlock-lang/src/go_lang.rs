@@ -646,16 +646,23 @@ mod tests {
 
         let ch_rename = diff_symbols(&a.symbols, &b.symbols);
         assert!(
-            ch_rename.iter().filter(|x| x.is_contract_change()).all(|x| !x.is_breaking()),
+            ch_rename
+                .iter()
+                .filter(|x| x.is_contract_change())
+                .all(|x| !x.is_breaking()),
             "Go param rename must be compatible: {ch_rename:#?}"
         );
         let ch_ptr = diff_symbols(&a.symbols, &c.symbols);
         assert!(
-            ch_ptr.iter().any(|x| x.symbol.as_str().ends_with("Server.Start") && x.is_breaking()),
+            ch_ptr
+                .iter()
+                .any(|x| x.symbol.as_str().ends_with("Server.Start") && x.is_breaking()),
             "Go value->pointer receiver change must be breaking: {ch_ptr:#?}"
         );
         assert!(
-            a.refs.iter().any(|r| r.from.as_str().ends_with("Server.Start") && r.chain == vec!["Config"]),
+            a.refs
+                .iter()
+                .any(|r| r.from.as_str().ends_with("Server.Start") && r.chain == vec!["Config"]),
             "Go method must collect parameter type references: {:?}",
             a.refs
         );

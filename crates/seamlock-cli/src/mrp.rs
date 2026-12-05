@@ -414,7 +414,7 @@ pub fn smart_merge(cfg: &SmartMergeConfig) -> Result<SmartMergeReport> {
     };
 
     let type_check = if cfg.type_check && conflicts.is_empty() {
-        crate::typecheck::run_type_check(&wt)
+        crate::typecheck::run_type_check_diff(&repo, &base_commit, &wt)
     } else {
         None
     };
@@ -504,11 +504,19 @@ pub fn render_smart_merge(r: &SmartMergeReport) -> String {
     }
     if let Some(tc) = &r.type_check {
         let status = if !tc.available {
-            "skipped (not installed)"
+            "skipped (not installed)".to_owned()
+        } else if tc.ok && tc.preexisting_count > 0 {
+            format!("PASS (0 new errors; {} pre-existing on base)", tc.preexisting_count)
         } else if tc.ok {
-            "PASS"
+            "PASS".to_owned()
+        } else if tc.preexisting_count > 0 {
+            format!(
+                "FAIL ({} new error(s); {} pre-existing on base)",
+                tc.diagnostics.len(),
+                tc.preexisting_count
+            )
         } else {
-            "FAIL"
+            "FAIL".to_owned()
         };
         let _ = writeln!(s, "  Tier-2 type check ({}): {status}", tc.tool);
         if tc.available && !tc.ok {
@@ -576,6 +584,8 @@ pub struct SoundVerification {
     pub union_merged_branches: BTreeMap<String, Vec<String>>,
     pub conflicted_branches: BTreeMap<String, Vec<String>>,
     pub post_merge_contract_violations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_check: Option<crate::typecheck::TypeCheckResult>,
     pub tests_passed: bool,
     pub bisected_culprit: Option<String>,
     pub tests_output_tail: String,
@@ -614,6 +624,7 @@ pub fn build_mrp_for_run(
     report: &RunReport,
     integrated_commit: Option<String>,
     bisected_culprit: Option<String>,
+    type_check: Option<crate::typecheck::TypeCheckResult>,
 ) -> MergeReadinessPack {
     let branch_names: Vec<String> = report
         .agents
@@ -714,8 +725,10 @@ pub fn build_mrp_for_run(
 
     let agents_succeeded = report.agents.iter().filter(|a| !a.is_error).count();
     let merge_clean = report.integration.conflicts.is_empty();
+    let type_check_ok = type_check.as_ref().is_none_or(|t| !t.available || t.ok);
     let ready_to_merge = merge_clean
         && report.integration.tests_passed
+        && type_check_ok
         && agents_succeeded == report.agents.len()
         && parse_errors.is_empty()
         && duplicate_definitions.is_empty()
@@ -736,6 +749,7 @@ pub fn build_mrp_for_run(
             union_merged_branches: report.integration.unions.clone(),
             conflicted_branches: report.integration.conflicts.clone(),
             post_merge_contract_violations,
+            type_check,
             tests_passed: report.integration.tests_passed,
             bisected_culprit,
             tests_output_tail: report.integration.tests_output_tail.clone(),
@@ -815,6 +829,23 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
         "- **Post-merge contract violations**: **{}**",
         mrp.sound_verification.post_merge_contract_violations.len()
     );
+    if let Some(tc) = &mrp.sound_verification.type_check {
+        let status = if !tc.available {
+            "SKIPPED (not installed)".to_owned()
+        } else if tc.ok && tc.preexisting_count > 0 {
+            format!("PASS (0 new errors; {} pre-existing on base)", tc.preexisting_count)
+        } else if tc.ok {
+            "PASS".to_owned()
+        } else {
+            format!("FAIL ({} new error(s))", tc.diagnostics.len())
+        };
+        let _ = writeln!(s, "- **Tier-2 type check (`{}`)**: **{status}**", tc.tool);
+        if tc.available && !tc.ok {
+            for d in tc.diagnostics.iter().take(10) {
+                let _ = writeln!(s, "  - `{d}`");
+            }
+        }
+    }
     let _ = writeln!(
         s,
         "- **Integrated test suite**: **{}**",

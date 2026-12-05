@@ -68,6 +68,9 @@ pub struct RunConfig {
     pub speculative_secs: Option<u64>,
     /// Fails-together check at the finish gate (see `together`), with `test_cmd`.
     pub fails_together: bool,
+    /// Tier-2 diff-against-base native type check (`tsc`, `ty`/`pyright`, `cargo check`, `go vet`)
+    /// at the finish gate and in the final Merge-Readiness Pack.
+    pub type_check: bool,
     /// Lean gate (see `live::State::lean`).
     pub lean: bool,
     /// Trim large transient tool outputs (OpenCode plugin, `opencode_plugin.js`).
@@ -1035,9 +1038,8 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         effective_max_wait(cfg),
     )?;
     let has_real_test_cmd = !cfg.test_cmd.trim().is_empty() && cfg.test_cmd.trim() != "true";
-    let fallback_check =
-        (!cfg.no_fallback_check && cfg.mode == Mode::Enforce && cfg.contracts && has_real_test_cmd)
-            .then(|| cfg.test_cmd.clone());
+    let fallback_check = (!cfg.no_fallback_check && cfg.mode == Mode::Enforce && cfg.contracts && has_real_test_cmd)
+        .then(|| cfg.test_cmd.clone());
     let mut worktrees = BTreeMap::new();
     for t in &cfg.tasks {
         let branch = format!("seamlock/{run_id}/{}", t.name);
@@ -1059,6 +1061,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     state.enforce_gate = cfg.enforce_gate;
     state.publish_debounce = cfg.publish_debounce;
     state.together = cfg.fails_together.then(|| cfg.test_cmd.clone());
+    state.type_check = cfg.type_check;
     state.lean = cfg.lean;
     state.silent_waits = cfg.agent_cli == AgentCli::Opencode;
     if let Some(cmd) = &cfg.merge_driver {
@@ -1500,6 +1503,11 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         integration.bisected_culprit = crate::mrp::bisect_prefix_failure(&repo, &prefix_commits, &cfg.test_cmd);
     }
     let integrated_commit = Repo::open(&iwt).and_then(|r| r.rev_parse("HEAD")).ok();
+    let mrp_type_check = if cfg.type_check && integration.conflicts.is_empty() {
+        crate::typecheck::run_type_check_diff(&repo, &base, &iwt)
+    } else {
+        None
+    };
 
     let agents: Vec<AgentResult> = results.into_values().collect();
     let report = RunReport {
@@ -1523,6 +1531,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         &report,
         integrated_commit,
         report.integration.bisected_culprit.clone(),
+        mrp_type_check,
     );
     std::fs::write(run_dir.join("mrp.json"), serde_json::to_string_pretty(&mrp)?)?;
     std::fs::write(run_dir.join("mrp.md"), crate::mrp::render_mrp_markdown(&mrp))?;

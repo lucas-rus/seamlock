@@ -113,10 +113,11 @@ pub fn footprint_and_index(
     let contents = repo.read_files(branch, &to_read)?;
 
     let mut index = base_index.clone();
+    let mut removed: Vec<String> = Vec::new();
     let mut new_files: BTreeMap<String, FileIndex> = BTreeMap::new();
     for c in &py {
         if c.status == FileStatus::Deleted {
-            index.remove(&c.path);
+            removed.push(c.path.clone());
             continue;
         }
         let Some(src) = contents.get(&c.path) else { continue };
@@ -130,9 +131,7 @@ pub fn footprint_and_index(
             Err(e) => warnings.push(format!("{branch}:{}: {e}", c.path)),
         }
     }
-    for f in new_files.values() {
-        index.upsert(f.clone());
-    }
+    index.apply_updates(&removed, new_files.values().cloned());
 
     let mut changes: Vec<SymbolChange> = Vec::new();
     for c in &py {

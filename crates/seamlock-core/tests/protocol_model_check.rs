@@ -232,9 +232,7 @@ fn build_uses(agent_idx: usize, uses: &[bool; N_SYMS]) -> BTreeMap<SymbolId, Vec
 
 /// Replay a trace of actions directly on a fresh [`Directory`], asserting all
 /// safety invariants after every single transition.
-fn replay_and_verify(
-    trace: &[(usize, Action)],
-) -> (Directory, AbstractState, usize /* lease_held_events */) {
+fn replay_and_verify(trace: &[(usize, Action)]) -> (Directory, AbstractState, usize /* lease_held_events */) {
     let mut dir = Directory::new();
     let agents: [AgentId; N_AGENTS] = std::array::from_fn(|i| AgentId::new(AGENT_NAMES[i]));
     let syms: [SymbolId; N_SYMS] = std::array::from_fn(|s| SymbolId::new(SYM_NAMES[s]));
@@ -324,7 +322,10 @@ fn replay_and_verify(
                         syms[s]
                     );
                 } else {
-                    assert!(!lease_denied, "unexpected LeaseHeld when no peer held lease! trace={trace:?}");
+                    assert!(
+                        !lease_denied,
+                        "unexpected LeaseHeld when no peer held lease! trace={trace:?}"
+                    );
                     assert_eq!(dir.owner(&syms[s]), Some(ag));
                     st.sym_owner[s] = Some(idx as u8);
                 }
@@ -449,13 +450,8 @@ fn replay_and_verify(
 
         // Verify global Lease Exclusivity + Non-Blocking Compatibility after every transition.
         for (s, sym) in syms.iter().enumerate() {
-            let owners_claimed: usize = (0..N_AGENTS)
-                .filter(|&i| dir.owner(sym) == Some(&agents[i]))
-                .count();
-            assert!(
-                owners_claimed <= 1,
-                "multiple owners on {sym}! trace={trace:?}"
-            );
+            let owners_claimed: usize = (0..N_AGENTS).filter(|&i| dir.owner(sym) == Some(&agents[i])).count();
+            assert!(owners_claimed <= 1, "multiple owners on {sym}! trace={trace:?}");
             // If `sym` has ONLY compatible/body edits and no breaking/contention/dup, no consumer is gated on `sym`.
             if st.sym_breaking_ver[s] == 0 && st.sym_defined_by[s].is_none() {
                 for (i, a) in agents.iter().enumerate() {

@@ -905,7 +905,8 @@ fn helper(count: usize) -> usize { count }
         let ch_b = diff_symbols(&a.symbols, &c.symbols);
         for name in ["Client.send", "helper"] {
             assert!(
-                ch_b.iter().any(|x| x.symbol.as_str().ends_with(name) && x.is_breaking()),
+                ch_b.iter()
+                    .any(|x| x.symbol.as_str().ends_with(name) && x.is_breaking()),
                 "{name} must be breaking: {ch_b:#?}"
             );
         }

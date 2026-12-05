@@ -102,7 +102,10 @@ pub fn classify(old: &Signature, new: &Signature) -> Compat {
 
     for (oi, p) in old.params.iter().enumerate() {
         if p.kind == ParamKind::PositionalOnly {
-            let pos_i = old_pos.iter().position(|&idx| idx == oi).expect("positional-only in old_pos");
+            let pos_i = old_pos
+                .iter()
+                .position(|&idx| idx == oi)
+                .expect("positional-only in old_pos");
             // If this positional-only parameter's name moved to a different positional slot,
             // treat that as a breaking reorder (catches untyped JS/TS/Python swaps like `(a, b) -> (b, a)`).
             if let Some(moved_slot) = new_pos
@@ -139,9 +142,12 @@ pub fn classify(old: &Signature, new: &Signature) -> Compat {
                 continue;
             }
             // Slot vanished: check if the parameter moved to keyword-only or was removed.
-            if let Some(ni) = new.params.iter().enumerate().find_map(|(ni, q)| {
-                (!matched_new[ni] && q.name == p.name).then_some(ni)
-            }) {
+            if let Some(ni) = new
+                .params
+                .iter()
+                .enumerate()
+                .find_map(|(ni, q)| (!matched_new[ni] && q.name == p.name).then_some(ni))
+            {
                 matched_new[ni] = true;
                 compare_pair(p, &new.params[ni], &mut breaking, &mut compatible);
             } else {
@@ -150,22 +156,31 @@ pub fn classify(old: &Signature, new: &Signature) -> Compat {
             continue;
         }
 
-        let Some(ni) = new.params.iter().enumerate().find_map(|(ni, q)| {
-            (!matched_new[ni] && q.name == p.name).then_some(ni)
-        }) else {
+        let Some(ni) = new
+            .params
+            .iter()
+            .enumerate()
+            .find_map(|(ni, q)| (!matched_new[ni] && q.name == p.name).then_some(ni))
+        else {
             match p.kind {
                 ParamKind::VarPositional if new_has_var_pos => {
-                    if let Some(vi) = new.params.iter().enumerate().find_map(|(ni, q)| {
-                        (!matched_new[ni] && q.kind == ParamKind::VarPositional).then_some(ni)
-                    }) {
+                    if let Some(vi) = new
+                        .params
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ni, q)| (!matched_new[ni] && q.kind == ParamKind::VarPositional).then_some(ni))
+                    {
                         matched_new[vi] = true;
                     }
                     compatible.push(format!("*{} renamed", p.name));
                 }
                 ParamKind::VarKeyword if new_has_var_kw => {
-                    if let Some(vi) = new.params.iter().enumerate().find_map(|(ni, q)| {
-                        (!matched_new[ni] && q.kind == ParamKind::VarKeyword).then_some(ni)
-                    }) {
+                    if let Some(vi) = new
+                        .params
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ni, q)| (!matched_new[ni] && q.kind == ParamKind::VarKeyword).then_some(ni))
+                    {
                         matched_new[vi] = true;
                     }
                     compatible.push(format!("**{} renamed", p.name));

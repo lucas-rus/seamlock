@@ -14,7 +14,9 @@
 
 use crate::{footprint_and_index, index_revision};
 use anyhow::{Context, Result};
-use seamlock_core::{AgentId, ChangeKind, Digest, Directory, Notice, NoticeKind, SymbolId, SymbolKind, check_call};
+use seamlock_core::{
+    AgentId, ChangeKind, Digest, Directory, Notice, NoticeKind, SymbolId, SymbolKind, check_call, diff_symbols,
+};
 use seamlock_git::{FileStatus, Repo};
 use seamlock_lang::{FileIndex, RepoIndex};
 use serde::{Deserialize, Serialize};
@@ -114,6 +116,12 @@ pub struct AgentInfo {
     pub file_notes: Vec<String>,
     /// Files currently modified or read by this agent.
     pub touched_files: BTreeSet<String>,
+    /// Files currently modified or renamed in `agent`'s diff (`base..snap`).
+    pub modified_files: BTreeSet<String>,
+    /// Files currently deleted in `agent`'s diff (`base..snap`).
+    pub deleted_files: BTreeSet<String>,
+    /// Files currently newly created (`FileStatus::Added`) in `agent`'s diff (`base..snap`).
+    pub added_files: BTreeSet<String>,
     /// Timestamp of earliest unpublished contract edit (for publish debounce).
     pub unpublished_since: Option<Instant>,
     /// The ticket's acceptance check (shell command), if any.
@@ -136,6 +144,200 @@ pub struct AgentInfo {
 struct Snapshot {
     files: BTreeMap<String, FileIndex>,
     index: RepoIndex,
+}
+
+fn build_snapshot(repo: &Repo, rev: &str) -> Result<Arc<Snapshot>> {
+    let mut warnings = Vec::new();
+    let files = index_revision(repo, rev, &mut warnings)?;
+    let index = RepoIndex::new(files.values().cloned());
+    Ok(Arc::new(Snapshot { files, index }))
+}
+
+struct RefreshInputs {
+    repo: Repo,
+    wt: PathBuf,
+    base: String,
+    orig_base: String,
+    merged_revs: BTreeMap<String, String>,
+    cached: HashMap<String, Arc<Snapshot>>,
+    all_contracts: bool,
+    contracts: bool,
+    overlap_warnings: bool,
+    overlap_peers: Vec<(String, String)>,
+}
+
+struct ComputedRefresh {
+    base: String,
+    snap_commit: String,
+    fp: seamlock_core::BranchFootprint,
+    index: RepoIndex,
+    warnings: Vec<String>,
+    file_statuses: Option<Vec<seamlock_git::ChangedFile>>,
+    overlap_hits: Vec<(String, String)>,
+    new_revisions: Vec<(String, Arc<Snapshot>)>,
+}
+
+/// Pure read-only git + AST indexing work for [`State::refresh_inner`] and
+/// [`refresh_unlocked`]. Runs without holding `State`'s mutex.
+fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
+    let RefreshInputs {
+        repo,
+        wt,
+        base,
+        orig_base,
+        merged_revs,
+        mut cached,
+        all_contracts,
+        contracts,
+        overlap_warnings,
+        overlap_peers,
+    } = inputs;
+
+    let snap_commit = Repo::snapshot_worktree(&wt)?;
+    let mut new_revisions: Vec<(String, Arc<Snapshot>)> = Vec::new();
+    let mut get_snap = |rev: &str| -> Result<Arc<Snapshot>> {
+        if let Some(s) = cached.get(rev) {
+            return Ok(s.clone());
+        }
+        let s = build_snapshot(&repo, rev)?;
+        cached.insert(rev.to_owned(), s.clone());
+        new_revisions.push((rev.to_owned(), s.clone()));
+        Ok(s)
+    };
+
+    let base_snap = get_snap(&base)?;
+    let orig_snap = get_snap(&orig_base)?;
+    let mut peer_snaps: Vec<Arc<Snapshot>> = Vec::new();
+    for rev in merged_revs.values() {
+        if let Ok(ps) = get_snap(rev) {
+            peer_snaps.push(ps);
+        }
+    }
+
+    let mut warnings = Vec::new();
+    let (mut fp, index) = footprint_and_index(
+        &repo,
+        &base,
+        &snap_commit,
+        &base_snap.files,
+        &base_snap.index,
+        &mut warnings,
+    )?;
+
+    // Filter out symbol changes and use sites that came verbatim from a
+    // merged peer (prevents phantom contract notices when multi-peer bases
+    // could not be virtual-merged cleanly).
+    if !peer_snaps.is_empty() {
+        let mut filtered = Vec::with_capacity(fp.changes.len());
+        for mut c in fp.changes {
+            let cur = index.symbol(&c.symbol);
+            let mut drop_change = false;
+            for ps in &peer_snaps {
+                match (cur, ps.index.symbol(&c.symbol)) {
+                    (Some(as_), Some(ps_)) => {
+                        if as_.contract.digest == ps_.contract.digest && as_.body == ps_.body {
+                            drop_change = true;
+                            break;
+                        }
+                        if as_.contract.digest == ps_.contract.digest
+                            && matches!(c.kind, ChangeKind::Added | ChangeKind::ContractChanged)
+                        {
+                            c.kind = ChangeKind::BodyChanged;
+                            c.before = Some(ps_.contract.clone());
+                        }
+                    }
+                    (None, None) if c.kind == ChangeKind::Removed && orig_snap.index.symbol(&c.symbol).is_some() => {
+                        drop_change = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !drop_change {
+                filtered.push(c);
+            }
+        }
+        fp.changes = filtered;
+
+        for sites in fp.uses.values_mut() {
+            sites.retain(|u| {
+                let t = u.text.trim();
+                t.is_empty()
+                    || !peer_snaps.iter().any(|ps| {
+                        ps.files
+                            .get(&u.path)
+                            .is_some_and(|f| f.refs.iter().any(|r| r.text.trim() == t))
+                    })
+            });
+        }
+        fp.uses.retain(|_, v| !v.is_empty());
+    }
+
+    // Ablation A1 (`--all-contracts`): treat every body change as a
+    // breaking contract modification (no contract vs. body separation).
+    if all_contracts {
+        for c in &mut fp.changes {
+            if c.kind == ChangeKind::BodyChanged {
+                c.kind = ChangeKind::ContractChanged;
+                let body_hex = index.symbol(&c.symbol).map(|s| s.body.0.as_str()).unwrap_or("body");
+                if let Some(after) = &mut c.after {
+                    after.digest = Digest::of(&format!("{}:{body_hex}", after.digest.0));
+                    after.signature = None;
+                }
+            }
+        }
+    }
+
+    let file_statuses = if contracts {
+        repo.changed_files(&base, &snap_commit).ok()
+    } else {
+        None
+    };
+
+    let mut overlap_hits = Vec::new();
+    if overlap_warnings {
+        for (peer, psnap) in overlap_peers {
+            for fc in crate::regions::conflicts(&repo, &snap_commit, &psnap) {
+                overlap_hits.push((peer.clone(), fc.file));
+            }
+        }
+    }
+
+    Ok(ComputedRefresh {
+        base,
+        snap_commit,
+        fp,
+        index,
+        warnings,
+        file_statuses,
+        overlap_hits,
+        new_revisions,
+    })
+}
+
+fn ensure_revision_unlocked(shared: &Shared, rev: &str) {
+    let repo = {
+        let st = shared.lock().expect("state");
+        if st.revisions.contains_key(rev) {
+            return;
+        }
+        st.repo.clone()
+    };
+    if let Ok(snap) = build_snapshot(&repo, rev) {
+        let mut st = shared.lock().expect("state");
+        st.revisions.entry(rev.to_owned()).or_insert(snap);
+    }
+}
+
+fn refresh_unlocked(shared: &Shared, agent: &str, force_publish: bool) -> Result<()> {
+    let inputs = {
+        let st = shared.lock().expect("state");
+        st.collect_refresh_inputs(agent)?
+    };
+    let computed = compute_refresh(inputs)?;
+    let mut st = shared.lock().expect("state");
+    st.apply_computed_refresh(agent, force_publish, computed);
+    Ok(())
 }
 
 pub struct State {
@@ -179,12 +381,18 @@ pub struct State {
     pub(crate) waiting: BTreeMap<String, BTreeSet<String>>,
     /// Active whole-file exclusive leases (`file -> owner`) for Baseline B3.
     pub(crate) file_owners: BTreeMap<String, String>,
+    /// Persistent file-deletion leases (`file -> deleter agent`).
+    pub(crate) file_deleted_by: BTreeMap<String, String>,
+    /// Persistent file-creation leases (`file -> first creator agent`).
+    pub(crate) file_added_by: BTreeMap<String, String>,
     /// Passive overlap alerts already sent (`(agent, peer, file)`) for Baseline B4.
     pub(crate) overlap_alerted: BTreeSet<(String, String, String)>,
     /// Structural file alerts already sent (`(agent, peer, file)`).
     pub(crate) structural_alerted: BTreeSet<(String, String, String)>,
     /// Fails-together check at the finish gate: the test command, if enabled.
     pub together: Option<String>,
+    /// Tier-2 diff-against-base native type check (`--type-check`) at the finish gate.
+    pub type_check: bool,
     /// Lean gate (enforce mode): silent hand-offs when the merge breaks none
     /// of the agent's acceptance-check tests, and at most one check block.
     pub lean: bool,
@@ -239,9 +447,12 @@ impl State {
             finishes: 0,
             waiting: BTreeMap::new(),
             file_owners: BTreeMap::new(),
+            file_deleted_by: BTreeMap::new(),
+            file_added_by: BTreeMap::new(),
             overlap_alerted: BTreeSet::new(),
             structural_alerted: BTreeSet::new(),
             together: None,
+            type_check: false,
             lean: false,
             together_cache: HashMap::new(),
             revisions: HashMap::new(),
@@ -275,6 +486,9 @@ impl State {
                 region_notes: Vec::new(),
                 file_notes: Vec::new(),
                 touched_files: BTreeSet::new(),
+                modified_files: BTreeSet::new(),
+                deleted_files: BTreeSet::new(),
+                added_files: BTreeSet::new(),
                 unpublished_since: None,
                 check: None,
                 check_failures: None,
@@ -350,10 +564,7 @@ impl State {
         if let Some(s) = self.revisions.get(rev) {
             return Ok(s.clone());
         }
-        let mut warnings = Vec::new();
-        let files = index_revision(&self.repo, rev, &mut warnings)?;
-        let index = RepoIndex::new(files.values().cloned());
-        let snap = Arc::new(Snapshot { files, index });
+        let snap = build_snapshot(&self.repo, rev)?;
         self.revisions.insert(rev.to_owned(), snap.clone());
         Ok(snap)
     }
@@ -375,101 +586,62 @@ impl State {
         self.refresh_inner(agent, false)
     }
 
-    fn refresh_inner(&mut self, agent: &str, force_publish: bool) -> Result<()> {
-        let (wt, base, merged_revs) = {
-            let a = self.agents.get(agent).context("unknown agent")?;
-            (a.worktree.clone(), a.base.clone(), a.merged_revs.clone())
+    fn collect_refresh_inputs(&self, agent: &str) -> Result<RefreshInputs> {
+        let a = self.agents.get(agent).context("unknown agent")?;
+        let mut cached = HashMap::new();
+        for rev in std::iter::once(a.base.as_str())
+            .chain(std::iter::once(self.base.as_str()))
+            .chain(a.merged_revs.values().map(String::as_str))
+        {
+            if let Some(s) = self.revisions.get(rev) {
+                cached.insert(rev.to_owned(), s.clone());
+            }
+        }
+        let overlap_peers = if self.overlap_warnings {
+            self.agents
+                .values()
+                .filter(|p| p.name != agent)
+                .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
+                .collect()
+        } else {
+            Vec::new()
         };
-        let snap_commit = Repo::snapshot_worktree(&wt)?;
-        let base_snap = self.revision(&base)?;
-        let orig_snap = self.revision(&self.base.clone())?;
-        let mut peer_snaps: Vec<Arc<Snapshot>> = Vec::new();
-        for rev in merged_revs.values() {
-            if let Ok(ps) = self.revision(rev) {
-                peer_snaps.push(ps);
-            }
-        }
-        let mut warnings = Vec::new();
-        let (mut fp, index) = footprint_and_index(
-            &self.repo,
-            &base,
-            &snap_commit,
-            &base_snap.files,
-            &base_snap.index,
-            &mut warnings,
-        )?;
+        Ok(RefreshInputs {
+            repo: self.repo.clone(),
+            wt: a.worktree.clone(),
+            base: a.base.clone(),
+            orig_base: self.base.clone(),
+            merged_revs: a.merged_revs.clone(),
+            cached,
+            all_contracts: self.all_contracts,
+            contracts: self.contracts,
+            overlap_warnings: self.overlap_warnings,
+            overlap_peers,
+        })
+    }
 
-        // Filter out symbol changes and use sites that came verbatim from a
-        // merged peer (prevents phantom contract notices when multi-peer bases
-        // could not be virtual-merged cleanly).
-        if !peer_snaps.is_empty() {
-            let mut filtered = Vec::with_capacity(fp.changes.len());
-            for mut c in fp.changes {
-                let cur = index.symbol(&c.symbol);
-                let mut drop_change = false;
-                for ps in &peer_snaps {
-                    match (cur, ps.index.symbol(&c.symbol)) {
-                        (Some(as_), Some(ps_)) => {
-                            if as_.contract.digest == ps_.contract.digest && as_.body == ps_.body {
-                                drop_change = true;
-                                break;
-                            }
-                            if as_.contract.digest == ps_.contract.digest
-                                && matches!(c.kind, ChangeKind::Added | ChangeKind::ContractChanged)
-                            {
-                                c.kind = ChangeKind::BodyChanged;
-                                c.before = Some(ps_.contract.clone());
-                            }
-                        }
-                        (None, None)
-                            if c.kind == ChangeKind::Removed && orig_snap.index.symbol(&c.symbol).is_some() =>
-                        {
-                            drop_change = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                if !drop_change {
-                    filtered.push(c);
-                }
-            }
-            fp.changes = filtered;
-
-            for sites in fp.uses.values_mut() {
-                sites.retain(|u| {
-                    let t = u.text.trim();
-                    t.is_empty()
-                        || !peer_snaps.iter().any(|ps| {
-                            ps.files
-                                .get(&u.path)
-                                .is_some_and(|f| f.refs.iter().any(|r| r.text.trim() == t))
-                        })
-                });
-            }
-            fp.uses.retain(|_, v| !v.is_empty());
+    fn apply_computed_refresh(&mut self, agent: &str, force_publish: bool, c: ComputedRefresh) {
+        for (rev, snap) in c.new_revisions {
+            self.revisions.entry(rev).or_insert(snap);
         }
-
-        // Ablation A1 (`--all-contracts`): treat every body change as a
-        // breaking contract modification (no contract vs. body separation).
-        if self.all_contracts {
-            for c in &mut fp.changes {
-                if c.kind == ChangeKind::BodyChanged {
-                    c.kind = ChangeKind::ContractChanged;
-                    let body_hex = index.symbol(&c.symbol).map(|s| s.body.0.as_str()).unwrap_or("body");
-                    if let Some(after) = &mut c.after {
-                        after.digest = Digest::of(&format!("{}:{body_hex}", after.digest.0));
-                        after.signature = None;
-                    }
-                }
-            }
+        if self.agents.get(agent).is_none_or(|a| a.base != c.base) {
+            return;
         }
+        let ComputedRefresh {
+            snap_commit,
+            fp,
+            index,
+            warnings,
+            file_statuses,
+            overlap_hits,
+            ..
+        } = c;
 
         let id = AgentId::new(agent);
         let mut notices = Vec::new();
         if self.contracts {
             notices.extend(self.dir.observe_footprint(&id, &fp.changes, fp.uses.clone()));
-            let has_contract_edit = fp.changes.iter().any(|c| c.is_contract_change());
+            let has_contract_edit = fp.changes.iter().any(|ch| ch.is_contract_change());
             if self.publish_debounce.is_zero() || force_publish {
                 notices.extend(self.dir.publish_all(&id));
                 if let Some(a) = self.agents.get_mut(agent) {
@@ -497,11 +669,11 @@ impl State {
         let summary: Vec<Value> = fp
             .changes
             .iter()
-            .map(|c| {
+            .map(|ch| {
                 json!({
-                    "symbol": c.symbol,
-                    "kind": match &c.kind {
-                        ChangeKind::ContractChanged => if c.is_breaking() { "contract_breaking" } else { "contract_compatible" },
+                    "symbol": ch.symbol,
+                    "kind": match &ch.kind {
+                        ChangeKind::ContractChanged => if ch.is_breaking() { "contract_breaking" } else { "contract_compatible" },
                         ChangeKind::BodyChanged => "body",
                         ChangeKind::Added => "added",
                         ChangeKind::Removed => "removed",
@@ -517,17 +689,35 @@ impl State {
         if let Some(a) = self.agents.get_mut(agent) {
             a.index = Some(index);
             a.stats.footprint_refreshes += 1;
-            a.snapshot = Some(snap_commit.clone());
+            a.snapshot = Some(snap_commit);
             a.touched_files.extend(fp.changed_files.iter().cloned());
         }
-        self.check_file_layers(agent, &base, &snap_commit, &fp.changed_files);
+        self.check_file_layers(agent, &fp.changed_files, file_statuses.as_deref(), &overlap_hits);
         self.route(notices);
+    }
+
+    fn refresh_inner(&mut self, agent: &str, force_publish: bool) -> Result<()> {
+        let inputs = self.collect_refresh_inputs(agent)?;
+        let computed = compute_refresh(inputs)?;
+        self.apply_computed_refresh(agent, force_publish, computed);
         Ok(())
     }
 
-    /// Structural file-existence checks, Baseline B3 (`--file-leases`), and
-    /// Baseline B4 (`--overlap-warnings`).
-    fn check_file_layers(&mut self, agent: &str, base: &str, snap_commit: &str, changed_files: &BTreeSet<String>) {
+    fn have_merged(&self, a: &str, b: &str) -> bool {
+        self.agents.get(a).is_some_and(|x| x.merged_producers.contains(b))
+            || self.agents.get(b).is_some_and(|x| x.merged_producers.contains(a))
+    }
+
+    /// Structural file-existence leases (modify/delete & add/add across code
+    /// and non-code files), Baseline B3 (`--file-leases`), and Baseline B4
+    /// (`--overlap-warnings`).
+    fn check_file_layers(
+        &mut self,
+        agent: &str,
+        changed_files: &BTreeSet<String>,
+        file_statuses: Option<&[seamlock_git::ChangedFile]>,
+        overlap_hits: &[(String, String)],
+    ) {
         // 1. Baseline B3: Exclusive whole-file leases.
         if self.file_leases {
             for f in changed_files {
@@ -554,74 +744,313 @@ impl State {
 
         // 2. Baseline B4: Clash/Grove passive textual overlap warnings.
         if self.overlap_warnings {
-            let peers: Vec<(String, String)> = self
-                .agents
-                .values()
-                .filter(|p| p.name != agent)
-                .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
+            for (peer, file) in overlap_hits {
+                if self
+                    .overlap_alerted
+                    .insert((agent.to_owned(), peer.clone(), file.clone()))
+                    && let Some(a) = self.agents.get_mut(agent)
+                {
+                    a.file_notes.push(format!(
+                        "[seamlock] overlap warning: your changes in `{file}` overlap textually with agent `{peer}`."
+                    ));
+                }
+            }
+        }
+
+        // 3. First-class file-existence leases (modify/delete & add/add across all files).
+        if self.contracts
+            && let Some(statuses) = file_statuses
+        {
+            let mut cur_deleted = BTreeSet::new();
+            let mut cur_added = BTreeSet::new();
+            let mut cur_modified = BTreeSet::new();
+            for cf in statuses {
+                match cf.status {
+                    FileStatus::Deleted => {
+                        cur_deleted.insert(cf.path.clone());
+                    }
+                    FileStatus::Added => {
+                        cur_added.insert(cf.path.clone());
+                    }
+                    FileStatus::Modified => {
+                        cur_modified.insert(cf.path.clone());
+                    }
+                }
+            }
+            if let Some(a) = self.agents.get_mut(agent) {
+                a.deleted_files = cur_deleted.clone();
+                a.added_files = cur_added.clone();
+                a.modified_files = cur_modified.clone();
+            }
+
+            // Release deletion leases if `agent` restored a previously deleted file.
+            let released_deletes: Vec<String> = self
+                .file_deleted_by
+                .iter()
+                .filter(|(p, owner)| owner.as_str() == agent && !cur_deleted.contains(*p))
+                .map(|(p, _)| p.clone())
                 .collect();
-            for (peer, psnap) in peers {
-                for fc in crate::regions::conflicts(&self.repo, snap_commit, &psnap) {
+            for p in released_deletes {
+                self.file_deleted_by.remove(&p);
+                if let Some(next_owner) = self
+                    .agents
+                    .values()
+                    .filter(|a| a.name != agent && a.deleted_files.contains(&p))
+                    .min_by_key(|a| a.rank)
+                    .map(|a| a.name.clone())
+                {
+                    self.file_deleted_by.insert(p.clone(), next_owner);
+                }
+                self.structural_alerted
+                    .retain(|(a, b, f)| !(f == &p && (a == agent || b == agent)));
+            }
+
+            // Release creation leases if `agent` removed or renamed its newly created file.
+            let released_adds: Vec<String> = self
+                .file_added_by
+                .iter()
+                .filter(|(p, owner)| owner.as_str() == agent && !cur_added.contains(*p))
+                .map(|(p, _)| p.clone())
+                .collect();
+            for p in released_adds {
+                self.file_added_by.remove(&p);
+                if let Some(next_owner) = self
+                    .agents
+                    .values()
+                    .filter(|a| a.name != agent && a.added_files.contains(&p))
+                    .min_by_key(|a| a.rank)
+                    .map(|a| a.name.clone())
+                {
+                    self.file_added_by.insert(p.clone(), next_owner);
+                }
+                self.structural_alerted
+                    .retain(|(a, b, f)| !(f == &p && (a == agent || b == agent)));
+            }
+
+            // Claim deletion leases & emit modify/delete (or read/delete) notices.
+            for path in &cur_deleted {
+                self.file_deleted_by
+                    .entry(path.clone())
+                    .or_insert_with(|| agent.to_owned());
+                let peers: Vec<(String, bool)> = self
+                    .agents
+                    .values()
+                    .filter(|p| {
+                        p.name != agent
+                            && !self.have_merged(agent, &p.name)
+                            && (p.modified_files.contains(path) || p.touched_files.contains(path))
+                    })
+                    .map(|p| (p.name.clone(), p.modified_files.contains(path)))
+                    .collect();
+                for (peer, peer_modified) in peers {
                     if self
-                        .overlap_alerted
-                        .insert((agent.to_owned(), peer.clone(), fc.file.clone()))
-                        && let Some(a) = self.agents.get_mut(agent)
+                        .structural_alerted
+                        .insert((peer.clone(), agent.to_owned(), path.clone()))
+                        && let Some(p) = self.agents.get_mut(&peer)
                     {
-                        a.file_notes.push(format!(
-                            "[seamlock] overlap warning: your changes in `{}` overlap textually with agent `{peer}`.",
-                            fc.file
+                        p.file_notes.push(format!(
+                            "[seamlock] file-existence conflict: agent `{agent}` deleted `{path}` while you read or modified it."
+                        ));
+                    }
+                    if peer_modified
+                        && self
+                            .structural_alerted
+                            .insert((agent.to_owned(), peer.clone(), path.clone()))
+                    {
+                        self.log(
+                            "file_existence_conflict",
+                            json!({ "kind": "modify_delete", "agent": agent, "peer": peer, "path": path }),
+                        );
+                        if let Some(a) = self.agents.get_mut(agent) {
+                            a.file_notes.push(format!(
+                                "[seamlock] file-existence conflict: you deleted `{path}`, which agent `{peer}` has modified. \
+                                 Coordinate or restore `{path}`, or Seamlock will hold conflicting modify/delete changes at the finish gate."
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Detect edits to files already deleted by another agent.
+            for path in &cur_modified {
+                if let Some(deleter) = self.file_deleted_by.get(path).cloned()
+                    && deleter != agent
+                    && !self.have_merged(agent, &deleter)
+                    && self
+                        .agents
+                        .get(&deleter)
+                        .is_some_and(|d| d.deleted_files.contains(path))
+                {
+                    if self
+                        .structural_alerted
+                        .insert((agent.to_owned(), deleter.clone(), path.clone()))
+                    {
+                        self.log(
+                            "file_existence_conflict",
+                            json!({ "kind": "modify_delete", "agent": agent, "peer": deleter, "path": path }),
+                        );
+                        if let Some(a) = self.agents.get_mut(agent) {
+                            a.file_notes.push(format!(
+                                "[seamlock] file-existence conflict: `{path}` was deleted by agent `{deleter}`. \
+                                 Avoid modifying a deleted file; Seamlock will hold conflicting modify/delete changes at the finish gate."
+                            ));
+                        }
+                    }
+                    if self
+                        .structural_alerted
+                        .insert((deleter.clone(), agent.to_owned(), path.clone()))
+                        && let Some(d) = self.agents.get_mut(&deleter)
+                    {
+                        d.file_notes.push(format!(
+                            "[seamlock] file-existence conflict: agent `{agent}` modified `{path}`, which you deleted."
+                        ));
+                    }
+                }
+            }
+
+            // Claim first-creator file-existence leases across both code and non-code files.
+            for path in &cur_added {
+                match self.file_added_by.get(path).cloned() {
+                    None => {
+                        self.file_added_by.insert(path.clone(), agent.to_owned());
+                    }
+                    Some(owner) if owner == agent => {}
+                    Some(owner) if !self.have_merged(agent, &owner) => {
+                        if self
+                            .structural_alerted
+                            .insert((agent.to_owned(), owner.clone(), path.clone()))
+                        {
+                            self.log(
+                                "file_existence_conflict",
+                                json!({ "kind": "add_add", "agent": agent, "peer": owner, "path": path }),
+                            );
+                            if let Some(a) = self.agents.get_mut(agent) {
+                                a.file_notes.push(format!(
+                                    "[seamlock] file-existence conflict: `{path}` was already created by agent `{owner}`. \
+                                     Rename your new file to a distinct path, or wait for `{owner}` to finish so Seamlock can integrate it cleanly."
+                                ));
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Evaluate first-class file-existence leases (modify/delete and add/add)
+    /// for `agent` at the finish gate.
+    fn file_existence_gate(&self, agent: &str) -> FileExistenceGate {
+        if !self.contracts {
+            return FileExistenceGate::Clear;
+        }
+        let Some(me) = self.agents.get(agent) else {
+            return FileExistenceGate::Clear;
+        };
+        let mut wait_owners: BTreeSet<String> = BTreeSet::new();
+        let mut running_items: Vec<String> = Vec::new();
+        let mut block_items: Vec<String> = Vec::new();
+        let mut has_mod_del = false;
+        let mut has_add_add = false;
+
+        // 1a. `agent` modified a file that a peer deleted.
+        for path in &me.modified_files {
+            if let Some(deleter) = self.file_deleted_by.get(path)
+                && deleter != agent
+                && !self.have_merged(agent, deleter)
+                && let Some(peer) = self.agents.get(deleter)
+                && peer.deleted_files.contains(path)
+            {
+                let peer_owns = peer.status.done() || peer.rank < me.rank;
+                if peer_owns {
+                    has_mod_del = true;
+                    if !peer.status.done() {
+                        wait_owners.insert(deleter.clone());
+                        running_items.push(format!(
+                            "`{path}` was deleted by running agent `{deleter}` while you modified it"
+                        ));
+                    } else if !(self.regions || self.peer_merge) {
+                        block_items.push(format!(
+                            "`{path}` was deleted by finished agent `{deleter}` while you modified it \
+                             (drop your edits to `{path}` or move your code to an active file)"
                         ));
                     }
                 }
             }
         }
 
-        // 3. Structural file-existence conflicts (deletes vs. reads/edits, duplicate non-code creations).
-        if self.contracts
-            && let Ok(statuses) = self.repo.changed_files(base, snap_commit)
-        {
-            for cf in statuses {
-                if cf.status == FileStatus::Deleted {
-                    let readers: Vec<String> = self
-                        .agents
-                        .values()
-                        .filter(|p| p.name != agent && p.touched_files.contains(&cf.path))
-                        .map(|p| p.name.clone())
-                        .collect();
-                    for peer in readers {
-                        if self
-                            .structural_alerted
-                            .insert((peer.clone(), agent.to_owned(), cf.path.clone()))
-                            && let Some(p) = self.agents.get_mut(&peer)
-                        {
-                            p.file_notes.push(format!(
-                                "[seamlock] structural file conflict: agent `{agent}` deleted `{}` while you read or modified it.",
-                                cf.path
-                            ));
-                        }
-                    }
-                } else if cf.status == FileStatus::Added && !seamlock_lang::is_supported_path(&cf.path) {
-                    let creators: Vec<String> = self
-                        .agents
-                        .values()
-                        .filter(|p| p.name != agent && p.touched_files.contains(&cf.path))
-                        .map(|p| p.name.clone())
-                        .collect();
-                    for peer in creators {
-                        if self
-                            .structural_alerted
-                            .insert((agent.to_owned(), peer.clone(), cf.path.clone()))
-                            && let Some(a) = self.agents.get_mut(agent)
-                        {
-                            a.file_notes.push(format!(
-                                "[seamlock] structural file conflict: both you and agent `{peer}` created `{}`.",
-                                cf.path
-                            ));
-                        }
+        // 1b. `agent` deleted a file that a peer modified.
+        for path in &me.deleted_files {
+            for peer in self.agents.values() {
+                if peer.name == agent || self.have_merged(agent, &peer.name) || !peer.modified_files.contains(path) {
+                    continue;
+                }
+                let peer_owns = peer.status.done() || peer.rank < me.rank;
+                if peer_owns {
+                    has_mod_del = true;
+                    if !peer.status.done() {
+                        wait_owners.insert(peer.name.clone());
+                        running_items.push(format!(
+                            "`{path}` was modified by running agent `{}` while you deleted it",
+                            peer.name
+                        ));
+                    } else if !(self.regions || self.peer_merge) {
+                        block_items.push(format!(
+                            "`{path}` was modified by finished agent `{}` while you deleted it \
+                             (restore `{path}` so their changes are not lost)",
+                            peer.name
+                        ));
                     }
                 }
             }
         }
+
+        // 2. `agent` created a new file whose creation lease belongs to an earlier creator.
+        for path in &me.added_files {
+            if let Some(owner) = self.file_added_by.get(path)
+                && owner != agent
+                && !self.have_merged(agent, owner)
+                && let Some(peer) = self.agents.get(owner)
+                && peer.added_files.contains(path)
+            {
+                has_add_add = true;
+                if !peer.status.done() {
+                    wait_owners.insert(owner.clone());
+                    running_items.push(format!("`{path}` was already created by running agent `{owner}`"));
+                } else if !(self.regions || self.peer_merge) {
+                    block_items.push(format!(
+                        "`{path}` was already created by finished agent `{owner}` \
+                         (rename your new file to a distinct path to avoid an add/add conflict)"
+                    ));
+                }
+            }
+        }
+
+        if !wait_owners.is_empty() {
+            let reason = format!(
+                "[seamlock] file-existence conflict: {} — wait for the owner to finish, or rename/restore the file so \
+                 integration does not conflict.",
+                running_items.join("; ")
+            );
+            return FileExistenceGate::Wait {
+                owners: wait_owners.into_iter().collect(),
+                reason,
+            };
+        }
+        if !block_items.is_empty() {
+            let kind = match (has_mod_del, has_add_add) {
+                (true, true) => "file_existence_conflict",
+                (true, false) => "modify_delete",
+                (false, true) => "add_add",
+                (false, false) => "file_existence_conflict",
+            };
+            let reason = format!(
+                "[seamlock] file-existence conflict: {}. Resolve this before finishing.",
+                block_items.join("; ")
+            );
+            return FileExistenceGate::Block { kind, reason };
+        }
+        FileExistenceGate::Clear
     }
 
     fn route(&mut self, notices: Vec<Notice>) {
@@ -999,6 +1428,12 @@ fn explicit_ack(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
     (json!({ "ok": true, "acknowledged": sym }).to_string(), 0)
 }
 
+enum FileExistenceGate {
+    Clear,
+    Wait { owners: Vec<String>, reason: String },
+    Block { kind: &'static str, reason: String },
+}
+
 fn live_status(shared: &Shared) -> (String, i32) {
     let st = shared.lock().expect("state");
     let agents: Vec<Value> = st
@@ -1023,6 +1458,8 @@ fn live_status(shared: &Shared) -> (String, i32) {
             "agents": agents,
             "waiting": st.waiting,
             "file_owners": st.file_owners,
+            "file_deleted_by": st.file_deleted_by,
+            "file_added_by": st.file_added_by,
         })
         .to_string(),
         0,
@@ -1030,57 +1467,90 @@ fn live_status(shared: &Shared) -> (String, i32) {
 }
 
 fn post_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
-    let mut st = shared.lock().expect("state");
-    if !st.agents.contains_key(agent) {
-        return (String::new(), 0);
-    }
-    if let Some(sid) = input.get("session_id").and_then(Value::as_str)
-        && let Some(a) = st.agents.get_mut(agent)
-    {
-        a.session_id = Some(sid.to_owned());
-        a.stats.tool_events += 1;
-        a.status = Status::Running;
-    }
     let tool = input.get("tool_name").and_then(Value::as_str).unwrap_or("");
-    match tool {
-        "Read" => st.observe_read(agent, input),
-        "Grep" => st.observe_grep(agent, input),
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Bash" => {
-            if tool == "Bash"
-                && let Some(cmd) = input.pointer("/tool_input/command").and_then(Value::as_str)
-            {
-                if let Some(peer) = merged_peer_branch(&st, agent, cmd) {
-                    st.log("manual_peer_merge", json!({ "agent": agent, "peer": peer }));
-                    if let Some(a) = st.agents.get_mut(agent) {
-                        a.file_notes.push(format!(
-                            "[seamlock] You just brought {peer}'s branch into yours yourself. Don't: Seamlock merges a \
-                             teammate's finished code into your worktree when yours depends on it, and a copy you merge \
-                             yourself duplicates their code (the gate then holds you for duplicate definitions). If that \
-                             command changed your branch, undo it (`git reset --hard ORIG_HEAD` right after a merge) and \
-                             keep to your own task."
-                        ));
-                    }
-                } else if let Some(kind) = snooped_outside_worktree(&st, agent, cmd) {
-                    st.log("worktree_snoop", json!({ "agent": agent, "kind": kind }));
-                    if let Some(a) = st.agents.get_mut(agent) {
-                        a.file_notes.push(format!(
-                            "[seamlock] Stay inside your own worktree (avoid inspecting {kind} or running manual trial \
-                             merges). Seamlock tracks teammates and merges finished code automatically at the gate; \
-                             focus on your own ticket and finish."
-                        ));
-                    }
+    let (run_regions, warm_base) = {
+        let mut st = shared.lock().expect("state");
+        if !st.agents.contains_key(agent) {
+            return (String::new(), 0);
+        }
+        if let Some(sid) = input.get("session_id").and_then(Value::as_str)
+            && let Some(a) = st.agents.get_mut(agent)
+        {
+            a.session_id = Some(sid.to_owned());
+            a.stats.tool_events += 1;
+            a.status = Status::Running;
+        }
+        if tool == "Bash"
+            && let Some(cmd) = input.pointer("/tool_input/command").and_then(Value::as_str)
+        {
+            if let Some(peer) = merged_peer_branch(&st, agent, cmd) {
+                st.log("manual_peer_merge", json!({ "agent": agent, "peer": peer }));
+                if let Some(a) = st.agents.get_mut(agent) {
+                    a.file_notes.push(format!(
+                        "[seamlock] You just brought {peer}'s branch into yours yourself. Don't: Seamlock merges a \
+                         teammate's finished code into your worktree when yours depends on it, and a copy you merge \
+                         yourself duplicates their code (the gate then holds you for duplicate definitions). If that \
+                         command changed your branch, undo it (`git reset --hard ORIG_HEAD` right after a merge) and \
+                         keep to your own task."
+                    ));
+                }
+            } else if let Some(kind) = snooped_outside_worktree(&st, agent, cmd) {
+                st.log("worktree_snoop", json!({ "agent": agent, "kind": kind }));
+                if let Some(a) = st.agents.get_mut(agent) {
+                    a.file_notes.push(format!(
+                        "[seamlock] Stay inside your own worktree (avoid inspecting {kind} or running manual trial \
+                         merges). Seamlock tracks teammates and merges finished code automatically at the gate; \
+                         focus on your own ticket and finish."
+                    ));
                 }
             }
+        }
+        let warm_base = if matches!(tool, "Read" | "Grep") {
+            st.agents
+                .get(agent)
+                .filter(|a| a.index.is_none() && !st.revisions.contains_key(&a.base))
+                .map(|a| a.base.clone())
+        } else {
+            None
+        };
+        (st.regions && st.mode == Mode::Enforce, warm_base)
+    };
+
+    match tool {
+        "Read" => {
+            if let Some(rev) = warm_base {
+                ensure_revision_unlocked(shared, &rev);
+            }
+            let mut st = shared.lock().expect("state");
+            st.observe_read(agent, input);
+        }
+        "Grep" => {
+            if let Some(rev) = warm_base {
+                ensure_revision_unlocked(shared, &rev);
+            }
+            let mut st = shared.lock().expect("state");
+            st.observe_grep(agent, input);
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Bash" => {
             // Flush debounced contract publishes immediately on Bash (e.g. test runs).
+            // All git snapshot/diff/tree-sitter/merge-tree work runs lock-free so
+            // concurrent agents never serialize on the daemon mutex.
             let force_publish = tool == "Bash";
-            if let Err(e) = st.refresh_inner(agent, force_publish) {
-                st.log("error", json!({ "agent": agent, "error": e.to_string() }));
-            } else if st.regions && st.mode == Mode::Enforce {
-                crate::regions::after_edit(&mut st, agent);
+            match refresh_unlocked(shared, agent, force_publish) {
+                Err(e) => {
+                    let mut st = shared.lock().expect("state");
+                    st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+                }
+                Ok(()) if run_regions => {
+                    crate::regions::after_edit_unlocked(shared, agent);
+                }
+                Ok(()) => {}
             }
         }
         _ => {}
     }
+
+    let mut st = shared.lock().expect("state");
     if st.mode != Mode::Enforce || !st.deliver_notices {
         return (String::new(), 0);
     }
@@ -1650,7 +2120,7 @@ fn finish(st: &mut State, agent: &str) {
 }
 
 fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
-    let deadline = {
+    {
         let mut st = shared.lock().expect("state");
         if !st.agents.contains_key(agent) {
             return (String::new(), 0);
@@ -1660,9 +2130,13 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         {
             a.session_id = Some(sid.to_owned());
         }
-        if let Err(e) = st.refresh_inner(agent, true) {
-            st.log("error", json!({ "agent": agent, "error": e.to_string() }));
-        }
+    }
+    if let Err(e) = refresh_unlocked(shared, agent, true) {
+        let mut st = shared.lock().expect("state");
+        st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+    }
+    let deadline = {
+        let mut st = shared.lock().expect("state");
         if st.mode != Mode::Enforce || !st.enforce_gate {
             let remaining = st.auto_ack(agent);
             st.log(
@@ -1760,6 +2234,50 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             (BTreeMap::new(), true)
         };
         if remaining.is_empty() && gate_open {
+            match st.file_existence_gate(agent) {
+                FileExistenceGate::Clear => {}
+                FileExistenceGate::Wait { owners, reason } => {
+                    let waitable: BTreeSet<String> = owners.iter().filter(|o| st.may_wait(agent, o)).cloned().collect();
+                    let now = Instant::now();
+                    if !waitable.is_empty() && now < deadline {
+                        st.waiting.insert(agent.to_owned(), waitable);
+                        st.log(
+                            "wait",
+                            json!({ "agent": agent, "for": owners, "reason": "file_existence" }),
+                        );
+                        drop(st);
+                        let step = Duration::from_secs(2)
+                            .min(deadline.saturating_duration_since(now).max(Duration::from_millis(10)));
+                        std::thread::sleep(step);
+                        continue;
+                    }
+                    let waited = !waitable.is_empty();
+                    let can_silent_wait = st.silent_waits && waited;
+                    if let Some(a) = st.agents.get_mut(agent)
+                        && !can_silent_wait
+                    {
+                        a.stats.gate_blocks += 1;
+                    }
+                    st.log(
+                        "stop",
+                        json!({ "agent": agent, "decision": "block", "reason": "file_existence_owner_running", "owners": owners }),
+                    );
+                    return (
+                        json!({ "decision": "block", "reason": reason, "wait": waited }).to_string(),
+                        0,
+                    );
+                }
+                FileExistenceGate::Block { kind, reason } => {
+                    if let Some(a) = st.agents.get_mut(agent) {
+                        a.stats.gate_blocks += 1;
+                    }
+                    st.log(
+                        "stop",
+                        json!({ "agent": agent, "decision": "block", "reason": "file_existence_conflict", "kind": kind }),
+                    );
+                    return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
+                }
+            }
             if st.regions {
                 match crate::regions::gate(&mut st, agent, Instant::now() < deadline) {
                     crate::regions::Gate::Clear => {}
@@ -1853,6 +2371,48 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             st = guard;
             if let Some(reason) = block {
                 return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
+            }
+            if st.type_check {
+                // Tier-2 diff-against-base native type check (outside the state mutex).
+                let (wt, repo, base_rev) = (st.agents[agent].worktree.clone(), st.repo.clone(), st.base.clone());
+                drop(st);
+                let tc = crate::typecheck::run_type_check_diff(&repo, &base_rev, &wt);
+                st = shared.lock().expect("state");
+                if let Some(res) = tc
+                    && res.available
+                    && !res.ok
+                {
+                    if let Some(a) = st.agents.get_mut(agent) {
+                        a.stats.gate_blocks += 1;
+                    }
+                    let shown: Vec<String> = res.diagnostics.iter().take(15).cloned().collect();
+                    st.log(
+                        "type_check",
+                        json!({
+                            "agent": agent,
+                            "tool": res.tool,
+                            "new_errors": res.diagnostics.len(),
+                            "preexisting": res.preexisting_count,
+                        }),
+                    );
+                    st.log(
+                        "stop",
+                        json!({ "agent": agent, "decision": "block", "reason": "type_check", "tool": res.tool }),
+                    );
+                    let pre_note = if res.preexisting_count > 0 {
+                        format!(" ({} pre-existing on base ignored)", res.preexisting_count)
+                    } else {
+                        String::new()
+                    };
+                    let reason = format!(
+                        "[seamlock] Tier-2 type check (`{}`) found {} new error(s){pre_note}:\n{}\n\
+                         Fix these type errors, re-run tests, then finish.",
+                        res.tool,
+                        res.diagnostics.len(),
+                        shown.join("\n")
+                    );
+                    return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
+                }
             }
             if let Some(cmd) = st.together.clone() {
                 // Fails together: test the merge with finished peers (outside
@@ -2284,15 +2844,111 @@ fn has_markers(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Default, Debug)]
+struct PeerSurvivalProblems {
+    parse_error_files: Vec<String>,
+    keep_ours_files: Vec<String>,
+    missing_symbols: Vec<(String, String)>,
+}
+
+impl PeerSurvivalProblems {
+    fn is_empty(&self) -> bool {
+        self.parse_error_files.is_empty() && self.keep_ours_files.is_empty() && self.missing_symbols.is_empty()
+    }
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+/// Mechanical Peer-Hunk Survival Check (Campos Junior & Murta, SBES 2026:
+/// agents resolving merge conflicts keep only their own side 79.7% of the time).
+///
+/// After conflict markers are removed from `conflicted_files` in `wt`, verifies:
+/// 1. No conflicted code file has AST syntax/parse errors.
+/// 2. No conflicted file where `peer` made changes was resolved identically to
+///    `agent`'s pre-merge `HEAD` (`git checkout --ours` / discarding peer hunks).
+/// 3. Every AST symbol newly added by `peer` (relative to `merge_base`) in a
+///    conflicted code file still exists in the resolved file.
+fn check_peer_hunk_survival(
+    repo: &Repo,
+    agent_base: &str,
+    peer_head: &str,
+    wt: &Path,
+    conflicted_files: &[String],
+) -> PeerSurvivalProblems {
+    let mut problems = PeerSurvivalProblems::default();
+    if conflicted_files.is_empty() {
+        return problems;
+    }
+    let merge_base = repo
+        .merge_base(agent_base, peer_head)
+        .unwrap_or_else(|_| agent_base.to_owned());
+    let base_files = repo.read_files(&merge_base, conflicted_files).unwrap_or_default();
+    let peer_files = repo.read_files(peer_head, conflicted_files).unwrap_or_default();
+    let ours_files = Repo::open(wt)
+        .and_then(|r| r.read_files("HEAD", conflicted_files))
+        .unwrap_or_default();
+
+    for f in conflicted_files {
+        let Some(peer_src) = peer_files.get(f) else {
+            continue;
+        };
+        let base_src = base_files.get(f).map(String::as_str).unwrap_or("");
+        if normalize_newlines(peer_src) == normalize_newlines(base_src) {
+            continue;
+        }
+        let Ok(resolved_src) = std::fs::read_to_string(wt.join(f)) else {
+            continue;
+        };
+        let resolved_norm = normalize_newlines(&resolved_src);
+
+        // 1. Keep-ours check: resolved file is identical to pre-merge HEAD while
+        //    peer genuinely modified it relative to merge-base.
+        if let Some(ours_src) = ours_files.get(f)
+            && normalize_newlines(ours_src) == resolved_norm
+        {
+            problems.keep_ours_files.push(f.clone());
+        }
+
+        // 2 & 3. AST syntax + peer-added symbol survival checks for supported code files.
+        if let Some(Ok(res_idx)) = seamlock_lang::index_file(f, &resolved_src) {
+            if res_idx.has_errors {
+                problems.parse_error_files.push(f.clone());
+                continue;
+            }
+            if let Some(Ok(peer_idx)) = seamlock_lang::index_file(f, peer_src) {
+                let base_syms = if base_src.is_empty() {
+                    Vec::new()
+                } else {
+                    seamlock_lang::index_file(f, base_src)
+                        .and_then(Result::ok)
+                        .map(|i| i.symbols)
+                        .unwrap_or_default()
+                };
+                let peer_changes = diff_symbols(&base_syms, &peer_idx.symbols);
+                let resolved_ids: BTreeSet<&str> = res_idx.symbols.iter().map(|s| s.id.as_str()).collect();
+                for ch in peer_changes {
+                    if matches!(ch.kind, ChangeKind::Added) && !resolved_ids.contains(ch.symbol.as_str()) {
+                        problems.missing_symbols.push((f.clone(), ch.symbol.0));
+                    }
+                }
+            }
+        }
+    }
+    problems
+}
+
 /// Peer integration step of the finish gate. Returns a block reason, or None
 /// if the agent may finish.
 /// A merge left with conflict markers in `agent`'s worktree (peer merge or a
-/// region hand-off): hold the agent until no markers remain, then commit it.
+/// region hand-off): hold the agent until no markers remain and peer code
+/// survives conflict resolution, then commit it.
 fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
     let wt = st.agents[agent].worktree.clone();
     if let Some((peer, head)) = st.agents[agent].pending_peer.clone() {
-        let unresolved: Vec<String> = st.agents[agent]
-            .pending_conflicts
+        let pending_files = st.agents[agent].pending_conflicts.clone();
+        let unresolved: Vec<String> = pending_files
             .iter()
             .filter(|f| has_markers(&wt.join(f)))
             .cloned()
@@ -2306,6 +2962,55 @@ fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
                 "[seamlock] The merge of agent `{peer}`'s work still has unresolved conflict markers in: {}. \
                  Resolve them so that both your feature and theirs work, run the tests, then finish.",
                 unresolved.join(", ")
+            ));
+        }
+        let agent_base = st.agents[agent].base.clone();
+        let survival = check_peer_hunk_survival(&st.repo, &agent_base, &head, &wt, &pending_files);
+        if !survival.is_empty() {
+            st.log(
+                "peer_hunk_clobbered",
+                json!({
+                    "agent": agent,
+                    "peer": peer,
+                    "parse_error_files": survival.parse_error_files,
+                    "keep_ours_files": survival.keep_ours_files,
+                    "missing_symbols": survival.missing_symbols,
+                }),
+            );
+            st.log(
+                "stop",
+                json!({ "agent": agent, "decision": "block", "reason": "peer_hunk_clobbered", "peer": peer }),
+            );
+            let mut details = Vec::new();
+            if !survival.parse_error_files.is_empty() {
+                details.push(format!(
+                    "syntax/parse errors remain in: {}",
+                    survival.parse_error_files.join(", ")
+                ));
+            }
+            if !survival.keep_ours_files.is_empty() {
+                details.push(format!(
+                    "these file(s) are identical to your pre-merge version (discarding `{peer}`'s changes): {}",
+                    survival.keep_ours_files.join(", ")
+                ));
+            }
+            if !survival.missing_symbols.is_empty() {
+                let syms: Vec<String> = survival
+                    .missing_symbols
+                    .iter()
+                    .take(8)
+                    .map(|(f, s)| format!("`{s}` ({f})"))
+                    .collect();
+                details.push(format!(
+                    "newly added symbol(s) from `{peer}` were dropped: {}",
+                    syms.join(", ")
+                ));
+            }
+            return Some(format!(
+                "[seamlock] Conflict resolution against finished agent `{peer}` appears to have dropped `{peer}`'s \
+                 work ({}). Keep BOTH your changes and `{peer}`'s changes (inspect `git show {head}:<file>` if needed), \
+                 re-run tests, then finish.",
+                details.join("; ")
             ));
         }
         if let Err(e) = Repo::commit_if_dirty(
@@ -2825,10 +3530,7 @@ mod tests {
             // eliminates ALL cycles across all 4,096 graphs.
             for &u in &names {
                 let desired = st.waiting.remove(u).unwrap_or_default();
-                let kept: BTreeSet<String> = desired
-                    .into_iter()
-                    .filter(|t| st.may_wait(u, t))
-                    .collect();
+                let kept: BTreeSet<String> = desired.into_iter().filter(|t| st.may_wait(u, t)).collect();
                 if !kept.is_empty() {
                     st.waiting.insert(u.to_owned(), kept);
                 }

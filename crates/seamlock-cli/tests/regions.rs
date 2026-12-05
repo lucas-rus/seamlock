@@ -1006,3 +1006,78 @@ fn lean_check_sends_an_agent_back_only_for_failures_it_caused() {
         }
     }
 }
+
+/// Mechanical Peer-Hunk Survival Gate (Campos Junior & Murta, SBES 2026):
+/// resolving a merge conflict by keeping only our own side (`git checkout --ours`)
+/// or dropping a peer's newly added symbol is mechanically blocked before commit.
+#[test]
+fn peer_hunk_survival_gate_blocks_keep_ours_and_dropped_peer_symbols() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("m.py"), BASE).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(
+        repo.clone(),
+        base.clone(),
+        Mode::Enforce,
+        None,
+        Duration::from_millis(300),
+    )
+    .unwrap();
+    st.regions = true;
+    let mut wts = Vec::new();
+    for name in ["owner", "yielder"] {
+        let wt = tmp.path().join("wt").join(name);
+        repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+        st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+        wts.push(wt);
+    }
+    let (owner_wt, yielder_wt) = (wts[0].clone(), wts[1].clone());
+    // Owner edits `a()` AND adds a new helper `peer_helper()`.
+    let owner_src = format!(
+        "{}\ndef peer_helper():\n    return 99\n",
+        BASE.replace("return 1", "return 10")
+    );
+    fs::write(owner_wt.join("m.py"), &owner_src).unwrap();
+    git(&owner_wt, &["commit", "-qam", "owner"]);
+    let yielder_src = BASE.replace("return 1", "return 11");
+    fs::write(yielder_wt.join("m.py"), &yielder_src).unwrap();
+    git(&yielder_wt, &["commit", "-qam", "yielder"]);
+    let head = repo.rev_parse("b/owner").unwrap();
+
+    let out =
+        Repo::merge_keep_conflicts(&yielder_wt, &head, "seamlock: hand-off of owner's regions to yielder").unwrap();
+    assert!(!out.clean);
+    {
+        let a = st.agents.get_mut("yielder").unwrap();
+        a.pending_conflicts = out.conflicted_files.clone();
+        a.pending_peer = Some(("owner".into(), head.clone()));
+        a.merged_producers.insert("owner".into());
+    }
+    st.agents.get_mut("owner").unwrap().status = live::Status::Finished;
+    let shared: Shared = Arc::new(Mutex::new(st));
+
+    // 1. Keep-ours clobbering (restoring yielder's pre-merge text verbatim): MUST block!
+    fs::write(yielder_wt.join("m.py"), &yielder_src).unwrap();
+    let r1 = stop(&shared, "yielder").expect("keep-ours must be blocked");
+    assert!(r1.contains("identical to your pre-merge version"), "{r1}");
+    assert!(r1.contains("m.peer_helper"), "{r1}");
+
+    // 2. Modifying `a()` so it differs from pre-merge HEAD, but still dropping `peer_helper`: MUST block!
+    fs::write(yielder_wt.join("m.py"), BASE.replace("return 1", "return 10 + 1")).unwrap();
+    let r2 = stop(&shared, "yielder").expect("dropped peer symbol must be blocked");
+    assert!(r2.contains("m.peer_helper"), "{r2}");
+
+    // 3. Combining both sides AND keeping `peer_helper`: passes cleanly!
+    let combined = format!(
+        "{}\ndef peer_helper():\n    return 99\n",
+        BASE.replace("return 1", "return 10 + 1")
+    );
+    fs::write(yielder_wt.join("m.py"), &combined).unwrap();
+    assert_eq!(stop(&shared, "yielder"), None);
+}

@@ -1166,9 +1166,9 @@ impl State {
         self.route(notices);
     }
 
-    /// Problems of the agent's call sites of `symbol` against its latest
-    /// published contract (empty = conforms).
-    fn conformance(&self, agent: &str, symbol: &SymbolId) -> Vec<String> {
+    /// Use sites of `symbol` that `agent` itself introduced (excluding
+    /// pre-existing lines already present in `agent`'s diff base).
+    fn own_uses(&self, agent: &str, symbol: &SymbolId) -> Vec<seamlock_core::UseSite> {
         let id = AgentId::new(agent);
         let mut uses = self.dir.uses_of(&id, symbol);
         if uses.is_empty() {
@@ -1191,6 +1191,13 @@ impl State {
                 t.is_empty() || !files.get(&u.path).is_some_and(|f| f.contains(t))
             });
         }
+        uses
+    }
+
+    /// Problems of the agent's call sites of `symbol` against its latest
+    /// published contract (empty = conforms).
+    fn conformance(&self, agent: &str, symbol: &SymbolId) -> Vec<String> {
+        let uses = self.own_uses(agent, symbol);
         if uses.is_empty() {
             return vec![];
         }
@@ -1238,6 +1245,15 @@ impl State {
             if subsumed {
                 self.dir.acknowledge(&id, &s);
                 self.log("ack", json!({ "agent": agent, "symbol": s, "subsumed": true }));
+                continue;
+            }
+            // A read-only bystander (subscribed via Read/Grep, never wrote a
+            // new use of `s`) already received the live notice and has zero
+            // call sites to verify against the producer's branch: acknowledge
+            // immediately instead of stalling the finish gate for the producer.
+            if self.own_uses(agent, &s).is_empty() {
+                self.dir.acknowledge(&id, &s);
+                self.log("ack", json!({ "agent": agent, "symbol": s, "read_only": true }));
                 continue;
             }
             let problems = self.conformance(agent, &s);
@@ -1691,7 +1707,14 @@ fn lean_handoff<'a>(
     } else {
         after_fail.difference(&before_fail).cloned().collect()
     };
-    let silent = after_ok || (broken.is_empty() && !h.yielded);
+    let all_preexisting = if !after_ok && broken.is_empty() && h.yielded && !after_fail.is_empty() {
+        let (s2, base) = base_failures(shared, st, &cmd);
+        st = s2;
+        base.is_some_and(|b| after_fail.is_subset(&b))
+    } else {
+        false
+    };
+    let silent = after_ok || (broken.is_empty() && (!h.yielded || all_preexisting));
     if let Some(a) = st.agents.get_mut(agent) {
         a.check_baseline = Some((after_ok, after_fail.clone()));
         if silent {
@@ -1977,7 +2000,8 @@ fn peer_check_gate<'a>(
     };
     let tmp_dir = scratch.path().to_path_buf();
 
-    let mut culprit: Option<(String, String, String, Vec<String>, String)> = None;
+    let mut culprits: Vec<(String, String, String, Vec<String>, String)> = Vec::new();
+    let mut base_scratch: Option<crate::scratch::Scratch> = None;
     let timeout = crate::shell::check_timeout();
     for sp in &specs {
         let Ok(out) = crate::shell::run_shell_timeout(&sp.cmd, &tmp_dir, timeout) else {
@@ -1999,8 +2023,12 @@ fn peer_check_gate<'a>(
             continue;
         }
 
-        // Confirm `peers_only` (without `me`) did not already fail these tests.
-        if let Ok(p_tmp) = crate::scratch::Scratch::add(&repo, &peers_only, "peerbase")
+        // Confirm `peers_only` (without `me`) did not already fail these tests,
+        // creating the `peers_only` scratch checkout lazily once per gate pass.
+        if base_scratch.is_none() {
+            base_scratch = crate::scratch::Scratch::add(&repo, &peers_only, "peerbase").ok();
+        }
+        if let Some(ref p_tmp) = base_scratch
             && let Ok(p_out) = crate::shell::run_shell_timeout(&sp.cmd, p_tmp.path(), timeout)
             && !p_out.ok
         {
@@ -2009,37 +2037,43 @@ fn peer_check_gate<'a>(
             }
         }
         if !regressed.is_empty() {
-            culprit = Some((
+            culprits.push((
                 sp.name.clone(),
                 sp.head.clone(),
                 sp.cmd.clone(),
                 regressed.into_iter().collect(),
                 text,
             ));
-            break;
         }
     }
+    drop(base_scratch);
     drop(scratch);
 
     st = shared.lock().expect("state");
-    let Some((peer_name, peer_head, peer_cmd, regressed, out_text)) = culprit else {
+    if culprits.is_empty() {
         return (st, None);
-    };
+    }
 
-    // Merge the regressed peer's finished branch cleanly into `agent`'s worktree
-    // so `agent` can inspect their implementation and run both checks directly.
-    let mut merged_into_wt = st.repo.is_ancestor(&peer_head, &me);
-    if !merged_into_wt {
+    // Batch-merge ALL regressed peers' finished branches into `agent`'s worktree
+    // so `agent` resolves every peer regression in a single turn.
+    let mut merged_peers: Vec<String> = Vec::new();
+    let mut any_merged = false;
+    let mut current_me = me;
+    for (peer_name, peer_head, _, _, _) in &culprits {
+        if st.repo.is_ancestor(peer_head, &current_me) {
+            merged_peers.push(peer_name.clone());
+            continue;
+        }
         let _ = Repo::commit_if_dirty(
             &wt,
             &format!("seamlock: checkpoint of {agent} before peer-regression merge"),
         );
         let msg = format!("seamlock: merge {peer_name} into {agent} to resolve peer regression");
-        let res = match Repo::merge_into(&wt, &peer_head, &msg) {
+        let res = match Repo::merge_into(&wt, peer_head, &msg) {
             Ok(m) if m.clean => Ok(m),
             Ok(m) => Repo::merge_into_union(
                 &wt,
-                &peer_head,
+                peer_head,
                 &msg,
                 &m.conflicted_files,
                 true,
@@ -2050,54 +2084,100 @@ fn peer_check_gate<'a>(
         if let Ok(m) = res
             && m.clean
         {
-            merged_into_wt = true;
-            let new_base = st.advance_base(&st.agents[agent].base.clone(), &peer_head);
+            any_merged = true;
+            merged_peers.push(peer_name.clone());
+            let new_base = st.advance_base(&st.agents[agent].base.clone(), peer_head);
             if let Some(a) = st.agents.get_mut(agent) {
                 a.base = new_base;
                 a.merged_producers.insert(peer_name.clone());
                 a.merged_revs.insert(peer_name.clone(), peer_head.clone());
                 a.stats.merges.push(peer_name.clone());
             }
-            let _ = st.refresh_inner(agent, true);
+            if let Ok(s) = Repo::snapshot_worktree(&wt) {
+                current_me = s;
+            }
         }
+    }
+    if any_merged {
+        let _ = st.refresh_inner(agent, true);
     }
     if let Some(a) = st.agents.get_mut(agent) {
         a.peer_check_blocks += 1;
         a.stats.gate_blocks += 1;
         a.check_failures = None;
     }
+    let peer_names: Vec<&str> = culprits.iter().map(|(n, ..)| n.as_str()).collect();
+    let total_regressed: usize = culprits.iter().map(|(_, _, _, r, _)| r.len()).sum();
     st.log(
         "stop",
         json!({
             "agent": agent,
             "decision": "block",
             "reason": "peer_check_regression",
-            "peer": peer_name,
-            "regressed": regressed.len(),
-            "merged_peer": merged_into_wt,
+            "peer": peer_names[0],
+            "peers": peer_names,
+            "regressed": total_regressed,
+            "merged_peer": !merged_peers.is_empty(),
+            "merged_peers": merged_peers,
         }),
     );
-    let mut reason = format!(
-        "[seamlock] peer regression: finished agent `{peer_name}` passed these tests on its own branch, \
-         but your changes break them when integrated ({} regressed):\n",
-        regressed.len()
-    );
-    for t in regressed.iter().take(20) {
-        reason.push_str(&format!("  {t}\n"));
-    }
-    if regressed.len() > 20 {
-        reason.push_str(&format!("  ... and {} more\n", regressed.len() - 20));
-    }
-    reason.push_str(&format!("Assertion details:\n{}\n", assertion_excerpt(&out_text, 30)));
-    if merged_into_wt {
+
+    let mut reason = if culprits.len() == 1 {
+        let (peer_name, _, _, regressed, _) = &culprits[0];
+        format!(
+            "[seamlock] peer regression: finished agent `{peer_name}` passed these tests on its own branch, \
+             but your changes break them when integrated ({} regressed):\n",
+            regressed.len()
+        )
+    } else {
+        format!(
+            "[seamlock] peer regression: your changes break tests from {} finished peers when integrated \
+             ({total_regressed} regressed total) — fix all of them in this turn:\n",
+            culprits.len()
+        )
+    };
+    let excerpt_lines = if culprits.len() == 1 { 30 } else { 15 };
+    let mut peer_cmds: Vec<String> = Vec::new();
+    for (peer_name, _, peer_cmd, regressed, out_text) in &culprits {
+        if culprits.len() > 1 {
+            reason.push_str(&format!(
+                "\nPeer `{peer_name}` ({} regressed, check `{peer_cmd}`):\n",
+                regressed.len()
+            ));
+        }
+        for t in regressed.iter().take(15) {
+            reason.push_str(&format!("  {t}\n"));
+        }
+        if regressed.len() > 15 {
+            reason.push_str(&format!("  ... and {} more\n", regressed.len() - 15));
+        }
         reason.push_str(&format!(
-            "Seamlock has merged `{peer_name}`'s finished code into your worktree so you can see how their feature \
-             works alongside yours. Adapt your code so you do not overwrite or break `{peer_name}`'s handlers/state, \
-             run `{peer_cmd}` AND your own check to verify both pass, then finish."
+            "Assertion details:\n{}\n",
+            assertion_excerpt(out_text, excerpt_lines)
+        ));
+        if !peer_cmds.contains(peer_cmd) {
+            peer_cmds.push(peer_cmd.clone());
+        }
+    }
+    let cmds_text = peer_cmds
+        .iter()
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !merged_peers.is_empty() {
+        reason.push_str(&format!(
+            "Seamlock has merged {}'s finished code into your worktree so you can see how their feature(s) work \
+             alongside yours. Adapt your code so you do not overwrite or break their handlers/state, run {cmds_text} \
+             AND your own check to verify all pass, then finish.",
+            merged_peers
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     } else {
         reason.push_str(&format!(
-            "Adapt your code so `{peer_name}`'s check (`{peer_cmd}`) and your own check both pass together, then finish."
+            "Adapt your code so {cmds_text} and your own check all pass together, then finish."
         ));
     }
     (st, Some(reason))

@@ -718,8 +718,18 @@ impl Repo {
         let env = [("GIT_INDEX_FILE", tmp_index.to_string_lossy().into_owned())];
         let res = (|| -> Result<String> {
             run_env(&self.root, &["read-tree", &m.tree], &env)?;
+            let ls = run_env(&self.root, &["ls-files", "-s", "-z"], &env).unwrap_or_default();
+            let mut modes: BTreeMap<String, String> = BTreeMap::new();
+            for entry in ls.split('\0') {
+                if let Some((meta, path)) = entry.split_once('\t')
+                    && let Some(mode) = meta.split_whitespace().next()
+                {
+                    modes.insert(path.to_owned(), mode.to_owned());
+                }
+            }
             for (f, oid) in &resolved_blobs {
-                let spec = format!("100644,{oid},{f}");
+                let mode = modes.get(f).map(String::as_str).unwrap_or("100644");
+                let spec = format!("{mode},{oid},{f}");
                 run_env(&self.root, &["update-index", "--cacheinfo", &spec], &env)?;
             }
             let tree = run_env(&self.root, &["write-tree"], &env)?.trim().to_owned();
@@ -1043,5 +1053,40 @@ mod tests {
         assert!(repo.is_ancestor(&p1, &vu) && repo.is_ancestor(&p2, &vu));
         let merged = repo.read_files(&vu, &["a.py".into()]).unwrap()["a.py"].clone();
         assert!(merged.contains("def g():") && merged.contains("def h():"), "{merged}");
+    }
+
+    #[test]
+    fn virtual_merge_union_preserves_executable_file_mode() {
+        let (tmp, repo) = init_repo();
+        let d = tmp.path();
+        fs::write(d.join("run.sh"), "#!/bin/sh\necho base\n").unwrap();
+        sh(d, &["add", "run.sh"]);
+        sh(d, &["update-index", "--chmod=+x", "run.sh"]);
+        sh(d, &["commit", "-q", "-m", "add executable script"]);
+        let base = repo.rev_parse("HEAD").unwrap();
+
+        sh(d, &["checkout", "-q", "-b", "s1", &base]);
+        fs::write(d.join("run.sh"), "#!/bin/sh\necho base\necho one\n").unwrap();
+        sh(d, &["add", "run.sh"]);
+        sh(d, &["update-index", "--chmod=+x", "run.sh"]);
+        sh(d, &["commit", "-q", "-m", "s1"]);
+        let s1 = repo.rev_parse("HEAD").unwrap();
+
+        sh(d, &["checkout", "-f", "-q", "-b", "s2", &base]);
+        fs::write(d.join("run.sh"), "#!/bin/sh\necho base\necho two\n").unwrap();
+        sh(d, &["add", "run.sh"]);
+        sh(d, &["update-index", "--chmod=+x", "run.sh"]);
+        sh(d, &["commit", "-q", "-m", "s2"]);
+        let s2 = repo.rev_parse("HEAD").unwrap();
+
+        let vu = repo
+            .virtual_merge_union(&s1, &s2, &|_, _, _, _| true)
+            .unwrap()
+            .expect("union succeeds");
+        let ls = sh(d, &["ls-tree", &vu, "--", "run.sh"]);
+        assert!(
+            ls.starts_with("100755 "),
+            "virtual_merge_union must preserve 100755 executable bit, got: {ls}"
+        );
     }
 }

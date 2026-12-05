@@ -281,7 +281,7 @@ impl<'a> Extractor<'a> {
         let mut params = vec![Param {
             name: "self".into(),
             kind: ParamKind::PositionalOnly,
-            annotation: None,
+            annotation: self.receiver_type_canon(recv),
             default: None,
         }];
         if let Some(p) = params_node {
@@ -296,9 +296,27 @@ impl<'a> Extractor<'a> {
         };
         let recv_var = self.receiver_var(recv);
         self.add_symbol(id.clone(), SymbolKind::Method, n, display, canon, body_canon, Some(sig));
+        if let Some(p) = params_node {
+            self.collect_refs(p, &id);
+        }
+        if let Some(r) = result_node {
+            self.collect_refs(r, &id);
+        }
         if let Some(b) = body {
             self.collect_refs_with_recv(b, &id, recv_var.as_deref());
         }
+    }
+
+    fn receiver_type_canon(&self, recv: Node) -> Option<String> {
+        let mut c = recv.walk();
+        for ch in recv.named_children(&mut c) {
+            if ch.kind() == "parameter_declaration"
+                && let Some(ty) = ch.child_by_field_name("type")
+            {
+                return Some(self.canon(ty));
+            }
+        }
+        None
     }
 
     fn receiver_type(&self, recv: Node) -> String {
@@ -615,5 +633,31 @@ mod tests {
         let ch = diff_symbols(&a.symbols, &b.symbols);
         assert_eq!(ch.len(), 1);
         assert!(ch[0].is_contract_change() && ch[0].is_breaking());
+    }
+
+    #[test]
+    fn go_receiver_pointer_change_and_method_signature_refs() {
+        let v1 = "package srv\n\ntype Config struct{}\ntype Server struct{}\n\nfunc (s Server) Start(cfg Config) error {\n\treturn nil\n}\n";
+        let v_rename = "package srv\n\ntype Config struct{}\ntype Server struct{}\n\nfunc (s Server) Start(c Config) error {\n\treturn nil\n}\n";
+        let v_ptr = "package srv\n\ntype Config struct{}\ntype Server struct{}\n\nfunc (s *Server) Start(cfg Config) error {\n\treturn nil\n}\n";
+        let a = index_file("srv/server.go", v1).unwrap();
+        let b = index_file("srv/server.go", v_rename).unwrap();
+        let c = index_file("srv/server.go", v_ptr).unwrap();
+
+        let ch_rename = diff_symbols(&a.symbols, &b.symbols);
+        assert!(
+            ch_rename.iter().filter(|x| x.is_contract_change()).all(|x| !x.is_breaking()),
+            "Go param rename must be compatible: {ch_rename:#?}"
+        );
+        let ch_ptr = diff_symbols(&a.symbols, &c.symbols);
+        assert!(
+            ch_ptr.iter().any(|x| x.symbol.as_str().ends_with("Server.Start") && x.is_breaking()),
+            "Go value->pointer receiver change must be breaking: {ch_ptr:#?}"
+        );
+        assert!(
+            a.refs.iter().any(|r| r.from.as_str().ends_with("Server.Start") && r.chain == vec!["Config"]),
+            "Go method must collect parameter type references: {:?}",
+            a.refs
+        );
     }
 }

@@ -46,13 +46,32 @@ def wrapper(cache: Path, repo: Path, py: Path) -> Path:
     return w
 
 
+MODE_FLAGS = {
+    "off": ["--mode", "off"],
+    "observe": ["--mode", "observe"],
+    "enforce": ["--mode", "enforce"],
+    "regions": ["--mode", "enforce", "--regions"],
+    "peer": ["--mode", "enforce", "--peer-merge"],
+    "peeronly": ["--mode", "enforce", "--peer-merge", "--no-contracts"],
+    "fileleases": ["--mode", "enforce", "--file-leases", "--no-contracts"],
+    "overlaps": ["--mode", "enforce", "--overlap-warnings", "--no-contracts", "--no-gate"],
+    "allcontracts": ["--mode", "enforce", "--regions", "--all-contracts"],
+    "nonotices": ["--mode", "enforce", "--regions", "--no-notices"],
+    "nogate": ["--mode", "enforce", "--regions", "--no-gate"],
+}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cooperbench", required=True, type=Path)
     ap.add_argument("--cache", required=True, type=Path)
     ap.add_argument("--seamlock", required=True)
     ap.add_argument("--pairs", required=True, help="comma-separated repo:task:f1:f2")
-    ap.add_argument("--modes", default="off,enforce,peer", help="off | observe | enforce | peer (enforce + --peer-merge) | peeronly (peer merge without the contract layer) | regions (enforce + --regions: contracts plus region coherence, no peer merge)")
+    ap.add_argument(
+        "--modes",
+        default="off,enforce,peer",
+        help="comma-separated modes: " + " | ".join(MODE_FLAGS),
+    )
     ap.add_argument("--model", default="claude-haiku-5-5")
     ap.add_argument("--budget-usd", default="0.75")
     ap.add_argument("--python", default="3.12")
@@ -113,15 +132,15 @@ def main() -> int:
             run_out = args.out / "runs" / f"{repo_name}-{task_id}-{f1}-{f2}" / mode
             run_out.mkdir(parents=True, exist_ok=True)
             print(f"{spec} [{mode}] ...", file=sys.stderr, flush=True)
+            if mode not in MODE_FLAGS:
+                raise SystemExit(f"unknown mode {mode!r}; expected one of {sorted(MODE_FLAGS)}")
             r = subprocess.run(
                 [
                     seamlock, "run", "--repo", str(repo), "--base", base, "--tasks", str(tasks_file),
-                    "--mode", "enforce" if mode in ("peer", "peeronly", "regions") else mode,
-                    *(["--peer-merge"] if mode in ("peer", "peeronly") else []),
-                    *(["--no-contracts"] if mode == "peeronly" else []),
-                    *(["--regions"] if mode == "regions" else []),
+                    *MODE_FLAGS[mode],
                     "--model", args.model, "--budget-usd", args.budget_usd,
-                    "--test-cmd", hidden, "--allow", f"Bash({test_cmd_bin} *)", "--allow", f"Bash({test_cmd_bin})",
+                    "--test-cmd", hidden, "--no-fallback-check",
+                    "--allow", f"Bash({test_cmd_bin} *)", "--allow", f"Bash({test_cmd_bin})",
                     "--out", str(run_out), "--max-wait-secs", "300",
                 ],
                 capture_output=True,

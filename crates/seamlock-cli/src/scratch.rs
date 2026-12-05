@@ -8,7 +8,7 @@
 //! and a check that can't find its tools would report a regression nobody made.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use seamlock_git::Repo;
@@ -16,11 +16,17 @@ use seamlock_git::Repo;
 /// Folders a project's checks need that git never checks out.
 pub const DEP_DIRS: &[&str] = &["node_modules", ".venv", "venv"];
 
-static WT_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static WT_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// Places this process's scratch checkouts beside the agents' worktrees of `run_dir`.
 pub fn set_run_dir(run_dir: &Path) {
-    let _ = WT_ROOT.set(run_dir.join("wt"));
+    if let Ok(mut guard) = WT_ROOT.write() {
+        *guard = Some(run_dir.join("wt"));
+    }
+}
+
+fn current_wt_root() -> Option<PathBuf> {
+    WT_ROOT.read().ok().and_then(|g| g.clone())
 }
 
 /// A detached checkout of one revision, removed when dropped.
@@ -38,7 +44,7 @@ impl Scratch {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let path = match WT_ROOT.get() {
+        let path = match current_wt_root() {
             Some(wt) => wt.join(".scratch").join(name),
             None => std::env::temp_dir().join(name),
         };
@@ -84,7 +90,7 @@ impl Drop for Scratch {
 /// Where a dependency folder can come from: the repository's own checkout first, then the agents' worktrees.
 fn dep_sources(repo: &Repo) -> Vec<PathBuf> {
     let mut out = vec![repo.root().to_path_buf()];
-    if let Some(wt) = WT_ROOT.get()
+    if let Some(wt) = current_wt_root()
         && let Ok(rd) = std::fs::read_dir(wt)
     {
         let mut dirs: Vec<PathBuf> = rd
@@ -234,5 +240,16 @@ mod tests {
             root.join("node_modules/pkg/index.js").exists(),
             "the linked folder was deleted"
         );
+    }
+
+    #[test]
+    fn set_run_dir_updates_wt_root_across_waves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w1 = tmp.path().join("wave1");
+        let w2 = tmp.path().join("wave2");
+        set_run_dir(&w1);
+        assert_eq!(current_wt_root(), Some(w1.join("wt")));
+        set_run_dir(&w2);
+        assert_eq!(current_wt_root(), Some(w2.join("wt")));
     }
 }

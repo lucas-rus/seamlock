@@ -35,23 +35,48 @@ pub fn is_python_path(path: &str) -> bool {
     path.ends_with(".py") || path.ends_with(".pyi")
 }
 
-/// Method names exclusive to built-in Python `str`/`dict`/`list` APIs that
-/// should not resolve by unique name on an untyped receiver.
+/// Method names belonging to built-in Python `str`/`bytes`/`dict`/`list`/`set`/`io`
+/// APIs that must not resolve by unique name on an untyped receiver.
 pub fn is_builtin_method(name: &str) -> bool {
     matches!(
         name,
-        "setdefault"
+        "append"
+            | "extend"
+            | "items"
+            | "keys"
+            | "values"
+            | "update"
+            | "setdefault"
             | "popitem"
-            | "splitlines"
-            | "startswith"
-            | "endswith"
+            | "strip"
             | "lstrip"
             | "rstrip"
+            | "split"
+            | "rsplit"
+            | "splitlines"
+            | "join"
+            | "replace"
+            | "format"
+            | "encode"
+            | "decode"
+            | "lower"
+            | "upper"
             | "casefold"
+            | "startswith"
+            | "endswith"
             | "isalnum"
             | "isalpha"
             | "isdigit"
             | "isspace"
+            | "read"
+            | "readline"
+            | "readlines"
+            | "write"
+            | "writelines"
+            | "close"
+            | "flush"
+            | "seek"
+            | "tell"
     )
 }
 

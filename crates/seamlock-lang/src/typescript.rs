@@ -1633,7 +1633,7 @@ enum Color { Red, Green }
         let c = diff_symbols(&base.symbols, &ty.symbols);
         assert!(c[0].is_contract_change() && c[0].is_breaking(), "{c:#?}");
         let c = diff_symbols(&base.symbols, &unexported.symbols);
-        assert!(c[0].is_contract_change(), "{c:#?}");
+        assert!(c[0].is_contract_change() && c[0].is_breaking(), "{c:#?}");
 
         // Method bodies do not touch the class; constructor parameters do.
         let a = ix(
@@ -1662,11 +1662,11 @@ enum Color { Red, Green }
         );
         let compatible = ix(
             "m.ts",
-            "export function send(to: string, body: string, retries = 3) {}\nexport class E { constructor(a: number, b?: string) {} }\nexport const k = (x: number, ...more: number[]) => x;\n",
+            "export function send(to: string, body: string, retries = 3) {}\nexport class E { constructor(b: number, extra?: string) {} }\nexport const k = (x: number, ...more: number[]) => x;\n",
         );
         let breaking = ix(
             "m.ts",
-            "export function send(to: string, body: string, userId: number) {}\nexport class E { constructor(b: number) {} }\nexport const k = (x: string) => x;\n",
+            "export function send(to: string, body: string, userId: number) {}\nexport class E { constructor(a: number, b: string) {} }\nexport const k = (x: string) => x;\n",
         );
         let c = diff_symbols(&base.symbols, &compatible.symbols);
         // send, E, E.constructor, k

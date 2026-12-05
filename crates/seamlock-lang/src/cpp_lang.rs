@@ -342,11 +342,30 @@ impl<'a> Extractor<'a> {
                         .child_by_field_name("default_value")
                         .map(|d| collapse_ws(self.text(d)))
                         .or_else(|| txt.split_once('=').map(|(_, rhs)| rhs.trim().to_owned()));
-                    let ty = ch.child_by_field_name("type").map(|t| collapse_ws(self.text(t)));
-                    let name = ch
-                        .child_by_field_name("declarator")
-                        .map(|d| collapse_ws(self.text(d)).trim_start_matches(['*', '&', ' ']).to_owned())
-                        .unwrap_or_else(|| format!("arg{}", params.len()));
+                    let mut ty = ch.child_by_field_name("type").map(|t| collapse_ws(self.text(t)));
+                    let (ptr_prefix, name) = match ch.child_by_field_name("declarator") {
+                        Some(d) => {
+                            let raw = collapse_ws(self.text(d));
+                            let trimmed = raw.trim_start_matches(['*', '&', ' ']);
+                            let prefix: String = raw[..raw.len() - trimmed.len()]
+                                .chars()
+                                .filter(|c| *c == '*' || *c == '&')
+                                .collect();
+                            let nm = if trimmed.is_empty() {
+                                format!("arg{}", params.len())
+                            } else {
+                                trimmed.to_owned()
+                            };
+                            (prefix, nm)
+                        }
+                        None => (String::new(), format!("arg{}", params.len())),
+                    };
+                    if !ptr_prefix.is_empty() {
+                        ty = Some(match ty {
+                            Some(base) => format!("{base} {ptr_prefix}"),
+                            None => ptr_prefix,
+                        });
+                    }
                     params.push(Param {
                         name,
                         kind: ParamKind::PositionalOnly,
@@ -505,5 +524,27 @@ void reset_pw() {
             false,
         );
         assert!(!issues.is_empty(), "2-arg call must violate 3-arg C++ signature");
+    }
+
+    #[test]
+    fn cpp_pointer_and_ref_param_changes_are_breaking_while_rename_is_compatible() {
+        let v1 = "void process(int count);\n";
+        let v_rename = "void process(int total);\n";
+        let v_ptr = "void process(int* count);\n";
+        let v_ref = "void process(const int& count);\n";
+
+        let a = index_file("src/util.hpp", v1).unwrap();
+        let b = index_file("src/util.hpp", v_rename).unwrap();
+        let c = index_file("src/util.hpp", v_ptr).unwrap();
+        let d = index_file("src/util.hpp", v_ref).unwrap();
+
+        let s1 = a.symbols[0].contract.signature.as_ref().unwrap();
+        let sb = b.symbols[0].contract.signature.as_ref().unwrap();
+        let sc = c.symbols[0].contract.signature.as_ref().unwrap();
+        let sd = d.symbols[0].contract.signature.as_ref().unwrap();
+
+        assert!(!classify(s1, sb).breaking, "C++ param rename must be compatible");
+        assert!(classify(s1, sc).breaking, "int -> int* must be breaking");
+        assert!(classify(s1, sd).breaking, "int -> const int& must be breaking");
     }
 }

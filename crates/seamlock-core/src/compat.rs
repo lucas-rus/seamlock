@@ -55,24 +55,23 @@ pub fn classify(old: &Signature, new: &Signature) -> Compat {
         _ => {}
     }
 
-    let find = |name: &str| new.params.iter().find(|p| p.name == name);
-    let old_pos: Vec<&Param> = old.params.iter().filter(|p| is_positional(p.kind)).collect();
-    let new_pos: Vec<&Param> = new.params.iter().filter(|p| is_positional(p.kind)).collect();
+    let old_pos: Vec<usize> = old
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| is_positional(p.kind).then_some(i))
+        .collect();
+    let new_pos: Vec<usize> = new
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| is_positional(p.kind).then_some(i))
+        .collect();
     let new_has_var_kw = new.params.iter().any(|p| p.kind == ParamKind::VarKeyword);
     let new_has_var_pos = new.params.iter().any(|p| p.kind == ParamKind::VarPositional);
+    let mut matched_new = vec![false; new.params.len()];
 
-    for p in &old.params {
-        let Some(q) = find(&p.name) else {
-            match p.kind {
-                ParamKind::VarPositional if new_has_var_pos => compatible.push(format!("*{} renamed", p.name)),
-                ParamKind::VarKeyword if new_has_var_kw => compatible.push(format!("**{} renamed", p.name)),
-                ParamKind::KeywordOnly if new_has_var_kw => {
-                    compatible.push(format!("parameter `{}` absorbed by **kwargs", p.name))
-                }
-                _ => breaking.push(format!("parameter `{}` removed or renamed", p.name)),
-            }
-            continue;
-        };
+    let compare_pair = |p: &Param, q: &Param, breaking: &mut Vec<String>, compatible: &mut Vec<String>| {
         match (p.kind, q.kind) {
             (a, b) if a == b => {}
             (ParamKind::PositionalOrKeyword, ParamKind::KeywordOnly) => {
@@ -96,14 +95,100 @@ pub fn classify(old: &Signature, new: &Signature) -> Compat {
         match (&p.annotation, &q.annotation) {
             (Some(a), Some(b)) if a != b => breaking.push(format!("type of `{}` changed: {a} -> {b}", p.name)),
             (None, Some(b)) => compatible.push(format!("`{}` annotated as {b}", p.name)),
+            (Some(a), None) => compatible.push(format!("annotation of `{}` removed: {a}", p.name)),
             _ => {}
         }
-    }
+    };
 
-    // Positional callers depend on the order of positional parameters.
-    for (i, p) in old_pos.iter().enumerate() {
-        if let Some(j) = new_pos.iter().position(|q| q.name == p.name)
-            && j != i
+    for (oi, p) in old.params.iter().enumerate() {
+        if p.kind == ParamKind::PositionalOnly {
+            let pos_i = old_pos.iter().position(|&idx| idx == oi).expect("positional-only in old_pos");
+            // If this positional-only parameter's name moved to a different positional slot,
+            // treat that as a breaking reorder (catches untyped JS/TS/Python swaps like `(a, b) -> (b, a)`).
+            if let Some(moved_slot) = new_pos
+                .iter()
+                .position(|&ni| !matched_new[ni] && new.params[ni].name == p.name)
+                && moved_slot != pos_i
+            {
+                let ni = new_pos[moved_slot];
+                matched_new[ni] = true;
+                breaking.push(format!(
+                    "positional parameter `{}` moved from #{} to #{}",
+                    p.name,
+                    pos_i + 1,
+                    moved_slot + 1
+                ));
+                compare_pair(p, &new.params[ni], &mut breaking, &mut compatible);
+                continue;
+            }
+            // Otherwise positional-only parameters bind strictly by position: renaming them is compatible.
+            if let Some(&ni) = new_pos.get(pos_i)
+                && !matched_new[ni]
+            {
+                matched_new[ni] = true;
+                let q = &new.params[ni];
+                if p.name != q.name {
+                    compatible.push(format!(
+                        "positional-only parameter #{} renamed: `{}` -> `{}`",
+                        pos_i + 1,
+                        p.name,
+                        q.name
+                    ));
+                }
+                compare_pair(p, q, &mut breaking, &mut compatible);
+                continue;
+            }
+            // Slot vanished: check if the parameter moved to keyword-only or was removed.
+            if let Some(ni) = new.params.iter().enumerate().find_map(|(ni, q)| {
+                (!matched_new[ni] && q.name == p.name).then_some(ni)
+            }) {
+                matched_new[ni] = true;
+                compare_pair(p, &new.params[ni], &mut breaking, &mut compatible);
+            } else {
+                breaking.push(format!("parameter `{}` removed", p.name));
+            }
+            continue;
+        }
+
+        let Some(ni) = new.params.iter().enumerate().find_map(|(ni, q)| {
+            (!matched_new[ni] && q.name == p.name).then_some(ni)
+        }) else {
+            match p.kind {
+                ParamKind::VarPositional if new_has_var_pos => {
+                    if let Some(vi) = new.params.iter().enumerate().find_map(|(ni, q)| {
+                        (!matched_new[ni] && q.kind == ParamKind::VarPositional).then_some(ni)
+                    }) {
+                        matched_new[vi] = true;
+                    }
+                    compatible.push(format!("*{} renamed", p.name));
+                }
+                ParamKind::VarKeyword if new_has_var_kw => {
+                    if let Some(vi) = new.params.iter().enumerate().find_map(|(ni, q)| {
+                        (!matched_new[ni] && q.kind == ParamKind::VarKeyword).then_some(ni)
+                    }) {
+                        matched_new[vi] = true;
+                    }
+                    compatible.push(format!("**{} renamed", p.name));
+                }
+                ParamKind::KeywordOnly if new_has_var_kw => {
+                    compatible.push(format!("parameter `{}` absorbed by **kwargs", p.name))
+                }
+                _ => breaking.push(format!("parameter `{}` removed or renamed", p.name)),
+            }
+            continue;
+        };
+        matched_new[ni] = true;
+        let q = &new.params[ni];
+        compare_pair(p, q, &mut breaking, &mut compatible);
+
+        // Positional-or-keyword callers depend on the positional slot as well as the name.
+        if is_positional(p.kind)
+            && is_positional(q.kind)
+            && let (Some(i), Some(j)) = (
+                old_pos.iter().position(|&idx| idx == oi),
+                new_pos.iter().position(|&idx| idx == ni),
+            )
+            && i != j
         {
             breaking.push(format!(
                 "positional parameter `{}` moved from #{} to #{}",
@@ -113,11 +198,11 @@ pub fn classify(old: &Signature, new: &Signature) -> Compat {
             ));
         }
     }
-    for q in new
-        .params
-        .iter()
-        .filter(|q| !old.params.iter().any(|p| p.name == q.name))
-    {
+
+    for (ni, q) in new.params.iter().enumerate() {
+        if matched_new[ni] {
+            continue;
+        }
         match q.kind {
             ParamKind::VarPositional | ParamKind::VarKeyword => compatible.push(format!(
                 "accepts {}{}",
@@ -327,5 +412,40 @@ mod tests {
         let mut b = sig(vec![]);
         b.returns = Some("str".into());
         assert!(classify(&a, &b).breaking);
+    }
+
+    #[test]
+    fn positional_only_rename_is_compatible_while_swap_or_type_change_is_breaking() {
+        let p_typed = |name: &str, ty: &str| Param {
+            name: name.into(),
+            kind: PositionalOnly,
+            annotation: Some(ty.into()),
+            default: None,
+        };
+        let old = sig(vec![p_typed("a", "i32"), p_typed("b", "i32")]);
+        // Pure rename in TS/Rust/Go/C++/Python positional-only is compatible.
+        let renamed = sig(vec![p_typed("lhs", "i32"), p_typed("rhs", "i32")]);
+        let c = classify(&old, &renamed);
+        assert!(!c.breaking, "{:?}", c.reasons);
+
+        // Swapping positional parameter names is breaking (catches untyped swaps).
+        let swapped = sig(vec![p_typed("b", "i32"), p_typed("a", "i32")]);
+        assert!(classify(&old, &swapped).breaking);
+
+        // Renaming AND changing type is breaking.
+        let retyped = sig(vec![p_typed("lhs", "String"), p_typed("rhs", "i32")]);
+        assert!(classify(&old, &retyped).breaking);
+
+        // Removing a positional-only parameter is breaking.
+        let shorter = sig(vec![p_typed("a", "i32")]);
+        assert!(classify(&old, &shorter).breaking);
+
+        // Adding a new required positional-only parameter is breaking; optional is compatible.
+        let longer_req = sig(vec![p_typed("a", "i32"), p_typed("b", "i32"), p_typed("c", "i32")]);
+        assert!(classify(&old, &longer_req).breaking);
+        let mut opt = p_typed("c", "i32");
+        opt.default = Some("0".into());
+        let longer_opt = sig(vec![p_typed("a", "i32"), p_typed("b", "i32"), opt]);
+        assert!(!classify(&old, &longer_opt).breaking);
     }
 }

@@ -57,7 +57,12 @@ pub fn analyze_worktrees(repo: &Repo, base: &str, include_clean: bool) -> Result
 
     for wt in raw_wts {
         let path_str = wt.path.to_string_lossy().into_owned();
-        if path_str.contains("seamlock-together-") || path_str.ends_with("/_integration") {
+        if path_str.contains("seamlock-together-")
+            || path_str.contains("/.scratch/")
+            || path_str.contains("\\.scratch\\")
+            || path_str.ends_with("/_integration")
+            || path_str.ends_with("\\_integration")
+        {
             continue;
         }
         let Ok(snap) = Repo::snapshot_worktree(&wt.path) else {
@@ -353,7 +358,7 @@ pub fn smart_merge(cfg: &SmartMergeConfig) -> Result<SmartMergeReport> {
     let repo = Repo::open(&cfg.repo)?;
     let base_commit = repo.rev_parse(&cfg.base)?;
     if let Some(cmd) = &cfg.merge_driver {
-        let driver = format!("{cmd} merge --git %O %A %B -s %S -x %X %Y -p %P -l %L");
+        let driver = format!("{cmd} merge --git %O %A %B -s %S -x %X -y %Y -p %P -l %L");
         repo.set_merge_driver(
             "seamlock-structured",
             &driver,
@@ -430,9 +435,13 @@ pub fn smart_merge(cfg: &SmartMergeConfig) -> Result<SmartMergeReport> {
     };
 
     let tc_ok = type_check.as_ref().is_none_or(|t| !t.available || t.ok);
+    let tests_ok = tests_passed != Some(false);
     if let (Some(target), Some(mc)) = (&cfg.into_branch, &merged_commit)
         && conflicts.is_empty()
         && tc_ok
+        && parse_errors.is_empty()
+        && post_merge_violations.is_empty()
+        && tests_ok
     {
         repo.git(&["branch", "-f", target, mc])?;
     }
@@ -490,6 +499,8 @@ pub fn render_smart_merge(r: &SmartMergeReport) -> String {
         for v in &r.post_merge_violations {
             let _ = writeln!(s, "    - {v}");
         }
+    } else if r.conflicts.is_empty() {
+        s.push_str("  Post-merge contract conformance: PASS (0 broken call sites)\n");
     }
     if let Some(tc) = &r.type_check {
         let status = if !tc.available {
@@ -505,8 +516,6 @@ pub fn render_smart_merge(r: &SmartMergeReport) -> String {
                 let _ = writeln!(s, "    - {d}");
             }
         }
-    } else {
-        s.push_str("  Post-merge contract conformance: PASS (0 broken call sites)\n");
     }
     if let Some(ok) = r.tests_passed {
         let _ = writeln!(s, "  Test suite: {}", if ok { "PASS" } else { "FAIL" });
@@ -517,8 +526,13 @@ pub fn render_smart_merge(r: &SmartMergeReport) -> String {
     if let Some(mc) = &r.merged_commit {
         let _ = writeln!(s, "  Merged commit: {mc}");
     }
+    let tc_ok = r.type_check.as_ref().is_none_or(|t| !t.available || t.ok);
     if let Some(into) = &r.into_branch
         && r.conflicts.is_empty()
+        && tc_ok
+        && r.parse_errors.is_empty()
+        && r.post_merge_violations.is_empty()
+        && r.tests_passed != Some(false)
     {
         let _ = writeln!(s, "  Updated branch: `{into}`");
     }
@@ -698,10 +712,13 @@ pub fn build_mrp_for_run(
         .map(|a| (a.name.clone(), a.merges.clone()))
         .collect();
 
+    let agents_succeeded = report.agents.iter().filter(|a| !a.is_error).count();
     let merge_clean = report.integration.conflicts.is_empty();
     let ready_to_merge = merge_clean
         && report.integration.tests_passed
+        && agents_succeeded == report.agents.len()
         && parse_errors.is_empty()
+        && duplicate_definitions.is_empty()
         && post_merge_contract_violations.is_empty();
 
     MergeReadinessPack {
@@ -710,7 +727,7 @@ pub fn build_mrp_for_run(
         ready_to_merge,
         functional_completeness: FunctionalCompleteness {
             agents_total: report.agents.len(),
-            agents_succeeded: report.agents.iter().filter(|a| !a.is_error).count(),
+            agents_succeeded,
             branches,
         },
         sound_verification: SoundVerification {

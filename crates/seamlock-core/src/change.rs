@@ -85,7 +85,22 @@ pub fn diff_symbols<'a>(
                         before: Some(old.contract.clone()),
                         after: Some(new.contract.clone()),
                         compat: match (&old.contract.signature, &new.contract.signature) {
-                            (Some(a), Some(b)) => Some(classify(a, b)),
+                            (Some(a), Some(b)) => {
+                                let mut c = classify(a, b);
+                                // Conservative soundness fallback: if the canonical
+                                // contract digest changed (e.g. visibility, receiver
+                                // mutability, `export`, `unsafe`, `const`, or generic
+                                // bounds) yet `Signature` captured no difference, mark
+                                // the change breaking rather than silently compatible.
+                                if !c.breaking && c.reasons.is_empty() {
+                                    c.breaking = true;
+                                    c.reasons.push(
+                                        "declaration contract changed (modifiers, visibility, receiver, or generics)"
+                                            .into(),
+                                    );
+                                }
+                                Some(c)
+                            }
                             _ => None,
                         },
                     });
@@ -236,5 +251,30 @@ mod tests {
     fn unchanged_symbols_produce_nothing() {
         let s = [sym("m.a", "def a()", "x")];
         assert!(diff_symbols(&s, &s).is_empty());
+    }
+
+    #[test]
+    fn digest_change_with_identical_signature_falls_back_to_breaking() {
+        use crate::symbol::{Param, ParamKind, Signature};
+        let sig = Signature {
+            params: vec![Param {
+                name: "x".into(),
+                kind: ParamKind::PositionalOnly,
+                annotation: Some("i32".into()),
+                default: None,
+            }],
+            ..Default::default()
+        };
+        let mut before = sym("m.f", "pub fn f(x: i32)", "1");
+        before.contract = before.contract.with_signature(sig.clone());
+        let mut after = sym("m.f", "fn f(x: i32)", "1");
+        after.contract = after.contract.with_signature(sig);
+        let changes = diff_symbols(&[before], &[after]);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].is_contract_change());
+        assert!(
+            changes[0].is_breaking(),
+            "visibility/modifier change with identical Signature must be conservatively breaking: {changes:#?}"
+        );
     }
 }

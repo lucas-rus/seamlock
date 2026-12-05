@@ -40,6 +40,10 @@ pub struct RunConfig {
     pub mode: Mode,
     pub budget_usd: f64,
     pub test_cmd: String,
+    /// Do not use `test_cmd` as an automatic fallback per-ticket acceptance check
+    /// or post-merge repair target when tasks omit `check` (prevents leaking hidden
+    /// evaluation test suites into agents).
+    pub no_fallback_check: bool,
     pub allowed_tools: Vec<String>,
     pub out_dir: PathBuf,
     pub max_wait: Duration,
@@ -1032,7 +1036,8 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     )?;
     let has_real_test_cmd = !cfg.test_cmd.trim().is_empty() && cfg.test_cmd.trim() != "true";
     let fallback_check =
-        (cfg.mode == Mode::Enforce && cfg.contracts && has_real_test_cmd).then(|| cfg.test_cmd.clone());
+        (!cfg.no_fallback_check && cfg.mode == Mode::Enforce && cfg.contracts && has_real_test_cmd)
+            .then(|| cfg.test_cmd.clone());
     let mut worktrees = BTreeMap::new();
     for t in &cfg.tasks {
         let branch = format!("seamlock/{run_id}/{}", t.name);
@@ -1116,12 +1121,15 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
             }
         });
     }
+    let any_check = cfg.tasks.iter().any(|t| t.check.is_some()) || fallback_check.is_some();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?.to_string();
     let _ = std::fs::write(run_dir.join("daemon.addr"), &addr);
-    if cfg.mode != Mode::Off {
+    if cfg.mode != Mode::Off || any_check {
         let s = shared.clone();
         std::thread::spawn(move || live::serve(listener, s));
+    } else {
+        drop(listener);
     }
 
     // Spawn all agents at once.
@@ -1265,7 +1273,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         && cfg.enforce_gate
         && cfg.resume_rounds > 0
         && integration.conflicts.is_empty()
-        && (explicit_checks || has_real_test_cmd)
+        && (explicit_checks || (!cfg.no_fallback_check && has_real_test_cmd))
     {
         let check_targets: Vec<Task> = if explicit_checks {
             cfg.tasks.clone()

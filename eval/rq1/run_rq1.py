@@ -42,6 +42,21 @@ PY_REPOS = [
     "samuelcolvin_dirty_equals_task",
 ]
 
+NON_PY_REPOS = [
+    "go_chi_task",
+    "react_hook_form_task",
+    "typst_task",
+]
+
+ALL_REPOS = PY_REPOS + NON_PY_REPOS
+
+REPO_LANG = {
+    **{r: "python" for r in PY_REPOS},
+    "go_chi_task": "go",
+    "react_hook_form_task": "typescript",
+    "typst_task": "rust",
+}
+
 GIT_ID = ["-c", "user.name=seamlock-rq1", "-c", "user.email=rq1@localhost"]
 
 
@@ -111,6 +126,7 @@ def pair_rows(repo_name: str, task_id: str, analysis: dict, names: dict[str, int
             (x, y),
             {
                 "repo": repo_name,
+                "language": REPO_LANG.get(repo_name, "unknown"),
                 "task_id": task_id,
                 "f1": x,
                 "f2": y,
@@ -197,8 +213,15 @@ def main() -> int:
     ap.add_argument("--seamlock", default="target/release/seamlock")
     ap.add_argument("--cache", required=True, type=Path)
     ap.add_argument("--repos", default=",".join(PY_REPOS))
+    ap.add_argument(
+        "--all-languages",
+        action="store_true",
+        help="Include all 12 CooperBench repositories across Python, TypeScript, Go, and Rust.",
+    )
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
+    if args.all_languages:
+        args.repos = ",".join(ALL_REPOS)
 
     dataset = args.cooperbench / "dataset"
     gold_report = json.loads((dataset / "gold_conflict_report.json").read_text())

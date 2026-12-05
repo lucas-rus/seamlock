@@ -25,9 +25,15 @@ struct Cli {
 // Parsed once per invocation: the size of the `Run` variant does not matter.
 #[allow(clippy::large_enum_variant)]
 enum Command {
-    /// List symbol contracts and digests of source files or directories (Python, TS/JS, Rust, Go).
+    /// List symbol contracts and digests of source files or directories (Python, TS/JS, Rust, Go, C/C++).
     Symbols {
         files: Vec<PathBuf>,
+        /// Also build a cross-file `RepoIndex` and resolve symbol `uses` edges.
+        #[arg(long)]
+        uses: bool,
+        /// Repository root used to compute relative module paths (with `--uses`).
+        #[arg(long)]
+        root: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -172,6 +178,11 @@ enum Command {
         /// Test command run in each worktree and on the integrated result.
         #[arg(long, default_value = "python3 -m unittest discover -s tests -t .")]
         test_cmd: String,
+        /// Do not use `--test-cmd` as an automatic per-ticket Stop-gate check or
+        /// post-merge repair target when tasks omit `check` (use when `--test-cmd`
+        /// runs a hidden evaluation suite).
+        #[arg(long)]
+        no_fallback_check: bool,
         /// Tools the agents may use without asking (besides file edits).
         #[arg(long, default_values_t = ["Bash(python3 -m unittest *)".to_string(), "Bash(python3 -m pytest *)".to_string()])]
         allow: Vec<String>,
@@ -332,18 +343,58 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Symbols { files, json } => {
+        Command::Symbols {
+            files,
+            uses,
+            root,
+            json,
+        } => {
+            let base_root = root.or_else(|| {
+                (files.len() == 1 && files[0].is_dir()).then(|| files[0].clone())
+            });
             let mut all = Vec::new();
             for f in expand_paths(&files) {
                 let src = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
-                let idx = index_any(&f.to_string_lossy(), &src)?;
-                if json {
-                    all.push(idx);
-                } else {
+                let rel_path = match &base_root {
+                    Some(r) => f
+                        .strip_prefix(r)
+                        .unwrap_or(&f)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    None => f.to_string_lossy().replace('\\', "/"),
+                };
+                let idx = index_any(&rel_path, &src)?;
+                if !uses && !json {
                     print!("{}", report::symbols(&idx.path, &idx.symbols));
                 }
+                all.push(idx);
             }
-            if json {
+            if uses {
+                let repo_idx = seamlock_lang::RepoIndex::new(all);
+                let all_syms: std::collections::BTreeSet<_> =
+                    repo_idx.symbols().map(|s| s.id.clone()).collect();
+                let all_files: std::collections::BTreeSet<_> =
+                    repo_idx.files().map(|f| f.path.clone()).collect();
+                let resolved = repo_idx.uses_from(&all_syms, &all_files);
+                if json {
+                    let syms: Vec<_> = repo_idx.symbols().cloned().collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "symbols": syms,
+                            "uses": resolved,
+                        }))?
+                    );
+                } else {
+                    for (target, sites) in &resolved {
+                        println!("{target} ({} uses):", sites.len());
+                        for site in sites {
+                            let tag = if site.call.is_some() { "call" } else { "ref " };
+                            println!("  [{tag}] {}:{} ({}) {}", site.path, site.line, site.from, site.text);
+                        }
+                    }
+                }
+            } else if json {
                 println!("{}", serde_json::to_string_pretty(&all)?);
             }
         }
@@ -467,6 +518,7 @@ fn main() -> Result<()> {
             mode,
             budget_usd,
             test_cmd,
+            no_fallback_check,
             allow,
             out,
             max_wait_secs,
@@ -532,6 +584,7 @@ fn main() -> Result<()> {
                     mode,
                     budget_usd,
                     test_cmd: wave.test_cmd.unwrap_or_else(|| test_cmd.clone()),
+                    no_fallback_check,
                     allowed_tools: allow.clone(),
                     max_wait: Duration::from_secs(max_wait_secs),
                     peer_merge,

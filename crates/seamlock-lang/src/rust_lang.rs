@@ -358,12 +358,18 @@ impl<'a> Extractor<'a> {
         let mut c = params.walk();
         for ch in params.named_children(&mut c) {
             match ch.kind() {
-                "self_parameter" => out.push(Param {
-                    name: "self".into(),
-                    kind: ParamKind::PositionalOnly,
-                    annotation: None,
-                    default: None,
-                }),
+                "self_parameter" => {
+                    let raw = self.canon(ch);
+                    // `fn f(mut self)` vs `fn f(self)` is identical to callers;
+                    // `&self` vs `&mut self` vs `self` is a breaking contract change.
+                    let recv_ann = if raw == "mut self" { "self".to_owned() } else { raw };
+                    out.push(Param {
+                        name: "self".into(),
+                        kind: ParamKind::PositionalOnly,
+                        annotation: Some(recv_ann),
+                        default: None,
+                    });
+                }
                 "parameter" => {
                     let pat = ch
                         .child_by_field_name("pattern")
@@ -860,5 +866,48 @@ pub fn request_reset(addr: &str) -> bool {
                 .any(|i| i.local == "send_email" && i.target == "notify.email.send_email")
         );
         assert!(r.refs.iter().any(|rf| rf.is_call && rf.chain == ["send_email"]));
+    }
+
+    #[test]
+    fn rust_visibility_receiver_and_param_rename_classification() {
+        let v1 = r#"
+pub struct Client;
+impl Client {
+    pub fn send(&self, msg: &str) -> bool { !msg.is_empty() }
+}
+pub fn helper(count: usize) -> usize { count }
+"#;
+        // Benign positional parameter rename: compatible.
+        let v_rename = r#"
+pub struct Client;
+impl Client {
+    pub fn send(&self, payload: &str) -> bool { !payload.is_empty() }
+}
+pub fn helper(total: usize) -> usize { total }
+"#;
+        let a = index_file("src/lib.rs", v1).unwrap();
+        let b = index_file("src/lib.rs", v_rename).unwrap();
+        let ch = diff_symbols(&a.symbols, &b.symbols);
+        assert!(
+            ch.iter().filter(|c| c.is_contract_change()).all(|c| !c.is_breaking()),
+            "positional param renames must be compatible: {ch:#?}"
+        );
+
+        // Receiver mutability (&self -> &mut self) and visibility removal (pub fn -> fn): breaking.
+        let v_break = r#"
+pub struct Client;
+impl Client {
+    pub fn send(&mut self, msg: &str) -> bool { !msg.is_empty() }
+}
+fn helper(count: usize) -> usize { count }
+"#;
+        let c = index_file("src/lib.rs", v_break).unwrap();
+        let ch_b = diff_symbols(&a.symbols, &c.symbols);
+        for name in ["Client.send", "helper"] {
+            assert!(
+                ch_b.iter().any(|x| x.symbol.as_str().ends_with(name) && x.is_breaking()),
+                "{name} must be breaking: {ch_b:#?}"
+            );
+        }
     }
 }

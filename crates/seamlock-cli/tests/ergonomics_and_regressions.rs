@@ -439,4 +439,136 @@ fn mcp_tools_worktrees_and_smart_merge_end_to_end() {
         "{merge_out}"
     );
     assert!(merge_out.contains("Bisected culprit branch: `b/sub`"), "{merge_out}");
+    assert!(
+        !merge_out.contains("Updated branch: `merged-out`"),
+        "failing test suite must not advance --into branch: {merge_out}"
+    );
+    let rev_ok = Command::new("git")
+        .args(["rev-parse", "--verify", "merged-out"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success();
+    assert!(!rev_ok, "merged-out branch should not be created when tests fail");
+}
+
+#[test]
+fn early_read_and_grep_before_any_edit_record_symbols_and_trigger_notices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(
+        root.join("email.py"),
+        "def send_email(to: str, body: str) -> bool:\n    return True\n",
+    )
+    .unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let wt_a = tmp.path().join("wt_a");
+    let wt_b = tmp.path().join("wt_b");
+    let wt_c = tmp.path().join("wt_c");
+    repo.worktree_add(&wt_a, "b/a", &base).unwrap();
+    repo.worktree_add(&wt_b, "b/b", &base).unwrap();
+    repo.worktree_add(&wt_c, "b/c", &base).unwrap();
+
+    let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_secs(5)).unwrap();
+    st.add_agent("a", wt_a.clone(), "b/a".into(), "update send_email");
+    st.add_agent("b", wt_b.clone(), "b/b".into(), "read email.py first");
+    st.add_agent("c", wt_c.clone(), "b/c".into(), "grep send_email first");
+    let shared: Shared = Arc::new(Mutex::new(st));
+
+    // Both `b` (Read) and `c` (Grep) inspect `email.py` BEFORE anyone edits anything.
+    live::handle(
+        &shared,
+        "b",
+        "PostToolUse",
+        &json!({
+            "tool_name": "Read",
+            "tool_input": { "file_path": wt_b.join("email.py").to_string_lossy() }
+        }),
+    );
+    live::handle(
+        &shared,
+        "c",
+        "PostToolUse",
+        &json!({
+            "tool_name": "Grep",
+            "tool_input": { "pattern": "send_email", "path": wt_c.join("email.py").to_string_lossy() }
+        }),
+    );
+
+    // Now `a` makes a breaking contract change to `send_email`.
+    fs::write(
+        wt_a.join("email.py"),
+        "def send_email(to: str, body: str, *, user_id: int) -> bool:\n    return True\n",
+    )
+    .unwrap();
+    live::handle(
+        &shared,
+        "a",
+        "PostToolUse",
+        &json!({
+            "tool_name": "Edit",
+            "tool_input": { "file_path": wt_a.join("email.py").to_string_lossy() }
+        }),
+    );
+
+    // Both early reader `b` and early grepper `c` must receive notices on their next tool use.
+    let (b_out, _) = live::handle(
+        &shared,
+        "b",
+        "PostToolUse",
+        &json!({ "tool_name": "Read", "tool_input": { "file_path": wt_b.join("email.py").to_string_lossy() } }),
+    );
+    let (c_out, _) = live::handle(
+        &shared,
+        "c",
+        "PostToolUse",
+        &json!({ "tool_name": "Read", "tool_input": { "file_path": wt_c.join("email.py").to_string_lossy() } }),
+    );
+    assert!(
+        b_out.contains("send_email"),
+        "early Read before first Edit must trigger notice: {b_out}"
+    );
+    assert!(
+        c_out.contains("send_email"),
+        "early Grep before first Edit must trigger notice: {c_out}"
+    );
+}
+
+#[test]
+fn render_smart_merge_never_prints_pass_when_contract_violations_exist() {
+    use seamlock_cli::mrp::{SmartMergeReport, render_smart_merge};
+    let report = SmartMergeReport {
+        base: "main".into(),
+        base_commit: "0123456789abcdef".into(),
+        order: vec!["a".into(), "b".into()],
+        merged_commit: Some("fedcba9876543210".into()),
+        into_branch: Some("out".into()),
+        clean_merges: vec!["a".into(), "b".into()],
+        union_merges: Default::default(),
+        conflicts: Default::default(),
+        post_merge_violations: vec!["auth.py:3 calls email.send_email: missing required argument `user_id`".into()],
+        parse_errors: Vec::new(),
+        type_check: None,
+        tests_passed: Some(true),
+        tests_output_tail: String::new(),
+        bisected_culprit: None,
+        rationale: Vec::new(),
+        analysis_summary: Default::default(),
+    };
+    let rendered = render_smart_merge(&report);
+    assert!(rendered.contains("Post-merge contract violations:"), "{rendered}");
+    assert!(
+        !rendered.contains("Post-merge contract conformance: PASS"),
+        "must not print PASS when violations exist: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Updated branch: `out`"),
+        "must not claim branch updated when violations exist: {rendered}"
+    );
 }

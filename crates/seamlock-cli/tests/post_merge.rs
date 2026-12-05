@@ -73,6 +73,7 @@ fn every_ticket_failing_after_integration_is_repaired() {
         mode: Mode::Enforce,
         budget_usd: 1.0,
         test_cmd: "true".into(),
+        no_fallback_check: false,
         allowed_tools: vec![],
         out_dir: tmp.path().join("runs"),
         max_wait: Duration::from_secs(5),

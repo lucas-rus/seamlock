@@ -17,7 +17,7 @@ pub mod typescript;
 
 use seamlock_core::{CallArgs, Symbol, SymbolId, SymbolKind, UseSite};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LangError {
@@ -261,9 +261,13 @@ impl RepoIndex {
             && !rest.is_empty()
             && let Some(class) = self.enclosing_class(&r.from)
         {
-            // `self.x.y`: only a known member counts. Reading an instance attribute
+            // `self.x.y`: check the enclosing class first, then inherited base
+            // classes (MRO BFS up to depth 4). Reading an instance attribute
             // is not a use of the class (its constructor contract).
-            return self.longest_prefix(class.as_str(), rest).filter(|s| s != &class);
+            if let Some(found) = self.longest_prefix(class.as_str(), rest).filter(|s| s != &class) {
+                return Some(found);
+            }
+            return self.resolve_inherited_member(&class, rest);
         }
 
         // Later bindings shadow earlier ones.
@@ -388,6 +392,98 @@ impl RepoIndex {
         None
     }
 
+    /// Resolve a member access `self.<rest>` / `this.<rest>` through inherited
+    /// base classes (BFS up to depth 4, cycle-safe).
+    fn resolve_inherited_member(&self, class: &SymbolId, rest: &[String]) -> Option<SymbolId> {
+        let mut seen: BTreeSet<SymbolId> = BTreeSet::from([class.clone()]);
+        let mut queue: VecDeque<(SymbolId, usize)> = VecDeque::from([(class.clone(), 0)]);
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= 4 {
+                continue;
+            }
+            for base in self.direct_bases(&cur) {
+                if !seen.insert(base.clone()) {
+                    continue;
+                }
+                if let Some(found) = self.longest_prefix(base.as_str(), rest).filter(|s| s != &base) {
+                    return Some(found);
+                }
+                queue.push_back((base, depth + 1));
+            }
+        }
+        None
+    }
+
+    /// Direct resolved base-class symbol IDs of `class`.
+    fn direct_bases(&self, class: &SymbolId) -> Vec<SymbolId> {
+        let Some(sym) = self.symbol(class) else {
+            return Vec::new();
+        };
+        let Some(file) = self.file(&sym.path) else {
+            return Vec::new();
+        };
+        let mut raw_bases: Vec<String> = sym
+            .contract
+            .signature
+            .as_ref()
+            .map(|s| s.bases.clone())
+            .unwrap_or_default();
+        if raw_bases.is_empty() {
+            // Fallback for classes without a constructor signature (e.g. Python subclasses
+            // that inherit `__init__` without defining one): parse base list from display.
+            let header = sym.contract.display.split(':').next().unwrap_or("");
+            if let Some(open) = header.find('(')
+                && let Some(close) = header.rfind(')')
+                && close > open + 1
+            {
+                raw_bases.extend(header[open + 1..close].split(',').map(|s| s.trim().to_owned()));
+            } else if let Some((_, rhs)) = header.split_once(" extends ") {
+                let rhs = rhs.split(" implements ").next().unwrap_or(rhs);
+                raw_bases.extend(rhs.split(',').map(|s| s.trim().to_owned()));
+            }
+        }
+
+        let mut out = Vec::new();
+        for raw in raw_bases {
+            // Strip generic arguments (`Generic[T]`, `Base<T>`) and whitespace around dots.
+            let stripped = raw.split(['[', '<']).next().unwrap_or(&raw).replace(' ', "");
+            let parts: Vec<String> = stripped
+                .split('.')
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let Some((head, tail)) = parts.split_first() else {
+                continue;
+            };
+            let resolved = file
+                .imports
+                .iter()
+                .rev()
+                .find(|b| &b.local == head)
+                .and_then(|b| self.longest_prefix(&b.target, tail))
+                .or_else(|| {
+                    (!file.module.is_empty())
+                        .then(|| self.longest_prefix(&format!("{}.{head}", file.module), tail))
+                        .flatten()
+                })
+                .or_else(|| file.module.is_empty().then(|| self.longest_prefix(head, tail)).flatten())
+                .or_else(|| {
+                    file.imports
+                        .iter()
+                        .rev()
+                        .filter(|b| b.local == "*")
+                        .find_map(|b| self.longest_prefix(&format!("{}.{head}", b.target), tail))
+                });
+            if let Some(id) = resolved
+                && self.symbol(&id).is_some_and(|s| s.kind == SymbolKind::Class)
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// Test files transitively affected by `changed_symbols` or `changed_files`
     /// (`AffectedTests(G, W)` in the Seamlock verification loop).
     pub fn affected_tests(
@@ -491,13 +587,29 @@ impl RepoIndex {
         if direct.is_some() || self.reexports.is_empty() {
             return direct;
         }
-        self.via_reexports(base, rest, 0)
+        let mut visited = HashSet::new();
+        self.via_reexports(base, rest, 0, &mut visited)
     }
 
     /// Follow re-exports: `m.x.rest` where module `m` re-exports `x` (or `*`)
-    /// from a target. Bounded depth guards against export cycles.
-    fn via_reexports(&self, base: &str, rest: &[String], depth: usize) -> Option<SymbolId> {
-        if depth > 8 {
+    /// from a target. A visited set + node budget eliminates exponential blowup
+    /// on cyclic or diamond wildcard (`pub use *` / `export *`) barrel graphs.
+    fn via_reexports(
+        &self,
+        base: &str,
+        rest: &[String],
+        depth: usize,
+        visited: &mut HashSet<String>,
+    ) -> Option<SymbolId> {
+        if depth > 8 || visited.len() >= 128 {
+            return None;
+        }
+        let mut key = base.to_owned();
+        for r in rest {
+            key.push('.');
+            key.push_str(r);
+        }
+        if !visited.insert(key) {
             return None;
         }
         let mut segs: Vec<String> = base.split('.').filter(|s| !s.is_empty()).map(str::to_owned).collect();
@@ -509,7 +621,7 @@ impl RepoIndex {
             let name = &segs[i];
             let tail = &segs[i + 1..];
             for (exported, target) in exports {
-                let base = if exported == name {
+                let next_base = if exported == name {
                     target.clone()
                 } else if exported == "*" {
                     format!("{target}.{name}")
@@ -517,8 +629,8 @@ impl RepoIndex {
                     continue;
                 };
                 let found = self
-                    .lookup(&base, tail)
-                    .or_else(|| self.via_reexports(&base, tail, depth + 1));
+                    .lookup(&next_base, tail)
+                    .or_else(|| self.via_reexports(&next_base, tail, depth + 1, visited));
                 if found.is_some() {
                     return found;
                 }
@@ -828,5 +940,42 @@ mod tests {
         let affected = r.affected_tests(&changed_syms, &changed_files);
         assert!(affected.contains("tests/test_reset.py"), "{affected:?}");
         assert!(!affected.contains("tests/test_unrelated.py"), "{affected:?}");
+    }
+
+    #[test]
+    fn resolves_inherited_self_method_calls_across_files() {
+        let r = idx(&[
+            (
+                "pkg/visitor.py",
+                "class NodeVisitor:\n    def visit(self, node):\n        return node\n",
+            ),
+            (
+                "pkg/compiler.py",
+                "from pkg.visitor import NodeVisitor\n\nclass CodeGenerator(NodeVisitor):\n    def emit(self, node):\n        return self.visit(node)\n",
+            ),
+        ]);
+        let from: BTreeSet<SymbolId> = [SymbolId::new("pkg.compiler.CodeGenerator.emit")].into();
+        let uses = r.uses_from(&from, &BTreeSet::new());
+        assert!(
+            uses.contains_key(&SymbolId::new("pkg.visitor.NodeVisitor.visit")),
+            "subclass self.visit(node) must resolve to inherited base method: {uses:?}"
+        );
+    }
+
+    #[test]
+    fn cyclic_wildcard_reexports_terminate_immediately() {
+        let files = [
+            ("src/a.rs", "pub use crate::b::*;\npub use crate::c::*;\n"),
+            ("src/b.rs", "pub use crate::a::*;\npub use crate::c::*;\n"),
+            ("src/c.rs", "pub use crate::a::*;\npub use crate::b::*;\npub fn real() {}\n"),
+            (
+                "src/app.rs",
+                "use crate::a::missing_fn;\nuse crate::a::real;\npub fn run() { missing_fn(); real(); }\n",
+            ),
+        ];
+        let r = RepoIndex::new(files.iter().map(|(p, s)| crate::index_file(p, s).unwrap().unwrap()));
+        let from: BTreeSet<SymbolId> = [SymbolId::new("app.run")].into();
+        let uses = r.uses_from(&from, &BTreeSet::new());
+        assert!(uses.contains_key(&SymbolId::new("c.real")), "{uses:?}");
     }
 }

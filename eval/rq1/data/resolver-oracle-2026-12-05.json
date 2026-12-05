@@ -1,0 +1,326 @@
+{
+  "pyright_cmd": [
+    "uvx",
+    "--from",
+    "basedpyright",
+    "basedpyright"
+  ],
+  "overall": {
+    "symbols_evaluated": 21,
+    "tp": 207,
+    "fp": 0,
+    "fn": 12,
+    "precision": 1.0,
+    "precision_wilson95": [
+      0.9818,
+      1.0
+    ],
+    "recall": 0.9452,
+    "recall_wilson95": [
+      0.9067,
+      0.9684
+    ],
+    "f1": 0.9718
+  },
+  "repos": [
+    {
+      "repo": "click",
+      "symbols_evaluated": 9,
+      "tp": 75,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "precision_wilson95": [
+        0.9513,
+        1.0
+      ],
+      "recall": 1.0,
+      "recall_wilson95": [
+        0.9513,
+        1.0
+      ],
+      "f1": 1.0,
+      "details": [
+        {
+          "symbol": "click.utils.echo",
+          "def_path": "src/click/utils.py",
+          "pyright_cross_file_calls": 27,
+          "seamlock_cross_file_calls": 27,
+          "tp": 27,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "click._compat.term_len",
+          "def_path": "src/click/_compat.py",
+          "pyright_cross_file_calls": 10,
+          "seamlock_cross_file_calls": 10,
+          "tp": 10,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "click._compat.isatty",
+          "def_path": "src/click/_compat.py",
+          "pyright_cross_file_calls": 6,
+          "seamlock_cross_file_calls": 6,
+          "tp": 6,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "click.utils.format_filename",
+          "def_path": "src/click/utils.py",
+          "pyright_cross_file_calls": 8,
+          "seamlock_cross_file_calls": 8,
+          "tp": 8,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "click._compat.strip_ansi",
+          "def_path": "src/click/_compat.py",
+          "pyright_cross_file_calls": 6,
+          "seamlock_cross_file_calls": 6,
+          "tp": 6,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "click._compat.open_stream",
+          "def_path": "src/click/_compat.py",
+          "pyright_cross_file_calls": 5,
+          "seamlock_cross_file_calls": 5,
+          "tp": 5,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "click.parser._split_opt",
+          "def_path": "src/click/parser.py",
+          "pyright_cross_file_calls": 5,
+          "seamlock_cross_file_calls": 5,
+          "tp": 5,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "click.globals.resolve_color_default",
+          "def_path": "src/click/globals.py",
+          "pyright_cross_file_calls": 4,
+          "seamlock_cross_file_calls": 4,
+          "tp": 4,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "click.parser._OptionParser.add_option",
+          "def_path": "src/click/parser.py",
+          "pyright_cross_file_calls": 4,
+          "seamlock_cross_file_calls": 4,
+          "tp": 4,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        }
+      ]
+    },
+    {
+      "repo": "dirty-equals",
+      "symbols_evaluated": 2,
+      "tp": 7,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "precision_wilson95": [
+        0.6457,
+        1.0
+      ],
+      "recall": 1.0,
+      "recall_wilson95": [
+        0.6457,
+        1.0
+      ],
+      "f1": 1.0,
+      "details": [
+        {
+          "symbol": "dirty_equals._utils.plain_repr",
+          "def_path": "dirty_equals/_utils.py",
+          "pyright_cross_file_calls": 5,
+          "seamlock_cross_file_calls": 5,
+          "tp": 5,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "dirty_equals._utils.get_dict_arg",
+          "def_path": "dirty_equals/_utils.py",
+          "pyright_cross_file_calls": 2,
+          "seamlock_cross_file_calls": 2,
+          "tp": 2,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        }
+      ]
+    },
+    {
+      "repo": "jinja",
+      "symbols_evaluated": 10,
+      "tp": 125,
+      "fp": 0,
+      "fn": 12,
+      "precision": 1.0,
+      "precision_wilson95": [
+        0.9702,
+        1.0
+      ],
+      "recall": 0.9124,
+      "recall_wilson95": [
+        0.8531,
+        0.9492
+      ],
+      "f1": 0.9542,
+      "details": [
+        {
+          "symbol": "jinja2.visitor.NodeVisitor.visit",
+          "def_path": "src/jinja2/visitor.py",
+          "pyright_cross_file_calls": 88,
+          "seamlock_cross_file_calls": 77,
+          "tp": 77,
+          "fp": 0,
+          "fn": 11,
+          "missed_examples": [
+            "src/jinja2/compiler.py:49",
+            "src/jinja2/idtracking.py:180",
+            "src/jinja2/idtracking.py:192",
+            "src/jinja2/idtracking.py:196",
+            "src/jinja2/idtracking.py:200"
+          ],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.async_utils.async_variant",
+          "def_path": "src/jinja2/async_utils.py",
+          "pyright_cross_file_calls": 12,
+          "seamlock_cross_file_calls": 11,
+          "tp": 11,
+          "fp": 0,
+          "fn": 1,
+          "missed_examples": [
+            "src/jinja2/filters.py:15"
+          ],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.utils._PassArg.from_obj",
+          "def_path": "src/jinja2/utils.py",
+          "pyright_cross_file_calls": 7,
+          "seamlock_cross_file_calls": 7,
+          "tp": 7,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.nodes.Node.find_all",
+          "def_path": "src/jinja2/nodes.py",
+          "pyright_cross_file_calls": 6,
+          "seamlock_cross_file_calls": 6,
+          "tp": 6,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.async_utils.auto_aiter",
+          "def_path": "src/jinja2/async_utils.py",
+          "pyright_cross_file_calls": 5,
+          "seamlock_cross_file_calls": 5,
+          "tp": 5,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.async_utils.auto_to_list",
+          "def_path": "src/jinja2/async_utils.py",
+          "pyright_cross_file_calls": 5,
+          "seamlock_cross_file_calls": 5,
+          "tp": 5,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.nodes.Node.iter_child_nodes",
+          "def_path": "src/jinja2/nodes.py",
+          "pyright_cross_file_calls": 4,
+          "seamlock_cross_file_calls": 4,
+          "tp": 4,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.visitor.NodeVisitor.generic_visit",
+          "def_path": "src/jinja2/visitor.py",
+          "pyright_cross_file_calls": 4,
+          "seamlock_cross_file_calls": 4,
+          "tp": 4,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.nodes.Node.set_ctx",
+          "def_path": "src/jinja2/nodes.py",
+          "pyright_cross_file_calls": 3,
+          "seamlock_cross_file_calls": 3,
+          "tp": 3,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        },
+        {
+          "symbol": "jinja2.runtime.Undefined._fail_with_undefined_error",
+          "def_path": "src/jinja2/runtime.py",
+          "pyright_cross_file_calls": 3,
+          "seamlock_cross_file_calls": 3,
+          "tp": 3,
+          "fp": 0,
+          "fn": 0,
+          "missed_examples": [],
+          "extra_examples": []
+        }
+      ]
+    }
+  ]
+}

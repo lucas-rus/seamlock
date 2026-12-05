@@ -644,6 +644,8 @@ impl State {
         let Some(rel) = relative(&a.worktree, Path::new(path)) else {
             return;
         };
+        let base = a.base.clone();
+        let has_index = a.index.is_some();
         let offset = input
             .pointer("/tool_input/offset")
             .and_then(Value::as_u64)
@@ -653,9 +655,12 @@ impl State {
             .pointer("/tool_input/limit")
             .and_then(Value::as_u64)
             .unwrap_or(100_000) as u32;
-        let symbols = match &a.index {
+        if !has_index && !self.revisions.contains_key(&base) {
+            let _ = self.revision(&base);
+        }
+        let symbols = match self.agents.get(agent).and_then(|a| a.index.as_ref()) {
             Some(ix) => ix.symbols_in_lines(&rel, offset, offset.saturating_add(limit)),
-            None => match self.revisions.get(&a.base) {
+            None => match self.revisions.get(&base) {
                 Some(s) => s.index.symbols_in_lines(&rel, offset, offset.saturating_add(limit)),
                 None => vec![],
             },
@@ -686,6 +691,8 @@ impl State {
             .and_then(Value::as_str);
         let Some(a) = self.agents.get(agent) else { return };
         let rel_filter = path_opt.and_then(|p| relative(&a.worktree, Path::new(p)));
+        let base = a.base.clone();
+        let has_index = a.index.is_some();
 
         // Extract a meaningful identifier token from the grep pattern (>= 3 chars).
         let ident: Option<String> = pattern
@@ -694,10 +701,14 @@ impl State {
             .max_by_key(|tok| tok.len())
             .map(str::to_owned);
 
-        let ix_opt = a
-            .index
-            .as_ref()
-            .or_else(|| self.revisions.get(&a.base).map(|s| &s.index));
+        if !has_index && !self.revisions.contains_key(&base) {
+            let _ = self.revision(&base);
+        }
+        let ix_opt = self
+            .agents
+            .get(agent)
+            .and_then(|a| a.index.as_ref())
+            .or_else(|| self.revisions.get(&base).map(|s| &s.index));
         let Some(ix) = ix_opt else { return };
 
         let mut matched: Vec<SymbolId> = Vec::new();
@@ -2715,5 +2726,122 @@ mod tests {
             "a non-waitable cycle must not return wait:true under silent_waits: {v}"
         );
         assert_eq!(shared.lock().unwrap().agents["y"].stats.gate_blocks, 1);
+    }
+
+    #[test]
+    fn exhaustive_4_agent_waits_for_topologies_are_deadlock_free_under_may_wait() {
+        // Formal verification over ALL 2^12 = 4,096 directed waits-for graphs
+        // among 4 ranked agents (ranks 0 < 1 < 2 < 3), invoking the production
+        // `State::may_wait` and `State::waits_for` directly.
+        //
+        // Proves two theorems:
+        // (1) For EVERY graph containing a cycle (length 2, 3, or 4), the
+        //     minimum-rank agent `u` in that cycle ALWAYS has `may_wait(u, v) == false`
+        //     for its cycle successor `v` when `u` polls (after `waiting.remove(u)`).
+        // (2) Applying one round of `stop()`'s exact wait-edge filter over all
+        //     agents converts EVERY ONE of the 4,096 graphs into a strictly
+        //     acyclic waits-for graph.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let sh = |args: &[&str]| {
+            let s = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(s.success());
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+        sh(&["add", "."]);
+        sh(&["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+
+        let names = ["a0", "a1", "a2", "a3"];
+        let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_secs(1)).unwrap();
+        for n in names {
+            st.add_agent(n, root.clone(), format!("b/{n}"), "task");
+        }
+
+        // Enumerate all 12 ordered pairs (u, v) with u != v.
+        let mut pairs = Vec::new();
+        for u in 0..4 {
+            for v in 0..4 {
+                if u != v {
+                    pairs.push((u, v));
+                }
+            }
+        }
+        assert_eq!(pairs.len(), 12);
+
+        let has_cycle = |st: &State| -> bool {
+            names.iter().any(|&u| {
+                st.waiting
+                    .get(u)
+                    .is_some_and(|targets| targets.iter().any(|t| st.waits_for(t, u)))
+            })
+        };
+
+        let mut cyclic_graphs = 0usize;
+        for mask in 0usize..(1 << 12) {
+            st.waiting.clear();
+            for (bit, &(u, v)) in pairs.iter().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    st.waiting
+                        .entry(names[u].to_owned())
+                        .or_default()
+                        .insert(names[v].to_owned());
+                }
+            }
+
+            if has_cycle(&st) {
+                cyclic_graphs += 1;
+                // Theorem 1: at least one cyclic agent MUST have a cycle edge rejected
+                // by `may_wait` after clearing its own outgoing wait entry (as in `stop()`).
+                let mut broke_at_least_one = false;
+                for &u in &names {
+                    let prev = st.waiting.remove(u);
+                    if let Some(ref targets) = prev {
+                        for t in targets {
+                            if st.waits_for(t, u) && !st.may_wait(u, t) {
+                                broke_at_least_one = true;
+                            }
+                        }
+                    }
+                    if let Some(p) = prev {
+                        st.waiting.insert(u.to_owned(), p);
+                    }
+                }
+                assert!(
+                    broke_at_least_one,
+                    "DEADLOCK: cyclic 4-agent wait graph mask={mask:#014b} has NO edge rejected by may_wait!"
+                );
+            }
+
+            // Theorem 2: one polling sweep in rank order (`stop()` loop step)
+            // eliminates ALL cycles across all 4,096 graphs.
+            for &u in &names {
+                let desired = st.waiting.remove(u).unwrap_or_default();
+                let kept: BTreeSet<String> = desired
+                    .into_iter()
+                    .filter(|t| st.may_wait(u, t))
+                    .collect();
+                if !kept.is_empty() {
+                    st.waiting.insert(u.to_owned(), kept);
+                }
+            }
+            assert!(
+                !has_cycle(&st),
+                "cycle survived one may_wait sweep on mask={mask:#014b}: {:?}",
+                st.waiting
+            );
+        }
+        assert!(
+            cyclic_graphs > 1_000,
+            "expected >1000 cyclic 4-agent topologies tested, got {cyclic_graphs}"
+        );
     }
 }

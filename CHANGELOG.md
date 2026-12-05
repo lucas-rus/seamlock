@@ -2,6 +2,12 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.3.6] - 2026-12-05
+- **Batched `peer_check_gate` regressions:** checks all finished peers in one pass (with a single lazy `peers_only` scratch checkout), batch-merges every regressed peer into the agent's worktree, and sends one combined fix turn instead of breaking on the first regressed peer.
+- **Read-only bystander fast-path in `auto_ack`:** agents that only read or grepped a symbol (zero written references in `own_uses`) still receive live `PostToolUse` notices while working, but acknowledge immediately at `Stop` instead of waiting for the producer to finish.
+- **Pre-existing-only silence in `lean_handoff`:** when a hand-off breaks zero tests and every remaining failure is already a pre-existing base failure, `lean_handoff` stays silent even when `yielded` is true.
+- **Impact (DeepSeek V4.1 Flash CommonMark):** reduced serialisation ratio from `7.9%` to `2.8%` (`3.4×` less blocked time), total tokens from `44.7M` to `35.3M` (`-21%`), coordination tokens from `20.5M` to `13.5M` (`-34%`), and wall time from `30.5 min` to `24.2 min` (`0` conflicts, `652/652`).
+
 ## [0.3.5] - 2026-12-05
 - **Mechanical Peer-Hunk Survival Gate:** after an agent removes conflict markers from a peer merge, `finish_pending_merge` now verifies zero AST syntax errors, blocks silent `git checkout --ours` resolutions that discard a peer's changes, and verifies every AST symbol newly added by the peer survives in the resolved file (`peer_hunk_clobbered`).
 - **Diff-Against-Base Polyglot Tier-2 Typecheck:** `seamlock run --type-check`, `seamlock merge --type-check`, and `seamlock typecheck --base <rev>` run native checkers (`tsc`, `ty`/`basedpyright`/`pyright`, `cargo check`, `go vet`) across root and polyglot subdirectories (`frontend/`, `backend/`, etc.) with 120 s timeouts, subtracting pre-existing baseline diagnostics via line-normalized multiset diffing and embedding results in `mrp.json` / `mrp.md`.

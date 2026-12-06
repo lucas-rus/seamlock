@@ -2,6 +2,15 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.0] - 2026-12-06
+- **Ambient Interactive Mode (`seamlock daemon` + `seamlock setup --hooks`):** zero-repo-footprint background daemon under `~/.seamlock/daemons/<repo_key>/` keyed by canonical `git-common-dir`, dynamically registering standalone Claude Code, OpenCode 2.x, and Cursor sessions across worktrees with fail-open `UserPromptSubmit` + `PreToolUse` + `PostToolUse` hooks.
+- **Personalized PageRank Turn-0 Task Briefing:** `RepoIndex::task_briefing` ranks the most relevant symbols, signatures, line spans, and caller counts for each ticket and injects a compact briefing before turn 1 (`--no-briefing` to opt out), plus live `UserPromptSubmit` briefing in Ambient Mode.
+- **Span-Aware Write-Time `PreToolUse` Guardrail:** microsecond in-memory pre-write check for Claude Code, OpenCode 2.x (`execute.before`), and Cursor (`preToolUse`) that intercepts true write-time hazards (exclusive file leases, file-existence races, active region conflicts, and span-overlapping peer contract leases) with zero false alarms on disjoint same-file edits.
+- **4 New Symbol-Bounded MCP Tools (12 → 16 tools):** `seamlock_brief`, `seamlock_read_symbol`, `seamlock_edit_symbol` (with tree-sitter syntax validation & rollback), and `seamlock_blast_radius`.
+- **6 New Tree-Sitter Language Front-Ends (11 languages + 4 schemas):** added **Ruby**, **PHP**, **Java**, **C#**, **Kotlin**, and **Swift** alongside Python, TypeScript/JavaScript, Rust, Go, C/C++, SQL, Prisma, Protobuf, and OpenAPI.
+- **Real `tsconfig.json` `paths` Resolution & `--merge-driver auto`:** JSONC comment-stripping alias resolver (`load_tsconfig_paths`) and automatic `mergiraf` detection when `--merge-driver auto` is passed.
+- **Benchmarks (DeepSeek V4.1 Flash):** 6-agent polyglot full-stack sprint cut total tokens by **60%** (`15.45M` → `6.18M`), LLM steps by **38%** (`269` → `167`), wall time by **34%** (`16.4 min` → `10.9 min`), cost by **24%** (`$0.521` → `$0.395`), and serialisation by **95%** (`18.8%` → `1.0%`) at `30/30` pass and `0` conflicts; 12-agent CommonMark hit `652/652`, `0` conflicts, `100.0%` notice precision (`161/161`), and `552` steps (`37.17M` tokens, `0.54s` deliver latency).
+
 ## [0.3.6] - 2026-12-05
 - **Batched `peer_check_gate` regressions:** checks all finished peers in one pass (with a single lazy `peers_only` scratch checkout), batch-merges every regressed peer into the agent's worktree, and sends one combined fix turn instead of breaking on the first regressed peer.
 - **Read-only bystander fast-path in `auto_ack`:** agents that only read or grepped a symbol (zero written references in `own_uses`) still receive live `PostToolUse` notices while working, but acknowledge immediately at `Stop` instead of waiting for the producer to finish.

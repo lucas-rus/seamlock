@@ -182,7 +182,7 @@ To verify whether simpler coordination mechanisms—whole-file locks, passive ov
 ### Release & Benchmark History
 
 <details>
-<summary><strong>Version-by-version progression (v0.1 → v0.3.6)</strong></summary>
+<summary><strong>Version-by-version progression (v0.1 → v0.4.0)</strong></summary>
 
 Each milestone was validated empirically on [`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench) before shipping as default:
 
@@ -194,7 +194,8 @@ Each milestone was validated empirically on [`seamlock-bench`](https://github.co
 | **v0.3.1** | Fixed OpenCode 2.x `shell`/`execute` hook mapping, blocked cross-worktree/log snooping, compact region-conflict notices (rules once in system note), fixed `silent_wait` livelock on rank-broken wait cycles. | `652/652`, `0` conflicts, **`20.0 min`**, **`34.0M` tok**, **`$0.99`** (DeepSeek) | `30/30`, `0` conflicts, **`8.8 min`**, **`7.7M` tok**, **`$0.40`** (n=2) |
 | **v0.3.2 – v0.3.4** | Multi-registry distribution (npm, PyPI, crates.io, Homebrew, MCP Registry), native Windows support (`x86_64-pc-windows-msvc` + `install.ps1`), and 8-client `seamlock setup` (OpenCode, Claude Code, Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code, Antigravity). | Same coordination engine as `v0.3.1` | Same coordination engine as `v0.3.1` |
 | **v0.3.5** | Mechanical Peer-Hunk Survival Gate, diff-against-base polyglot `--type-check` in gate & MRP, incremental `RepoIndex` + lock-free daemon refresh, first-class file-existence leases, early `Read`/`Grep` tracking, cycle-safe re-exports, MRO lookup, C++/Rust/Go contract fixes. | `652/652`, `0` conflicts, **`16.3 min`**, `55.3M` tok, **`$0.41`** (`hy4`, n=3; [report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/hy4-ablations/report.md)) | — |
-| **v0.3.6** *(current)* | Batched `peer_check_gate` regressions, read-only bystander fast-path in `auto_ack`, and pre-existing-only silence in `lean_handoff` (`-65%` serialisation, `-34%` coord tokens vs `v0.3.5`). | `652/652`, `0` conflicts, `23.1 min`, `38.0M` tok, `$1.10` (`4.1%` serial., `98.7%` prec., DeepSeek n=3) | — |
+| **v0.3.6** | Batched `peer_check_gate` regressions, read-only bystander fast-path in `auto_ack`, and pre-existing-only silence in `lean_handoff` (`-65%` serialisation, `-34%` coord tokens vs `v0.3.5`). | `652/652`, `0` conflicts, `23.1 min`, `38.0M` tok, `$1.10` (`4.1%` serial., `98.7%` prec., DeepSeek n=3) | — |
+| **v0.4.0** *(current)* | Ambient interactive daemon (`seamlock daemon` + `setup --hooks` for Claude Code, OpenCode, Cursor), Personalized PageRank turn-0 & `UserPromptSubmit` briefing, span-aware `PreToolUse` write gate, 16 MCP tools, `tsconfig.json` `paths`, `--merge-driver auto`, and 6 new tree-sitter languages (**Ruby, PHP, Java, C#, Kotlin, Swift** — 11 languages + 4 schemas). | `652/652`, `0` conflicts, `552` steps, `37.2M` tok, `$1.10` (`1.65%` serial., `100.0%` prec.) | `30/30`, `0` conflicts, `10.9 min`, `6.18M` tok, `$0.40` (`-60%` tok, `-34%` wall, `1.0%` serial.) |
 
 </details>
 

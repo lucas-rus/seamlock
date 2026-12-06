@@ -48,6 +48,8 @@ function toolInput(tool, input) {
   if (Number.isInteger(input?.offset)) out.offset = input.offset;
   if (Number.isInteger(input?.limit)) out.limit = input.limit;
   if (typeof input?.command === "string") out.command = input.command;
+  const oldStr = input?.oldString ?? input?.old_string;
+  if (typeof oldStr === "string") out.old_string = oldStr;
   return out;
 }
 
@@ -127,9 +129,8 @@ export default {
         }
         if (!notice) return;
         const path = toolInput(TOOLS[event.tool], event.input).file_path ?? "";
-        const key = `${path}\0${notice}`;
-        if (!warnedBeforeWrite.has(key)) {
-          warnedBeforeWrite.add(key);
+        if (!warnedBeforeWrite.has(path)) {
+          warnedBeforeWrite.add(path);
           throw new Error(
             `${notice}\n(Retry this edit once if you still intend to proceed after accounting for the peer change.)`,
           );

@@ -1451,18 +1451,79 @@ fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {
 }
 
 pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (String, i32) {
-    if matches!(event, "PreToolUse" | "PostToolUse" | "Stop" | "Negotiate" | "Ack") {
+    if matches!(
+        event,
+        "PreToolUse" | "PostToolUse" | "UserPromptSubmit" | "Stop" | "Negotiate" | "Ack"
+    ) {
         ensure_ambient_agent(shared, agent, input);
     }
     match event {
         "PreToolUse" => pre_tool_use(shared, agent, input),
         "PostToolUse" => post_tool_use(shared, agent, input),
+        "UserPromptSubmit" => user_prompt_submit(shared, agent, input),
         "Stop" => stop(shared, agent, input),
         "Negotiate" => negotiate(shared, agent, input),
         "Ack" => explicit_ack(shared, agent, input),
         "Status" => live_status(shared),
         _ => (String::new(), 0),
     }
+}
+
+/// Prompt-scoped ambient briefing (`UserPromptSubmit` / `beforeSubmitPrompt`):
+/// returns Personalized PageRank symbol signatures + active peer sessions and
+/// contract leases in milliseconds so standalone interactive agents skip
+/// blind turn-1 exploration.
+fn user_prompt_submit(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
+    let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
+    let base = {
+        let st = shared.lock().expect("state");
+        if st.mode != Mode::Enforce || !st.deliver_notices {
+            return (String::new(), 0);
+        }
+        st.agents
+            .get(agent)
+            .map(|a| a.base.clone())
+            .unwrap_or_else(|| st.base.clone())
+    };
+    ensure_revision_unlocked(shared, &base);
+    let mut st = shared.lock().expect("state");
+    let mut parts: Vec<String> = Vec::new();
+    if !prompt.is_empty() {
+        let brief = st
+            .agents
+            .get(agent)
+            .and_then(|a| a.index.as_ref())
+            .or_else(|| st.revisions.get(&base).map(|s| &s.index))
+            .map(|ix| ix.task_briefing(prompt, 14))
+            .unwrap_or_default();
+        if !brief.is_empty() {
+            parts.push(brief);
+        }
+    }
+    let peers: Vec<String> = st
+        .agents
+        .iter()
+        .filter(|(n, info)| n.as_str() != agent && info.status == Status::Running)
+        .map(|(n, info)| format!("`{n}` ({})", info.branch))
+        .collect();
+    if !peers.is_empty() {
+        parts.push(format!("[seamlock] Active peer session(s): {}", peers.join(", ")));
+    }
+    if parts.is_empty() {
+        return (String::new(), 0);
+    }
+    let text = parts.join("\n\n");
+    st.log(
+        "user_prompt_brief",
+        json!({ "agent": agent, "bytes": text.len(), "peers": peers.len() }),
+    );
+    let out = json!({
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": text
+        }
+    });
+    (out.to_string(), 0)
 }
 
 /// Write-time (`PreToolUse`) guardrail (STORM / Cork Write Gate pattern):

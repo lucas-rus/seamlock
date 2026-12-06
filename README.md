@@ -441,7 +441,19 @@ Docs: [Design](docs/design.md) · [Tech Stack](docs/tech-stack.md) · [Roadmap](
 | [Weave](https://github.com/Ataraxy-Labs/weave) / [Aura](https://github.com/Naridon-Inc/aura) | AST entities | Declared MCP claims | No (same-file entity merge) | Entity claim conflict |
 | [Claim Plane](https://github.com/SkeinRank/claim-plane) | Declared intents/regions | Declared by planner | Partially | Admission (96.7% serialized) |
 | [Gas Town](https://github.com/gastownhall/gastown) Refinery | Merge queue | — | At merge time | No |
-| **Seamlock** | **Symbols (contract vs. body) + regions** | **Inferred at runtime** | **Yes (live + post-merge + HTTP/schema)** | **Surgical notices + finish gate + MRP** |
+| [Cork](https://github.com/corkcli/cork) | Symbols + files (hooks/MCP; `FSL-1.1-MIT`) | Observed hooks (requires `origin` remote) | Signature deltas (no merge union or finish gate) | Pre-write warning + prompt brief |
+| **Seamlock** | **Symbols (contract vs. body) + regions + file existence** | **Inferred at runtime (zero-config local or worktrees)** | **Yes (live + post-merge + HTTP/schema + Tier-2 `--type-check`)** | **Span-aware `PreToolUse` + surgical notices + PageRank brief + finish gate + AST union + MRP** |
+
+### Head-to-Head vs. Cork (`corkcli`)
+
+Evaluated on both public suites using the same model (`opencode-go/deepseek-v4.1-flash`), worktree layout, and evaluators ([full report](https://github.com/lucas-rus/seamlock-bench/blob/main/results/ds-v040-cork-h2h/report.md)):
+
+| Suite | Tool | Tests Passed | Raw Conflicts | Wall Time | Total Tokens | Billable Fresh Input |
+|---|---|---:|---:|---:|---:|---:|
+| **Polyglot Full-Stack** (6 agents, 30 E2E) | **Seamlock `v0.4.0`** | **30/30** | **0 / 6** | **10.9 min** | **6.18M** | **334K** |
+| | Cork `0.1.0` (+ Integrator) | 27/30 | 5 / 6 | 13.1 min | 13.94M | 620K |
+| **CommonMark** (12 agents, 652 spec) | **Seamlock `v0.4.0`** | **652/652** | **0 / 12** | 25.8 min | **37.17M** | **1.003M** |
+| | Cork `0.1.0` (+ Integrator) | 652/652 | 8 / 12 | **23.1 min** | 37.84M | 1.257M |
 
 ---
 

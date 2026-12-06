@@ -119,6 +119,9 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {
     let cursor_dir = home.join(".cursor");
     if want_cursor && (opts.client == ClientTarget::Cursor || cursor_dir.is_dir()) {
         actions.push(setup_cursor(&cursor_dir, &exe, opts.model.as_deref())?);
+        if opts.install_hooks {
+            actions.push(write_cursor_ambient_hooks(&cursor_dir.join("hooks.json"), &exe)?);
+        }
     }
 
     let windsurf_dir = home.join(".codeium").join("windsurf");
@@ -277,6 +280,7 @@ pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
             list.push(entry);
         }
     };
+    upsert(hooks, "UserPromptSubmit", "*", 10);
     upsert(hooks, "PreToolUse", "Edit|Write|MultiEdit|NotebookEdit", 10);
     upsert(hooks, "PostToolUse", "*", 30);
 
@@ -287,7 +291,59 @@ pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
     }
     std::fs::write(path, serde_json::to_string_pretty(&Value::Object(root))? + "\n")?;
     Ok(format!(
-        "Claude Code: installed ambient PreToolUse + PostToolUse hooks in {}",
+        "Claude Code: installed ambient UserPromptSubmit + PreToolUse + PostToolUse hooks in {}",
+        path.display()
+    ))
+}
+
+/// Install Seamlock's fail-open ambient hooks into Cursor's `~/.cursor/hooks.json`
+/// (`beforeSubmitPrompt`, `preToolUse`, `postToolUse`), preserving existing hooks.
+pub fn write_cursor_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
+    let mut root = read_json_object(path)?;
+    if !root.contains_key("version") {
+        root.insert("version".into(), json!(1));
+    }
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .context("`hooks` field in Cursor hooks.json is not an object")?;
+
+    let upsert = |hooks: &mut Map<String, Value>, cursor_event: &str, seam_event: &str, matcher: Option<&str>| {
+        let mut entry = Map::new();
+        entry.insert(
+            "command".into(),
+            json!(format!("\"{exe}\" hook --auto --event {seam_event}")),
+        );
+        entry.insert("timeout".into(), json!(15));
+        if let Some(m) = matcher {
+            entry.insert("matcher".into(), json!(m));
+        }
+        let arr = hooks
+            .entry(cursor_event.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = arr.as_array_mut() {
+            list.retain(|item| !item.to_string().contains("hook --auto --event"));
+            list.push(Value::Object(entry));
+        }
+    };
+    upsert(hooks, "beforeSubmitPrompt", "UserPromptSubmit", None);
+    upsert(hooks, "preToolUse", "PreToolUse", Some("^(Write|Edit|MultiEdit)$"));
+    upsert(
+        hooks,
+        "postToolUse",
+        "PostToolUse",
+        Some("^(Write|Edit|MultiEdit|Delete|Read|Glob|Grep|Shell)$"),
+    );
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&Value::Object(root))? + "\n")?;
+    Ok(format!(
+        "Cursor: installed ambient beforeSubmitPrompt + preToolUse + postToolUse hooks in {}",
         path.display()
     ))
 }

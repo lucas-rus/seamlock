@@ -879,19 +879,48 @@ fn ambient_mode_auto_registers_sessions_across_worktrees_and_installs_hooks() {
     assert!(shared.lock().unwrap().agents.contains_key("session-alpha"));
     assert!(shared.lock().unwrap().agents.contains_key("session-beta"));
 
-    // Hook installer writes idempotent Claude Code settings without clobbering existing keys
-    // and writes valid OpenCode ambient plugin JS.
+    // Ambient `UserPromptSubmit` returns a prompt-scoped PageRank briefing + active peer session.
+    let (brief_out, brief_code) = live::handle(
+        &shared,
+        "session-beta",
+        "UserPromptSubmit",
+        &json!({
+            "cwd": wt_b.to_string_lossy(),
+            "prompt": "update add in calc.py"
+        }),
+    );
+    assert_eq!(brief_code, 0);
+    assert!(
+        brief_out.contains("UserPromptSubmit") && brief_out.contains("calc.py") && brief_out.contains("session-alpha"),
+        "expected ambient UserPromptSubmit briefing with peer list, got: {brief_out}"
+    );
+
+    // Hook installer writes idempotent Claude Code settings without clobbering existing keys,
+    // Cursor hooks.json, and valid OpenCode ambient plugin JS.
     let claude_settings = dir.path().join("settings.json");
     fs::write(&claude_settings, r#"{"theme":"dark","hooks":{"Notification":[]}}"#).unwrap();
     seamlock_cli::setup::write_claude_ambient_hooks(&claude_settings, "/usr/local/bin/seamlock").unwrap();
     seamlock_cli::setup::write_claude_ambient_hooks(&claude_settings, "/usr/local/bin/seamlock").unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&claude_settings).unwrap()).unwrap();
     assert_eq!(parsed["theme"], "dark");
+    assert_eq!(parsed["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
     assert_eq!(parsed["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(parsed["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+
+    let cursor_hooks = dir.path().join("hooks.json");
+    seamlock_cli::setup::write_cursor_ambient_hooks(&cursor_hooks, "/usr/local/bin/seamlock").unwrap();
+    seamlock_cli::setup::write_cursor_ambient_hooks(&cursor_hooks, "/usr/local/bin/seamlock").unwrap();
+    let cparsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cursor_hooks).unwrap()).unwrap();
+    assert_eq!(cparsed["hooks"]["beforeSubmitPrompt"].as_array().unwrap().len(), 1);
+    assert_eq!(cparsed["hooks"]["preToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(cparsed["hooks"]["postToolUse"].as_array().unwrap().len(), 1);
 
     let oc_plugin = dir.path().join("seamlock-ambient.js");
     seamlock_cli::setup::install_opencode_ambient_plugin(&oc_plugin, "/usr/local/bin/seamlock").unwrap();
     let oc_js = fs::read_to_string(&oc_plugin).unwrap();
-    assert!(oc_js.contains("/usr/local/bin/seamlock") && oc_js.contains("execute.before"));
+    assert!(
+        oc_js.contains("/usr/local/bin/seamlock")
+            && oc_js.contains("execute.before")
+            && oc_js.contains("UserPromptSubmit")
+    );
 }

@@ -62,9 +62,43 @@ function sendHook(event, hookEvent, timeout) {
   }
 }
 
+function sendPromptBrief(sessionID, prompt) {
+  const cwd = process.cwd();
+  const payload = { session_id: sessionID, cwd, prompt };
+  const r = spawnSync(EXE, ["hook", "--auto", "--event", "UserPromptSubmit"], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  if (r.status !== 0 || !r.stdout?.trim()) return null;
+  try {
+    return JSON.parse(r.stdout)?.hookSpecificOutput?.additionalContext ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export default {
   id: "seamlock-ambient",
   setup(ctx) {
+    // Prompt-scoped PageRank briefing on OpenCode 2.x chat/prompt hook when available.
+    try {
+      const hookFn = ctx?.chat?.hook ?? ctx?.session?.hook;
+      if (typeof hookFn === "function") {
+        hookFn("message.before", async (event) => {
+          const text = typeof event?.text === "string" ? event.text : event?.prompt;
+          if (!text) return;
+          const brief = sendPromptBrief(event.sessionID, text);
+          if (brief) {
+            if (typeof event.text === "string") event.text = `${brief}\n\n${event.text}`;
+            else if (typeof event.prompt === "string") event.prompt = `${brief}\n\n${event.prompt}`;
+          }
+        });
+      }
+    } catch {
+      // Optional hook; never break older/newer OpenCode plugin hosts.
+    }
+
     ctx.tool.hook("execute.before", async (event) => {
       if (!WRITE_TOOLS.has(event.tool)) return;
       let notice = null;

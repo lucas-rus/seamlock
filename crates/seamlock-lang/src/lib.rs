@@ -9,6 +9,7 @@
 
 pub mod cpp_lang;
 pub mod go_lang;
+pub mod polyglot;
 pub mod python;
 pub mod routes;
 pub mod rust_lang;
@@ -71,6 +72,7 @@ pub fn is_supported_path(path: &str) -> bool {
         || rust_lang::is_rust_path(path)
         || go_lang::is_go_path(path)
         || cpp_lang::is_cpp_path(path)
+        || polyglot::is_polyglot_path(path)
         || schema::is_schema_path(path)
 }
 
@@ -110,6 +112,8 @@ pub fn index_file(path: &str, source: &str) -> Option<Result<FileIndex, LangErro
         Some(go_lang::index_file(path, source))
     } else if cpp_lang::is_cpp_path(path) {
         Some(cpp_lang::index_file(path, source))
+    } else if polyglot::is_polyglot_path(path) {
+        Some(polyglot::index_file(path, source))
     } else if schema::is_schema_path(path) {
         Some(schema::index_file(path, source))
     } else {

@@ -121,6 +121,220 @@ pub fn index_file(path: &str, source: &str) -> Option<Result<FileIndex, LangErro
     res
 }
 
+/// A transitive caller returned by [`RepoIndex::blast_radius`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastCaller {
+    pub symbol: SymbolId,
+    pub path: String,
+    pub line: u32,
+    pub depth: usize,
+}
+
+/// Impact analysis for a symbol: its transitive callers and affected test files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlastRadius {
+    pub symbol: SymbolId,
+    pub callers: Vec<BlastCaller>,
+    pub affected_tests: BTreeSet<String>,
+}
+
+/// Extract normalized search tokens (snake_case / camelCase / path segments)
+/// from a task prompt for PageRank briefing seeding.
+fn prompt_keywords(prompt: &str) -> BTreeSet<String> {
+    const STOP: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "your",
+        "have",
+        "will",
+        "not",
+        "all",
+        "are",
+        "but",
+        "can",
+        "was",
+        "were",
+        "when",
+        "then",
+        "also",
+        "only",
+        "make",
+        "pass",
+        "before",
+        "after",
+        "finish",
+        "suite",
+        "test",
+        "tests",
+        "spec",
+        "section",
+        "sections",
+        "implement",
+        "examples",
+        "example",
+        "project",
+        "package",
+        "design",
+        "file",
+        "files",
+        "code",
+        "other",
+        "parts",
+        "still",
+        "fail",
+        "may",
+        "run",
+    ];
+    let mut out = BTreeSet::new();
+    for raw in prompt.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if raw.len() < 3 {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if !STOP.contains(&lower.as_str()) {
+            out.insert(lower);
+        }
+        for sub in raw.split('_') {
+            let mut cur = String::new();
+            for ch in sub.chars() {
+                if ch.is_uppercase() && !cur.is_empty() {
+                    let s = cur.to_ascii_lowercase();
+                    if s.len() >= 3 && !STOP.contains(&s.as_str()) {
+                        out.insert(s);
+                    }
+                    cur.clear();
+                }
+                cur.push(ch);
+            }
+            let s = cur.to_ascii_lowercase();
+            if s.len() >= 3 && !STOP.contains(&s.as_str()) {
+                out.insert(s);
+            }
+        }
+    }
+    out
+}
+
+/// Strip `//` and `/* ... */` comments from JSONC (e.g., `tsconfig.json`).
+fn strip_jsonc_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parse `compilerOptions.paths` from `tsconfig.json` (root or immediate
+/// non-ignored subdirectories) into `(alias_prefix, module_prefix)` pairs.
+pub fn load_tsconfig_paths(root: &std::path::Path) -> Vec<(String, String)> {
+    let mut candidates = vec![(root.join("tsconfig.json"), String::new())];
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir()
+                && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                && !name.starts_with('.')
+                && !matches!(name, "node_modules" | "target" | "dist" | "build" | "vendor")
+            {
+                let tc = p.join("tsconfig.json");
+                if tc.is_file() {
+                    candidates.push((tc, name.to_owned()));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (tc_path, subdir) in candidates {
+        let Ok(raw) = std::fs::read_to_string(&tc_path) else {
+            continue;
+        };
+        let cleaned = strip_jsonc_comments(&raw);
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+            continue;
+        };
+        let base_url = val
+            .pointer("/compilerOptions/baseUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or(".")
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        let Some(paths) = val.pointer("/compilerOptions/paths").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (alias, targets) in paths {
+            let Some(first) = targets.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let alias_prefix = alias.trim_end_matches('*').trim_end_matches('/').replace('/', ".");
+            let mut target_rel = first
+                .trim_start_matches("./")
+                .trim_end_matches('*')
+                .trim_end_matches('/')
+                .to_owned();
+            if !base_url.is_empty() && base_url != "." && !target_rel.starts_with(base_url) {
+                target_rel = if target_rel.is_empty() {
+                    base_url.to_owned()
+                } else {
+                    format!("{base_url}/{target_rel}")
+                };
+            }
+            if !subdir.is_empty() && !target_rel.starts_with(&subdir) {
+                target_rel = if target_rel.is_empty() {
+                    subdir.clone()
+                } else {
+                    format!("{subdir}/{target_rel}")
+                };
+            }
+            let target_mod = target_rel.replace('/', ".");
+            if !alias_prefix.is_empty() && !target_mod.is_empty() {
+                out.push((alias_prefix, target_mod));
+            }
+        }
+    }
+    out
+}
+
 /// A repository-wide index used to resolve references to symbols.
 #[derive(Clone, Debug, Default)]
 pub struct RepoIndex {
@@ -136,6 +350,8 @@ pub struct RepoIndex {
     go_modules: BTreeSet<String>,
     /// Reference counts backing `go_modules` for O(1) incremental updates.
     go_module_counts: HashMap<String, usize>,
+    /// Optional `tsconfig.json` `paths` mappings (`alias_prefix -> module_prefix`).
+    ts_paths: Vec<(String, String)>,
 }
 
 impl RepoIndex {
@@ -173,6 +389,11 @@ impl RepoIndex {
         for f in upserted {
             self.upsert(f);
         }
+    }
+
+    /// Attach parsed `tsconfig.json` `paths` alias mappings (`alias_prefix -> module_prefix`).
+    pub fn set_ts_paths(&mut self, paths: Vec<(String, String)>) {
+        self.ts_paths = paths;
     }
 
     fn insert_by_id(&mut self, id: SymbolId, path: &str, idx: usize) {
@@ -387,13 +608,45 @@ impl RepoIndex {
             if let Some(s) = self.longest_prefix(eff, rest) {
                 return Some(s);
             }
-            // Support tsconfig `@/* -> ./src/*` layout when `eff` has no `src.` prefix.
-            if is_ts
-                && !eff.starts_with(typescript::EXTERNAL_PREFIX)
-                && !eff.starts_with("src.")
-                && let Some(s) = self.longest_prefix(&format!("src.{eff}"), rest)
-            {
-                return Some(s);
+            // Support tsconfig `paths` aliases (plus default `@/* -> src/*` fallback).
+            if is_ts {
+                if let Some(ext_spec) = eff.strip_prefix(typescript::EXTERNAL_PREFIX) {
+                    let norm = ext_spec.replace('/', ".");
+                    for (alias_prefix, target_mod) in &self.ts_paths {
+                        let mapped = if norm == *alias_prefix {
+                            Some(target_mod.clone())
+                        } else {
+                            norm.strip_prefix(&format!("{alias_prefix}."))
+                                .map(|tail| format!("{target_mod}.{tail}"))
+                        };
+                        if let Some(m) = mapped
+                            && let Some(s) = self.longest_prefix(&m, rest)
+                        {
+                            return Some(s);
+                        }
+                    }
+                } else {
+                    for (alias_prefix, target_mod) in &self.ts_paths {
+                        let mapped = if alias_prefix == "@" || alias_prefix == "~" {
+                            Some(format!("{target_mod}.{eff}"))
+                        } else if eff == alias_prefix {
+                            Some(target_mod.clone())
+                        } else {
+                            eff.strip_prefix(&format!("{alias_prefix}."))
+                                .map(|tail| format!("{target_mod}.{tail}"))
+                        };
+                        if let Some(m) = mapped
+                            && let Some(s) = self.longest_prefix(&m, rest)
+                        {
+                            return Some(s);
+                        }
+                    }
+                    if !eff.starts_with("src.")
+                        && let Some(s) = self.longest_prefix(&format!("src.{eff}"), rest)
+                    {
+                        return Some(s);
+                    }
+                }
             }
         }
 
@@ -682,6 +935,188 @@ impl RepoIndex {
             }
         }
 
+        out
+    }
+
+    /// Transitive callers (up to `max_depth`) and affected test files for `symbol`.
+    pub fn blast_radius(&self, symbol: &SymbolId, max_depth: usize) -> BlastRadius {
+        let mut rev: HashMap<SymbolId, Vec<(SymbolId, String, u32)>> = HashMap::new();
+        for f in self.files.values() {
+            for r in &f.refs {
+                let Some(target) = self.resolve(f, r) else {
+                    continue;
+                };
+                if target != r.from {
+                    rev.entry(target)
+                        .or_default()
+                        .push((r.from.clone(), f.path.clone(), r.line));
+                }
+            }
+        }
+        let mut callers = Vec::new();
+        let mut visited: BTreeSet<SymbolId> = BTreeSet::from([symbol.clone()]);
+        let mut queue: VecDeque<(SymbolId, usize)> = VecDeque::from([(symbol.clone(), 0)]);
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+            if let Some(incoming) = rev.get(&cur) {
+                for (caller, path, line) in incoming {
+                    if visited.insert(caller.clone()) {
+                        callers.push(BlastCaller {
+                            symbol: caller.clone(),
+                            path: path.clone(),
+                            line: *line,
+                            depth: depth + 1,
+                        });
+                        queue.push_back((caller.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+        callers.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        let changed_syms: BTreeSet<SymbolId> = [symbol.clone()].into();
+        let changed_files: BTreeSet<String> = self.symbol(symbol).map(|s| [s.path.clone()].into()).unwrap_or_default();
+        let affected_tests = self.affected_tests(&changed_syms, &changed_files);
+        BlastRadius {
+            symbol: symbol.clone(),
+            callers,
+            affected_tests,
+        }
+    }
+
+    /// Prompt-matched, Personalized PageRank repository briefing (signatures,
+    /// line spans, and caller counts) for an agent starting a task.
+    pub fn task_briefing(&self, prompt: &str, max_symbols: usize) -> String {
+        use std::fmt::Write as _;
+
+        let syms: Vec<&Symbol> = self.symbols().filter(|s| !is_test_path(&s.path)).collect();
+        if syms.is_empty() || max_symbols == 0 {
+            return String::new();
+        }
+        let n = syms.len();
+        let idx_by_id: HashMap<&SymbolId, usize> = syms.iter().enumerate().map(|(i, s)| (&s.id, i)).collect();
+
+        let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut caller_counts: Vec<usize> = vec![0; n];
+        for f in self.files.values() {
+            for r in &f.refs {
+                let Some(target) = self.resolve(f, r) else {
+                    continue;
+                };
+                if target == r.from {
+                    continue;
+                }
+                if let Some(&ti) = idx_by_id.get(&target) {
+                    caller_counts[ti] += 1;
+                    if let Some(&fi) = idx_by_id.get(&r.from) {
+                        out_edges[fi].push(ti);
+                        out_edges[ti].push(fi);
+                    }
+                }
+            }
+        }
+        for e in &mut out_edges {
+            e.sort_unstable();
+            e.dedup();
+        }
+
+        let kws = prompt_keywords(prompt);
+        let mut seed = vec![0.1f64; n];
+        let mut seed_sum = 0.0f64;
+        for (i, s) in syms.iter().enumerate() {
+            let id_lower = s.id.as_str().to_ascii_lowercase();
+            let path_lower = s.path.to_ascii_lowercase();
+            let name_lower = s.id.name().to_ascii_lowercase();
+            let mut bonus = 0.0;
+            for kw in &kws {
+                if name_lower == *kw {
+                    bonus += 5.0;
+                } else if name_lower.contains(kw.as_str()) {
+                    bonus += 2.5;
+                } else if path_lower.contains(kw.as_str()) || id_lower.contains(kw.as_str()) {
+                    bonus += 1.5;
+                }
+            }
+            let kind_boost = match s.kind {
+                SymbolKind::Class => 1.3,
+                SymbolKind::Function | SymbolKind::Method => 1.1,
+                _ => 0.7,
+            };
+            seed[i] = (0.1 + bonus) * kind_boost;
+            seed_sum += seed[i];
+        }
+        if seed_sum > 0.0 {
+            for v in &mut seed {
+                *v /= seed_sum;
+            }
+        }
+
+        let damping = 0.85f64;
+        let mut rank = seed.clone();
+        let mut next = vec![0.0f64; n];
+        for _ in 0..10 {
+            for (v, &s) in next.iter_mut().zip(&seed) {
+                *v = (1.0 - damping) * s;
+            }
+            for i in 0..n {
+                if out_edges[i].is_empty() {
+                    next[i] += damping * rank[i];
+                } else {
+                    let share = damping * rank[i] / (out_edges[i].len() as f64);
+                    for &j in &out_edges[i] {
+                        next[j] += share;
+                    }
+                }
+            }
+            std::mem::swap(&mut rank, &mut next);
+        }
+
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            rank[b]
+                .partial_cmp(&rank[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| syms[a].path.cmp(&syms[b].path))
+                .then_with(|| syms[a].span.start_line.cmp(&syms[b].span.start_line))
+        });
+        order.truncate(max_symbols);
+
+        let mut by_file: BTreeMap<&str, Vec<(&Symbol, usize)>> = BTreeMap::new();
+        for i in order {
+            by_file
+                .entry(syms[i].path.as_str())
+                .or_default()
+                .push((syms[i], caller_counts[i]));
+        }
+        let mut out = String::from(
+            "[seamlock] Repo map for your task (exact files, line spans, signatures, and caller counts — jump directly to relevant lines):\n",
+        );
+        for (path, mut list) in by_file {
+            list.sort_by_key(|(s, _)| s.span.start_line);
+            let _ = writeln!(out, "  {path}:");
+            for (s, callers) in list {
+                let sig = s.contract.display.lines().next().unwrap_or(s.id.as_str());
+                let sig = if sig.len() > 110 { &sig[..110] } else { sig };
+                if callers > 0 {
+                    let _ = writeln!(
+                        out,
+                        "    L{}-{}  {sig}  [{} caller{}]",
+                        s.span.start_line,
+                        s.span.end_line,
+                        callers,
+                        if callers == 1 { "" } else { "s" }
+                    );
+                } else {
+                    let _ = writeln!(out, "    L{}-{}  {sig}", s.span.start_line, s.span.end_line);
+                }
+            }
+        }
         out
     }
 
@@ -1166,5 +1601,99 @@ mod tests {
         assert!(inc.symbol(&SymbolId::new("pkg.notify.Send")).is_none());
         let uses_restored = inc.uses_from(&[SymbolId::new("caller.run")].into(), &BTreeSet::new());
         assert!(uses_restored.contains_key(&SymbolId::new("m.unique_fn")));
+    }
+
+    #[test]
+    fn task_briefing_ranks_relevant_symbols_and_blast_radius_traces_callers() {
+        let r = idx(&[
+            (
+                "billing/charge.py",
+                "def charge_card(amount: int) -> bool:\n    return amount > 0\n",
+            ),
+            (
+                "checkout/service.py",
+                "from billing.charge import charge_card\n\ndef complete_order(total: int) -> bool:\n    return charge_card(total)\n",
+            ),
+            (
+                "web/views.py",
+                "from checkout.service import complete_order\n\ndef post_checkout(req):\n    return complete_order(req)\n",
+            ),
+            (
+                "unrelated/weather.py",
+                "def fetch_forecast(city: str) -> str:\n    return city\n",
+            ),
+            (
+                "tests/test_checkout.py",
+                "from checkout.service import complete_order\n\ndef test_ok():\n    assert complete_order(10)\n",
+            ),
+        ]);
+        let brief = r.task_briefing("Update charge_card and checkout service to accept currency", 3);
+        assert!(
+            brief.contains("billing/charge.py") && brief.contains("charge_card"),
+            "{brief}"
+        );
+        assert!(brief.contains("checkout/service.py"), "{brief}");
+        assert!(
+            !brief.contains("fetch_forecast"),
+            "unrelated symbol should rank below top 3: {brief}"
+        );
+
+        let radius = r.blast_radius(&SymbolId::new("billing.charge.charge_card"), 3);
+        assert!(
+            radius
+                .callers
+                .iter()
+                .any(|c| c.symbol.as_str() == "checkout.service.complete_order" && c.depth == 1),
+            "{radius:?}"
+        );
+        assert!(
+            radius
+                .callers
+                .iter()
+                .any(|c| c.symbol.as_str() == "web.views.post_checkout" && c.depth == 2),
+            "{radius:?}"
+        );
+        assert!(radius.affected_tests.contains("tests/test_checkout.py"), "{radius:?}");
+    }
+
+    #[test]
+    fn load_tsconfig_paths_parses_comments_and_resolves_custom_aliases() {
+        let dir = std::env::temp_dir().join(format!("seamlock-ts-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tsconfig.json"),
+            r#"{
+              // JSONC comment
+              "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                  "@ui/*": ["./src/components/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let paths = load_tsconfig_paths(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(paths, vec![("@ui".to_owned(), "src.components".to_owned())]);
+
+        let mut ix = RepoIndex::new(
+            [
+                ("src/components/button.ts", "export function renderButton(label: string) { return label; }\n"),
+                (
+                    "src/app.ts",
+                    "import { renderButton } from '@ui/button';\nexport function page() { return renderButton('ok'); }\n",
+                ),
+            ]
+            .into_iter()
+            .map(|(p, s)| crate::index_file(p, s).unwrap().unwrap()),
+        );
+        ix.set_ts_paths(paths);
+        let uses = ix.uses_from(&[SymbolId::new("src.app.page")].into(), &BTreeSet::new());
+        assert!(
+            uses.contains_key(&SymbolId::new("src.components.button.renderButton")),
+            "custom @ui/* tsconfig path must resolve: {uses:?}"
+        );
     }
 }

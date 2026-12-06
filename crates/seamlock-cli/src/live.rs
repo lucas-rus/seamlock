@@ -149,7 +149,8 @@ struct Snapshot {
 fn build_snapshot(repo: &Repo, rev: &str) -> Result<Arc<Snapshot>> {
     let mut warnings = Vec::new();
     let files = index_revision(repo, rev, &mut warnings)?;
-    let index = RepoIndex::new(files.values().cloned());
+    let mut index = RepoIndex::new(files.values().cloned());
+    index.set_ts_paths(seamlock_lang::load_tsconfig_paths(repo.root()));
     Ok(Arc::new(Snapshot { files, index }))
 }
 
@@ -1394,6 +1395,7 @@ pub fn snooped_outside_worktree(st: &State, agent: &str, cmd: &str) -> Option<&'
 
 pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (String, i32) {
     match event {
+        "PreToolUse" => pre_tool_use(shared, agent, input),
         "PostToolUse" => post_tool_use(shared, agent, input),
         "Stop" => stop(shared, agent, input),
         "Negotiate" => negotiate(shared, agent, input),
@@ -1401,6 +1403,137 @@ pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (Stri
         "Status" => live_status(shared),
         _ => (String::new(), 0),
     }
+}
+
+/// Write-time (`PreToolUse`) guardrail (STORM / Cork Write Gate pattern):
+/// runs in microseconds purely against in-memory daemon state (zero git
+/// subprocesses) to warn an agent *before* it spends tokens writing into a
+/// file with an active peer contract lease, file-existence lease, exclusive
+/// whole-file lock, or owned region conflict.
+fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
+    let tool = input.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    if !matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+        return (String::new(), 0);
+    }
+    let Some(path) = input
+        .pointer("/tool_input/file_path")
+        .or_else(|| input.pointer("/tool_input/path"))
+        .and_then(Value::as_str)
+    else {
+        return (String::new(), 0);
+    };
+    let mut st = shared.lock().expect("state");
+    if st.mode != Mode::Enforce || !st.deliver_notices {
+        return (String::new(), 0);
+    }
+    let Some(a) = st.agents.get(agent) else {
+        return (String::new(), 0);
+    };
+    let Some(rel) = relative(&a.worktree, Path::new(path)) else {
+        return (String::new(), 0);
+    };
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Exclusive whole-file lease (Baseline B3).
+    if st.file_leases
+        && let Some(owner) = st.file_owners.get(&rel)
+        && owner != agent
+    {
+        warnings.push(format!(
+            "[seamlock pre-write] `{rel}` is currently locked by agent `{owner}` (`--file-leases`). \
+             Avoid editing `{rel}` until `{owner}` finishes."
+        ));
+    }
+
+    // 2. First-class file-existence leases (modify/delete & add/add).
+    if st.contracts {
+        if let Some(deleter) = st.file_deleted_by.get(&rel)
+            && deleter != agent
+            && !st.have_merged(agent, deleter)
+        {
+            warnings.push(format!(
+                "[seamlock pre-write] `{rel}` was deleted by agent `{deleter}`. Editing a deleted file will \
+                 trigger a modify/delete conflict at the finish gate."
+            ));
+        }
+        if let Some(creator) = st.file_added_by.get(&rel)
+            && creator != agent
+            && !st.have_merged(agent, creator)
+        {
+            warnings.push(format!(
+                "[seamlock pre-write] `{rel}` was already created by agent `{creator}`. Choose a distinct path \
+                 to avoid an add/add conflict."
+            ));
+        }
+    }
+
+    // 3. Active breaking-contract leases on symbols defined in `rel`.
+    if st.contracts {
+        let base = st.agents[agent].base.clone();
+        let leased: Vec<(String, String)> = st
+            .agents
+            .get(agent)
+            .and_then(|ag| ag.index.as_ref())
+            .or_else(|| st.revisions.get(&base).map(|s| &s.index))
+            .and_then(|ix| ix.file(&rel))
+            .map(|fi| {
+                fi.symbols
+                    .iter()
+                    .filter_map(|sym| {
+                        let owner = st.dir.owner(&sym.id)?;
+                        (owner.0 != agent && !st.have_merged(agent, &owner.0))
+                            .then(|| (sym.id.0.clone(), owner.0.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !leased.is_empty() {
+            let list: Vec<String> = leased
+                .iter()
+                .take(4)
+                .map(|(s, o)| format!("`{s}` (leased by `{o}`)"))
+                .collect();
+            warnings.push(format!(
+                "[seamlock pre-write] Active contract lease(s) in `{rel}`: {}. Do not modify those signatures; \
+                 only edit disjoint symbols or adapt your call sites.",
+                list.join(", ")
+            ));
+        }
+    }
+
+    // 4. Active region conflict already yielded on `rel` to a running owner.
+    if st.regions {
+        let owners: Vec<String> = st
+            .region_alerted
+            .iter()
+            .filter(|(y, o, f)| {
+                y == agent && f == &rel && st.agents.get(o).is_some_and(|p| p.status == Status::Running)
+            })
+            .map(|(_, o, _)| o.clone())
+            .collect();
+        if !owners.is_empty() {
+            warnings.push(format!(
+                "[seamlock pre-write] `{rel}` has an active region conflict owned by running agent(s) {}. \
+                 Keep your edit at least one unchanged line away from their lines.",
+                owners.join(", ")
+            ));
+        }
+    }
+
+    if warnings.is_empty() {
+        return (String::new(), 0);
+    }
+    st.log(
+        "pre_tool_warn",
+        json!({ "agent": agent, "tool": tool, "path": rel, "count": warnings.len() }),
+    );
+    let out = json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": warnings.join("\n")
+        }
+    });
+    (out.to_string(), 0)
 }
 
 fn negotiate(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
@@ -3364,6 +3497,10 @@ mod tests {
             "OpenCode 2.x shell tool must map to Bash"
         );
         assert!(js.contains("execute: \"Bash\""), "execute tool must map to Bash");
+        assert!(
+            js.contains("ctx.tool.hook(\"execute.before\"") && js.contains("\"PreToolUse\""),
+            "OpenCode plugin must wire write-time PreToolUse via execute.before"
+        );
     }
 
     #[test]

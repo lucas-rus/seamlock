@@ -237,6 +237,10 @@ enum Command {
         /// `cargo check`, `go vet`) at the finish gate and in the Merge-Readiness Pack.
         #[arg(long)]
         type_check: bool,
+        /// Disable automatic PageRank task pre-briefing injected into each
+        /// agent's initial prompt.
+        #[arg(long)]
+        no_briefing: bool,
         /// Turn off the lean gate (on by default in enforce mode). The lean
         /// gate verifies hand-offs with the agent's acceptance check instead of
         /// an agent turn, and the check sends an agent back at most once; the
@@ -533,6 +537,7 @@ fn main() -> Result<()> {
             speculative_secs,
             fails_together,
             type_check,
+            no_briefing,
             no_lean,
             lean: _,
             trim_outputs,
@@ -599,6 +604,7 @@ fn main() -> Result<()> {
                     speculative_secs,
                     fails_together,
                     type_check,
+                    no_briefing,
                     lean: !no_lean,
                     trim_outputs,
                     fresh_repairs,

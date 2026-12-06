@@ -186,7 +186,8 @@ pub fn analyze_branches(repo: &Repo, base: &str, branches: &[String], textual: b
         .with_context(|| format!("unknown base revision {base}"))?;
     let mut warnings = Vec::new();
     let base_files = index_revision(repo, &base_commit, &mut warnings)?;
-    let base_index = RepoIndex::new(base_files.values().cloned());
+    let mut base_index = RepoIndex::new(base_files.values().cloned());
+    base_index.set_ts_paths(seamlock_lang::load_tsconfig_paths(repo.root()));
 
     let mut footprints = Vec::new();
     for b in branches {

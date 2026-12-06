@@ -682,3 +682,101 @@ fn file_existence_leases_detect_and_gate_add_add_conflicts() {
     post_edit(&shared, "b", &wt_b.join("config_b.json"));
     assert_eq!(stop(&shared, "b"), None);
 }
+
+#[test]
+fn pre_tool_use_warns_before_conflicting_edits_and_symbol_mcp_tools_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(
+        root.join("calc.py"),
+        "def add(x: int, y: int) -> int:\n    return x + y\n\n\ndef mul(x: int, y: int) -> int:\n    return x * y\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.py"),
+        "from calc import add\n\ndef run() -> int:\n    return add(1, 2)\n",
+    )
+    .unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let wt_a = tmp.path().join("wt_a");
+    let wt_b = tmp.path().join("wt_b");
+    repo.worktree_add(&wt_a, "b/a", &base).unwrap();
+    repo.worktree_add(&wt_b, "b/b", &base).unwrap();
+
+    let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_millis(60)).unwrap();
+    st.add_agent("a", wt_a.clone(), "b/a".into(), "update add signature");
+    st.add_agent("b", wt_b.clone(), "b/b".into(), "edit calc");
+    let shared: Shared = Arc::new(Mutex::new(st));
+
+    // Agent `a` makes a breaking contract edit to `calc.add` -> holds active contract lease.
+    fs::write(
+        wt_a.join("calc.py"),
+        "def add(x: int, y: int, z: int) -> int:\n    return x + y + z\n\n\ndef mul(x: int, y: int) -> int:\n    return x * y\n",
+    )
+    .unwrap();
+    post_edit(&shared, "a", &wt_a.join("calc.py"));
+
+    // Before `b` edits `calc.py`, `PreToolUse` warns immediately about `a`'s active lease!
+    let (pre_out, code) = live::handle(
+        &shared,
+        "b",
+        "PreToolUse",
+        &json!({
+            "tool_name": "Edit",
+            "tool_input": { "file_path": wt_b.join("calc.py").to_string_lossy() }
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(
+        pre_out.contains("seamlock pre-write") && pre_out.contains("calc.add") && pre_out.contains("`a`"),
+        "expected PreToolUse lease warning, got: {pre_out}"
+    );
+
+    // Verify new MCP tools: `seamlock_brief`, `seamlock_read_symbol`, `seamlock_edit_symbol`, `seamlock_blast_radius`.
+    let cfg = McpConfig {
+        agent_cli: "opencode".into(),
+        model: "test".into(),
+        seamlock_exe: PathBuf::from("seamlock"),
+    };
+    let brief = mcp::dispatch(&cfg, &root, "seamlock_brief", &json!({ "task": "update add in calc" })).unwrap();
+    assert!(brief.contains("calc.py") && brief.contains("def add"), "{brief}");
+
+    let read_sym = mcp::dispatch(&cfg, &root, "seamlock_read_symbol", &json!({ "symbol": "calc.add" })).unwrap();
+    assert!(
+        read_sym.contains("return x + y") && read_sym.contains("app.run"),
+        "{read_sym}"
+    );
+
+    let blast = mcp::dispatch(&cfg, &root, "seamlock_blast_radius", &json!({ "symbol": "calc.add" })).unwrap();
+    assert!(blast.contains("app.run"), "{blast}");
+
+    // Syntax-breaking symbol edit must be rejected without modifying the file.
+    let bad_edit = mcp::dispatch(
+        &cfg,
+        &root,
+        "seamlock_edit_symbol",
+        &json!({ "symbol": "calc.mul", "new_source": "def mul(x: int, y: int -> int:\n    return x * y" }),
+    );
+    assert!(bad_edit.is_err(), "syntax-breaking edit must be rejected");
+
+    // Valid symbol edit replaces ONLY `calc.mul` cleanly.
+    let ok_edit = mcp::dispatch(
+        &cfg,
+        &root,
+        "seamlock_edit_symbol",
+        &json!({ "symbol": "calc.mul", "new_source": "def mul(x: int, y: int) -> int:\n    return x * y * 1" }),
+    )
+    .unwrap();
+    assert!(ok_edit.contains("Updated `calc.mul`"), "{ok_edit}");
+    let after_src = fs::read_to_string(root.join("calc.py")).unwrap();
+    assert!(
+        after_src.contains("return x * y * 1") && after_src.contains("return x + y"),
+        "{after_src}"
+    );
+}

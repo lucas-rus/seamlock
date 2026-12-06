@@ -46,6 +46,7 @@ pub struct SetupOptions {
     pub client: ClientTarget,
     pub model: Option<String>,
     pub project_local: bool,
+    pub install_hooks: bool,
     pub seamlock_exe: PathBuf,
 }
 
@@ -81,10 +82,28 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {
 
     if want_opencode && (opts.client == ClientTarget::Opencode || has_bin("opencode")) {
         actions.push(setup_opencode(&exe, opts.model.as_deref(), opts.project_local)?);
+        if opts.install_hooks {
+            actions.push(install_opencode_ambient_plugin(
+                &home
+                    .join(".config")
+                    .join("opencode")
+                    .join("plugins")
+                    .join("seamlock-ambient.js"),
+                &exe,
+            )?);
+        }
     }
 
     if want_claude && (opts.client == ClientTarget::Claude || has_bin("claude")) {
         actions.push(setup_claude(&exe, opts.model.as_deref(), opts.project_local)?);
+        if opts.install_hooks {
+            let settings_path = if opts.project_local {
+                PathBuf::from(".claude").join("settings.local.json")
+            } else {
+                home.join(".claude").join("settings.json")
+            };
+            actions.push(write_claude_ambient_hooks(&settings_path, &exe)?);
+        }
     }
 
     let codex_dir = home.join(".codex");
@@ -228,6 +247,64 @@ fn setup_claude(exe: &str, model: Option<&str>, project_local: bool) -> Result<S
         "Claude Code: run `/plugin marketplace add lucas-rus/seamlock && /plugin install seamlock@lucas-rus-seamlock`"
             .into(),
     )
+}
+
+/// Install Seamlock's fail-open ambient `PreToolUse` + `PostToolUse` hooks into
+/// Claude Code's `settings.json` (preserving all existing keys and hooks).
+pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
+    let mut root = read_json_object(path)?;
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .context("`hooks` field in Claude settings.json is not an object")?;
+
+    let upsert = |hooks: &mut Map<String, Value>, event: &str, matcher: &str, timeout: u64| {
+        let entry = json!({
+            "matcher": matcher,
+            "hooks": [{
+                "type": "command",
+                "command": exe,
+                "args": ["hook", "--auto", "--event", event],
+                "timeout": timeout
+            }]
+        });
+        let arr = hooks
+            .entry(event.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = arr.as_array_mut() {
+            list.retain(|item| !item.to_string().contains("--auto"));
+            list.push(entry);
+        }
+    };
+    upsert(hooks, "PreToolUse", "Edit|Write|MultiEdit|NotebookEdit", 10);
+    upsert(hooks, "PostToolUse", "*", 30);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&Value::Object(root))? + "\n")?;
+    Ok(format!(
+        "Claude Code: installed ambient PreToolUse + PostToolUse hooks in {}",
+        path.display()
+    ))
+}
+
+/// Install Seamlock's fail-open ambient plugin into OpenCode's plugins directory.
+pub fn install_opencode_ambient_plugin(path: &Path, exe: &str) -> Result<String> {
+    let js = include_str!("opencode_ambient_plugin.js").replace("__SEAMLOCK_EXE__", &exe.replace('\\', "\\\\"));
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, js)?;
+    Ok(format!(
+        "OpenCode: installed ambient execute.before + execute.after plugin at {}",
+        path.display()
+    ))
 }
 
 fn default_worker() -> &'static str {

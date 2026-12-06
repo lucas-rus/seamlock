@@ -1,6 +1,7 @@
 //! Library part of the `seamlock` CLI: branch analysis and protocol simulation.
 
 pub mod activity;
+pub mod ambient;
 pub mod live;
 pub mod mcp;
 pub mod mrp;

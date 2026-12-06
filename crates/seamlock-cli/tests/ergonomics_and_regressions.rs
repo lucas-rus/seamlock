@@ -722,14 +722,37 @@ fn pre_tool_use_warns_before_conflicting_edits_and_symbol_mcp_tools_work() {
     .unwrap();
     post_edit(&shared, "a", &wt_a.join("calc.py"));
 
-    // Before `b` edits `calc.py`, `PreToolUse` warns immediately about `a`'s active lease!
+    // Editing a *disjoint* symbol (`calc.mul`) in `calc.py` must NOT trigger a
+    // spurious PreToolUse interruption!
+    let (disjoint_out, code) = live::handle(
+        &shared,
+        "b",
+        "PreToolUse",
+        &json!({
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": wt_b.join("calc.py").to_string_lossy(),
+                "old_string": "def mul(x: int, y: int) -> int:\n    return x * y"
+            }
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(
+        disjoint_out.is_empty(),
+        "disjoint symbol edit must not trigger PreToolUse warning, got: {disjoint_out}"
+    );
+
+    // Before `b` edits `calc.add` in `calc.py`, `PreToolUse` warns immediately about `a`'s active lease!
     let (pre_out, code) = live::handle(
         &shared,
         "b",
         "PreToolUse",
         &json!({
             "tool_name": "Edit",
-            "tool_input": { "file_path": wt_b.join("calc.py").to_string_lossy() }
+            "tool_input": {
+                "file_path": wt_b.join("calc.py").to_string_lossy(),
+                "old_string": "def add(x: int, y: int) -> int:\n    return x + y"
+            }
         }),
     );
     assert_eq!(code, 0);
@@ -779,4 +802,96 @@ fn pre_tool_use_warns_before_conflicting_edits_and_symbol_mcp_tools_work() {
         after_src.contains("return x * y * 1") && after_src.contains("return x + y"),
         "{after_src}"
     );
+}
+
+#[test]
+fn ambient_mode_auto_registers_sessions_across_worktrees_and_installs_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(
+        root.join("calc.py"),
+        "def add(x: int, y: int) -> int:\n    return x + y\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.py"),
+        "from calc import add\n\ndef run():\n    return add(1, 2)\n",
+    )
+    .unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let wt_a = dir.path().join("wt_a");
+    let wt_b = dir.path().join("wt_b");
+    repo.worktree_add(&wt_a, "ambient-a", &base).unwrap();
+    repo.worktree_add(&wt_b, "ambient-b", &base).unwrap();
+
+    // Both linked worktrees and the main repo must resolve to the exact same `repo_key`.
+    let (key_root, _, _) = seamlock_cli::ambient::repo_identity(&root).unwrap();
+    let (key_a, _, _) = seamlock_cli::ambient::repo_identity(&wt_a).unwrap();
+    let (key_b, _, _) = seamlock_cli::ambient::repo_identity(&wt_b).unwrap();
+    assert_eq!(key_root, key_a);
+    assert_eq!(key_root, key_b);
+
+    // Ambient daemon with ZERO pre-registered agents dynamically registers
+    // standalone sessions on their first hook event and warns peers before write.
+    let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_secs(10)).unwrap();
+    st.ambient = true;
+    st.contracts = true;
+    st.regions = true;
+    st.enforce_gate = false;
+    let shared = Arc::new(Mutex::new(st));
+
+    fs::write(
+        wt_a.join("calc.py"),
+        "def add(x: int, y: int, z: int) -> int:\n    return x + y + z\n",
+    )
+    .unwrap();
+    live::handle(
+        &shared,
+        "session-alpha",
+        "PostToolUse",
+        &json!({
+            "cwd": wt_a.to_string_lossy(),
+            "tool_name": "Edit",
+            "tool_input": { "file_path": wt_a.join("calc.py").to_string_lossy() }
+        }),
+    );
+
+    let (pre_out, code) = live::handle(
+        &shared,
+        "session-beta",
+        "PreToolUse",
+        &json!({
+            "cwd": wt_b.to_string_lossy(),
+            "tool_name": "Edit",
+            "tool_input": { "file_path": wt_b.join("calc.py").to_string_lossy() }
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(
+        pre_out.contains("seamlock pre-write") && pre_out.contains("calc.add") && pre_out.contains("`session-alpha`"),
+        "expected ambient PreToolUse warning across worktrees, got: {pre_out}"
+    );
+    assert!(shared.lock().unwrap().agents.contains_key("session-alpha"));
+    assert!(shared.lock().unwrap().agents.contains_key("session-beta"));
+
+    // Hook installer writes idempotent Claude Code settings without clobbering existing keys
+    // and writes valid OpenCode ambient plugin JS.
+    let claude_settings = dir.path().join("settings.json");
+    fs::write(&claude_settings, r#"{"theme":"dark","hooks":{"Notification":[]}}"#).unwrap();
+    seamlock_cli::setup::write_claude_ambient_hooks(&claude_settings, "/usr/local/bin/seamlock").unwrap();
+    seamlock_cli::setup::write_claude_ambient_hooks(&claude_settings, "/usr/local/bin/seamlock").unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&claude_settings).unwrap()).unwrap();
+    assert_eq!(parsed["theme"], "dark");
+    assert_eq!(parsed["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+
+    let oc_plugin = dir.path().join("seamlock-ambient.js");
+    seamlock_cli::setup::install_opencode_ambient_plugin(&oc_plugin, "/usr/local/bin/seamlock").unwrap();
+    let oc_js = fs::read_to_string(&oc_plugin).unwrap();
+    assert!(oc_js.contains("/usr/local/bin/seamlock") && oc_js.contains("execute.before"));
 }

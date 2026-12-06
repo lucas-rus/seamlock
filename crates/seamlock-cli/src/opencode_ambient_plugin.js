@@ -1,0 +1,97 @@
+// Seamlock ambient plugin for standalone OpenCode 2.x sessions.
+//
+// Installed by `seamlock setup --hooks` into ~/.config/opencode/plugins/.
+// Coordinates any parallel OpenCode / Claude Code sessions sharing the same
+// Git repository (including linked worktrees) via `~/.seamlock/daemons/`, with
+// zero files written inside the repository. Fails open if Seamlock is absent.
+
+import { spawnSync } from "node:child_process";
+import { isAbsolute, join } from "node:path";
+
+const EXE = process.env.SEAMLOCK_EXE || "__SEAMLOCK_EXE__";
+
+const TOOLS = {
+  read: "Read",
+  grep: "Grep",
+  edit: "Edit",
+  write: "Write",
+  patch: "Edit",
+  multiedit: "MultiEdit",
+  bash: "Bash",
+  shell: "Bash",
+  execute: "Bash",
+};
+
+const WRITE_TOOLS = new Set(["edit", "write", "patch", "multiedit"]);
+const warnedBeforeWrite = new Set();
+
+function toolInput(cwd, input) {
+  const raw = input?.filePath ?? input?.file_path ?? input?.path;
+  const out = {};
+  if (typeof raw === "string") out.file_path = isAbsolute(raw) ? raw : join(cwd, raw);
+  if (typeof input?.pattern === "string") out.pattern = input.pattern;
+  else if (typeof input?.query === "string") out.pattern = input.query;
+  if (Number.isInteger(input?.offset)) out.offset = input.offset;
+  if (Number.isInteger(input?.limit)) out.limit = input.limit;
+  if (typeof input?.command === "string") out.command = input.command;
+  const oldStr = input?.oldString ?? input?.old_string;
+  if (typeof oldStr === "string") out.old_string = oldStr;
+  return out;
+}
+
+function sendHook(event, hookEvent, timeout) {
+  const tool = TOOLS[event.tool];
+  if (!tool) return null;
+  const cwd = process.cwd();
+  const payload = {
+    session_id: event.sessionID,
+    cwd,
+    tool_name: tool,
+    tool_input: toolInput(cwd, event.input),
+  };
+  const r = spawnSync(EXE, ["hook", "--auto", "--event", hookEvent], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+    timeout,
+  });
+  if (r.status !== 0 || !r.stdout?.trim()) return null;
+  try {
+    return JSON.parse(r.stdout)?.hookSpecificOutput?.additionalContext ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export default {
+  id: "seamlock-ambient",
+  setup(ctx) {
+    ctx.tool.hook("execute.before", async (event) => {
+      if (!WRITE_TOOLS.has(event.tool)) return;
+      let notice = null;
+      try {
+        notice = sendHook(event, "PreToolUse", 5000);
+      } catch {
+        return;
+      }
+      if (!notice) return;
+      const path = toolInput(process.cwd(), event.input).file_path ?? "";
+      if (!warnedBeforeWrite.has(path)) {
+        warnedBeforeWrite.add(path);
+        throw new Error(
+          `${notice}\n(Retry this edit once if you still intend to proceed after accounting for the peer change.)`,
+        );
+      }
+    });
+
+    ctx.tool.hook("execute.after", async (event) => {
+      try {
+        const notice = sendHook(event, "PostToolUse", 15000);
+        if (notice && event.status === "completed" && Array.isArray(event.result?.content)) {
+          event.result = { ...event.result, content: [...event.result.content, { type: "text", text: notice }] };
+        }
+      } catch {
+        // Never break the agent's tool call because of Seamlock.
+      }
+    });
+  },
+};

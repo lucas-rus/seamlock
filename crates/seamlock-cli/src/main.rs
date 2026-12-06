@@ -156,6 +156,15 @@ enum Command {
         /// Write project-local config instead of user global config.
         #[arg(long)]
         project: bool,
+        /// Also install fail-open ambient PreToolUse + PostToolUse hooks for standalone
+        /// Claude Code and OpenCode sessions (zero files written inside repositories).
+        #[arg(long)]
+        hooks: bool,
+    },
+    /// Manage the ambient repo-scoped coordination daemon (`~/.seamlock/daemons/`).
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
     },
     /// Launch several AI coding agents in parallel worktrees, coordinate them
     /// live, integrate their work and run the tests.
@@ -306,14 +315,46 @@ enum Command {
         #[arg(long, default_value_t = 4747)]
         port: u16,
     },
-    /// Hook entry point (configured by `seamlock run`).
+    /// Hook entry point (configured by `seamlock run` or `seamlock setup --hooks`).
     Hook {
+        /// Explicit daemon address (`127.0.0.1:<port>`). Omit with `--auto` for ambient mode.
         #[arg(long)]
-        addr: String,
+        addr: Option<String>,
+        /// Explicit agent name. Derived from `session_id` in `--auto` ambient mode.
         #[arg(long)]
-        agent: String,
+        agent: Option<String>,
         #[arg(long)]
         event: String,
+        /// Ambient mode: auto-discover (and lazily start) the repo's background daemon.
+        #[arg(long)]
+        auto: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonAction {
+    /// Start (or reuse) the background ambient daemon for a Git repository.
+    Start {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Show ambient daemon status, active interactive sessions, and live leases.
+    Status {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the background ambient daemon for a Git repository.
+    Stop {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Run the ambient daemon in the foreground (internal entrypoint spawned by `start` / `hook --auto`).
+    #[command(hide = true)]
+    Serve {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
     },
 }
 
@@ -691,18 +732,62 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Setup { client, model, project } => {
+        Command::Setup {
+            client,
+            model,
+            project,
+            hooks,
+        } => {
             let target = client.parse()?;
             let actions = seamlock_cli::setup::run_setup(&seamlock_cli::setup::SetupOptions {
                 client: target,
                 model,
                 project_local: project,
+                install_hooks: hooks,
                 seamlock_exe: std::env::current_exe()?,
             })?;
             for a in actions {
                 println!("{a}");
             }
         }
+        Command::Daemon { action } => match action {
+            DaemonAction::Start { repo } => {
+                let exe = std::env::current_exe()?;
+                let info = seamlock_cli::ambient::start_daemon(&repo, &exe)?;
+                println!(
+                    "Seamlock ambient daemon running for {} at {} (pid {})",
+                    info.repo_root, info.addr, info.pid
+                );
+            }
+            DaemonAction::Status { repo, json } => {
+                let st = seamlock_cli::ambient::status_daemon(&repo)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else if st.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let addr = st.pointer("/daemon/addr").and_then(|v| v.as_str()).unwrap_or("?");
+                    let pid = st.pointer("/daemon/pid").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let root = st.pointer("/daemon/repo_root").and_then(|v| v.as_str()).unwrap_or("?");
+                    let agents = st
+                        .pointer("/live/agents")
+                        .and_then(|v| v.as_object())
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    println!("running  pid={pid}  addr={addr}  sessions={agents}  repo={root}");
+                } else {
+                    println!("stopped  repo={}", repo.display());
+                }
+            }
+            DaemonAction::Stop { repo } => {
+                if seamlock_cli::ambient::stop_daemon(&repo)? {
+                    println!("Stopped Seamlock ambient daemon for {}", repo.display());
+                } else {
+                    println!("No running Seamlock ambient daemon for {}", repo.display());
+                }
+            }
+            DaemonAction::Serve { repo } => {
+                seamlock_cli::ambient::serve_daemon(&repo)?;
+            }
+        },
         Command::Watch {
             dir,
             once,
@@ -716,7 +801,17 @@ fn main() -> Result<()> {
                 seamlock_cli::watch::watch(&dir, once, Duration::from_millis(interval_ms))?;
             }
         }
-        Command::Hook { addr, agent, event } => {
+        Command::Hook {
+            addr,
+            agent,
+            event,
+            auto,
+        } => {
+            if auto || addr.is_none() {
+                std::process::exit(seamlock_cli::ambient::auto_hook_client(&event, agent.as_deref()));
+            }
+            let addr = addr.unwrap_or_default();
+            let agent = agent.unwrap_or_else(|| "agent".into());
             std::process::exit(live::hook_client(&addr, &agent, &event));
         }
     }

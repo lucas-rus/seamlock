@@ -1184,7 +1184,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         let sid = uuid_v4();
         let initial_prompt = match briefing_index
             .as_ref()
-            .map(|ix| ix.task_briefing(&t.prompt, 24))
+            .map(|ix| ix.task_briefing(&t.prompt, 14))
             .filter(|b| !b.is_empty())
         {
             Some(brief) => format!("{}\n\n{brief}", t.prompt),

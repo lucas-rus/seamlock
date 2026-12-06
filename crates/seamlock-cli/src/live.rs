@@ -390,6 +390,9 @@ pub struct State {
     pub(crate) overlap_alerted: BTreeSet<(String, String, String)>,
     /// Structural file alerts already sent (`(agent, peer, file)`).
     pub(crate) structural_alerted: BTreeSet<(String, String, String)>,
+    /// PreToolUse warnings already delivered (`(agent, file, kind)`) so an agent
+    /// is never repeatedly interrupted on the same file/hazard.
+    pub(crate) pre_warned: BTreeSet<(String, String, String)>,
     /// Fails-together check at the finish gate: the test command, if enabled.
     pub together: Option<String>,
     /// Tier-2 diff-against-base native type check (`--type-check`) at the finish gate.
@@ -404,6 +407,10 @@ pub struct State {
     /// Tests each acceptance check already fails on the base commit (lean): failures an agent did not cause, so the
     /// gate does not send it back for them. Keyed by the check command; None when the output names no tests.
     base_failures: HashMap<String, Option<BTreeSet<String>>>,
+    /// Ambient interactive mode: dynamically register unknown agent sessions
+    /// from hook payloads (`cwd` / `file_path`) so standalone terminals & IDE
+    /// agents coordinate without `seamlock run`.
+    pub ambient: bool,
     /// Last fails-together verdict per agent, keyed by (snapshot, peers).
     together_cache: HashMap<String, (String, crate::together::Verdict)>,
     revisions: HashMap<String, Arc<Snapshot>>,
@@ -452,9 +459,11 @@ impl State {
             file_added_by: BTreeMap::new(),
             overlap_alerted: BTreeSet::new(),
             structural_alerted: BTreeSet::new(),
+            pre_warned: BTreeSet::new(),
             together: None,
             type_check: false,
             lean: false,
+            ambient: false,
             together_cache: HashMap::new(),
             revisions: HashMap::new(),
             log,
@@ -1393,7 +1402,58 @@ pub fn snooped_outside_worktree(st: &State, agent: &str, cmd: &str) -> Option<&'
     None
 }
 
+fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {
+    if agent.is_empty() || agent == "status" {
+        return;
+    }
+    let need_register = {
+        let st = shared.lock().expect("state");
+        st.ambient && !st.agents.contains_key(agent)
+    };
+    if !need_register {
+        return;
+    }
+    let hint = input.get("cwd").and_then(Value::as_str).map(PathBuf::from).or_else(|| {
+        input
+            .pointer("/tool_input/file_path")
+            .or_else(|| input.pointer("/tool_input/path"))
+            .and_then(Value::as_str)
+            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+    });
+    let worktree = hint
+        .as_deref()
+        .and_then(crate::ambient::repo_identity)
+        .map(|(_, wt, _)| wt)
+        .unwrap_or_else(|| {
+            let st = shared.lock().expect("state");
+            st.repo.root().to_path_buf()
+        });
+    let branch = std::process::Command::new("git")
+        .args(["-C", &worktree.to_string_lossy(), "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".into());
+    let mut st = shared.lock().expect("state");
+    if st.ambient && !st.agents.contains_key(agent) {
+        st.add_agent(agent, worktree.clone(), branch.clone(), "ambient interactive session");
+        st.log(
+            "session_join",
+            json!({
+                "agent": agent,
+                "worktree": worktree.to_string_lossy(),
+                "branch": branch,
+            }),
+        );
+    }
+}
+
 pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (String, i32) {
+    if matches!(event, "PreToolUse" | "PostToolUse" | "Stop" | "Negotiate" | "Ack") {
+        ensure_ambient_agent(shared, agent, input);
+    }
     match event {
         "PreToolUse" => pre_tool_use(shared, agent, input),
         "PostToolUse" => post_tool_use(shared, agent, input),
@@ -1432,13 +1492,33 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
     let Some(rel) = relative(&a.worktree, Path::new(path)) else {
         return (String::new(), 0);
     };
+    // If `old_string` is provided (Edit/MultiEdit), locate its exact 1-based line
+    // span in the worktree file so we only warn when the edit actually overlaps a
+    // peer-leased symbol — never for disjoint edits in the same shared file.
+    let edit_span: Option<(u32, u32)> = input
+        .pointer("/tool_input/old_string")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|needle| {
+            let content = std::fs::read_to_string(path).ok()?;
+            let byte_pos = content.find(needle)?;
+            let start_line = content[..byte_pos].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+            let extra_lines = needle.bytes().filter(|&b| b == b'\n').count() as u32;
+            Some((start_line, start_line + extra_lines))
+        });
+
     let mut warnings: Vec<String> = Vec::new();
+    let mut newly_warned: Vec<String> = Vec::new();
 
     // 1. Exclusive whole-file lease (Baseline B3).
     if st.file_leases
         && let Some(owner) = st.file_owners.get(&rel)
         && owner != agent
+        && !st
+            .pre_warned
+            .contains(&(agent.to_owned(), rel.clone(), "file_lease".into()))
     {
+        newly_warned.push("file_lease".into());
         warnings.push(format!(
             "[seamlock pre-write] `{rel}` is currently locked by agent `{owner}` (`--file-leases`). \
              Avoid editing `{rel}` until `{owner}` finishes."
@@ -1450,7 +1530,11 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         if let Some(deleter) = st.file_deleted_by.get(&rel)
             && deleter != agent
             && !st.have_merged(agent, deleter)
+            && !st
+                .pre_warned
+                .contains(&(agent.to_owned(), rel.clone(), "deleted".into()))
         {
+            newly_warned.push("deleted".into());
             warnings.push(format!(
                 "[seamlock pre-write] `{rel}` was deleted by agent `{deleter}`. Editing a deleted file will \
                  trigger a modify/delete conflict at the finish gate."
@@ -1459,7 +1543,9 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         if let Some(creator) = st.file_added_by.get(&rel)
             && creator != agent
             && !st.have_merged(agent, creator)
+            && !st.pre_warned.contains(&(agent.to_owned(), rel.clone(), "added".into()))
         {
+            newly_warned.push("added".into());
             warnings.push(format!(
                 "[seamlock pre-write] `{rel}` was already created by agent `{creator}`. Choose a distinct path \
                  to avoid an add/add conflict."
@@ -1467,8 +1553,13 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         }
     }
 
-    // 3. Active breaking-contract leases on symbols defined in `rel`.
-    if st.contracts {
+    // 3. Active breaking-contract leases on symbols whose span actually overlaps
+    // this edit (or all leased symbols in `rel` on full-file Write / unknown span).
+    if st.contracts
+        && !st
+            .pre_warned
+            .contains(&(agent.to_owned(), rel.clone(), "contract".into()))
+    {
         let base = st.agents[agent].base.clone();
         let leased: Vec<(String, String)> = st
             .agents
@@ -1481,13 +1572,21 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                     .iter()
                     .filter_map(|sym| {
                         let owner = st.dir.owner(&sym.id)?;
-                        (owner.0 != agent && !st.have_merged(agent, &owner.0))
-                            .then(|| (sym.id.0.clone(), owner.0.clone()))
+                        if owner.0 == agent || st.have_merged(agent, &owner.0) {
+                            return None;
+                        }
+                        if let Some((es, ee)) = edit_span
+                            && (ee < sym.span.start_line || es > sym.span.end_line)
+                        {
+                            return None;
+                        }
+                        Some((sym.id.0.clone(), owner.0.clone()))
                     })
                     .collect()
             })
             .unwrap_or_default();
         if !leased.is_empty() {
+            newly_warned.push("contract".into());
             let list: Vec<String> = leased
                 .iter()
                 .take(4)
@@ -1501,8 +1600,12 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         }
     }
 
-    // 4. Active region conflict already yielded on `rel` to a running owner.
-    if st.regions {
+    // 4. Active region conflict already yielded on `rel` to a running owner (warn at most once per file).
+    if st.regions
+        && !st
+            .pre_warned
+            .contains(&(agent.to_owned(), rel.clone(), "region".into()))
+    {
         let owners: Vec<String> = st
             .region_alerted
             .iter()
@@ -1512,6 +1615,7 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             .map(|(_, o, _)| o.clone())
             .collect();
         if !owners.is_empty() {
+            newly_warned.push("region".into());
             warnings.push(format!(
                 "[seamlock pre-write] `{rel}` has an active region conflict owned by running agent(s) {}. \
                  Keep your edit at least one unchanged line away from their lines.",
@@ -1522,6 +1626,9 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
 
     if warnings.is_empty() {
         return (String::new(), 0);
+    }
+    for kind in newly_warned {
+        st.pre_warned.insert((agent.to_owned(), rel.clone(), kind));
     }
     st.log(
         "pre_tool_warn",

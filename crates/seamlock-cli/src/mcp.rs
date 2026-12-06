@@ -184,6 +184,55 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": { "run_id": { "type": "string" } }, "required": ["run_id"] }
         },
         {
+            "name": "seamlock_brief",
+            "description": "Generate a Personalized PageRank repo briefing (relevant files, exact line spans, signatures, and caller counts) matched to a task description so an agent can jump directly to the right lines instead of scanning whole files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Task description or feature prompt." },
+                    "max_symbols": { "type": "integer", "description": "Maximum symbols to include (default: 24)." },
+                    "rev": { "type": "string", "description": "Git revision to index (default: HEAD)." }
+                },
+                "required": ["task"]
+            }
+        },
+        {
+            "name": "seamlock_read_symbol",
+            "description": "Read the exact source code of a single qualified symbol (by line span) plus its direct callers, instead of reading an entire file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Qualified symbol id, e.g. 'cmark.blocks.BlockParser.parse_block'." }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "seamlock_edit_symbol",
+            "description": "Replace the exact source span of a qualified symbol in place and verify syntax with tree-sitter (rolling back automatically if the replacement introduces syntax errors).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Qualified symbol id to replace." },
+                    "new_source": { "type": "string", "description": "Complete replacement source for the symbol's line span." }
+                },
+                "required": ["symbol", "new_source"]
+            }
+        },
+        {
+            "name": "seamlock_blast_radius",
+            "description": "Compute transitive callers (up to max_depth hops) and affected test files for a qualified symbol before modifying its signature or behavior.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Qualified symbol id." },
+                    "max_depth": { "type": "integer", "description": "Maximum reverse-call-graph hops (default: 3)." },
+                    "json": { "type": "boolean", "description": "Return structured JSON." }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
             "name": "seamlock_cancel",
             "description": "Stop a running Seamlock team.",
             "inputSchema": { "type": "object", "properties": { "run_id": { "type": "string" } }, "required": ["run_id"] }
@@ -252,6 +301,10 @@ pub fn dispatch(cfg: &McpConfig, cwd: &Path, name: &str, args: &Value) -> Result
     let root = repo.root().to_path_buf();
     match name {
         "seamlock_symbols" => tool_symbols(&repo, &root, args),
+        "seamlock_brief" => tool_brief(&repo, &root, args),
+        "seamlock_read_symbol" => tool_read_symbol(&repo, &root, args),
+        "seamlock_edit_symbol" => tool_edit_symbol(&repo, &root, args),
+        "seamlock_blast_radius" => tool_blast_radius(&repo, &root, args),
         "seamlock_diff_contracts" => tool_diff_contracts(&repo, &root, args),
         "seamlock_analyze" => tool_analyze(&repo, args),
         "seamlock_worktrees" => tool_worktrees(&repo, args),
@@ -274,6 +327,134 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .with_context(|| format!("missing argument `{key}`"))
+}
+
+fn build_working_index(repo: &Repo, root: &Path, rev: Option<&str>) -> Result<RepoIndex> {
+    let mut warnings = Vec::new();
+    let files = match rev {
+        Some(r) => {
+            let commit = repo.rev_parse(r)?;
+            index_revision(repo, &commit, &mut warnings)?
+        }
+        None => {
+            let snap = Repo::snapshot_worktree(root)?;
+            index_revision(repo, &snap, &mut warnings)?
+        }
+    };
+    let mut ix = RepoIndex::new(files.values().cloned());
+    ix.set_ts_paths(seamlock_lang::load_tsconfig_paths(root));
+    Ok(ix)
+}
+
+fn tool_brief(repo: &Repo, root: &Path, args: &Value) -> Result<String> {
+    let task = arg(args, "task")?;
+    let max_symbols = args.get("max_symbols").and_then(Value::as_u64).unwrap_or(24) as usize;
+    let rev = args.get("rev").and_then(Value::as_str);
+    let ix = build_working_index(repo, root, rev)?;
+    let out = ix.task_briefing(task, max_symbols);
+    if out.is_empty() {
+        Ok("No indexed source symbols found.".to_owned())
+    } else {
+        Ok(out)
+    }
+}
+
+fn tool_read_symbol(repo: &Repo, root: &Path, args: &Value) -> Result<String> {
+    let sym_str = arg(args, "symbol")?;
+    let sym_id = seamlock_core::SymbolId::new(sym_str);
+    let ix = build_working_index(repo, root, None)?;
+    let sym = ix
+        .symbol(&sym_id)
+        .with_context(|| format!("symbol `{sym_str}` not found in working tree"))?;
+    let src = std::fs::read_to_string(root.join(&sym.path)).with_context(|| format!("reading {}", sym.path))?;
+    let lines: Vec<&str> = src.lines().collect();
+    let start = (sym.span.start_line as usize).saturating_sub(1).min(lines.len());
+    let end = (sym.span.end_line as usize).min(lines.len());
+    let mut out = format!(
+        "{} ({}:L{}-{})\ncontract: {}\n\n",
+        sym.id, sym.path, sym.span.start_line, sym.span.end_line, sym.contract.display
+    );
+    for (idx, line) in lines[start..end].iter().enumerate() {
+        let _ = writeln!(out, "{:>4} | {line}", start + idx + 1);
+    }
+    let radius = ix.blast_radius(&sym_id, 1);
+    if !radius.callers.is_empty() {
+        out.push_str("\nDirect callers:\n");
+        for c in radius.callers.iter().take(15) {
+            let _ = writeln!(out, "  {}:{}  {}", c.path, c.line, c.symbol);
+        }
+    }
+    Ok(out)
+}
+
+fn tool_edit_symbol(repo: &Repo, root: &Path, args: &Value) -> Result<String> {
+    let sym_str = arg(args, "symbol")?;
+    let new_source = arg(args, "new_source")?;
+    let sym_id = seamlock_core::SymbolId::new(sym_str);
+    let ix = build_working_index(repo, root, None)?;
+    let sym = ix
+        .symbol(&sym_id)
+        .with_context(|| format!("symbol `{sym_str}` not found in working tree"))?;
+    let rel = sym.path.clone();
+    let abs = root.join(&rel);
+    let old_src = std::fs::read_to_string(&abs).with_context(|| format!("reading {rel}"))?;
+    let trailing_nl = old_src.ends_with('\n');
+    let lines: Vec<&str> = old_src.lines().collect();
+    let start = (sym.span.start_line as usize).saturating_sub(1).min(lines.len());
+    let end = (sym.span.end_line as usize).min(lines.len());
+
+    let mut replaced: Vec<String> = Vec::with_capacity(lines.len());
+    replaced.extend(lines[..start].iter().map(|s| (*s).to_owned()));
+    replaced.extend(new_source.lines().map(str::to_owned));
+    replaced.extend(lines[end..].iter().map(|s| (*s).to_owned()));
+    let mut updated = replaced.join("\n");
+    if trailing_nl {
+        updated.push('\n');
+    }
+
+    if let Some(Ok(parsed)) = seamlock_lang::index_file(&rel, &updated)
+        && parsed.has_errors
+    {
+        bail!("edit rejected: replacement for `{sym_str}` introduced syntax errors in `{rel}`; file left unchanged");
+    }
+    std::fs::write(&abs, &updated).with_context(|| format!("writing {rel}"))?;
+    Ok(format!(
+        "Updated `{sym_str}` in `{rel}` (replaced L{}-{} with {} line(s); syntax verified).",
+        sym.span.start_line,
+        sym.span.end_line,
+        new_source.lines().count()
+    ))
+}
+
+fn tool_blast_radius(repo: &Repo, root: &Path, args: &Value) -> Result<String> {
+    let sym_str = arg(args, "symbol")?;
+    let max_depth = args.get("max_depth").and_then(Value::as_u64).unwrap_or(3) as usize;
+    let want_json = args.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let sym_id = seamlock_core::SymbolId::new(sym_str);
+    let ix = build_working_index(repo, root, None)?;
+    if ix.symbol(&sym_id).is_none() {
+        bail!("symbol `{sym_str}` not found in working tree");
+    }
+    let radius = ix.blast_radius(&sym_id, max_depth);
+    if want_json {
+        return Ok(serde_json::to_string_pretty(&radius)?);
+    }
+    let mut out = format!(
+        "Blast radius for `{}` (depth <= {max_depth}): {} transitive caller(s), {} affected test file(s)\n",
+        radius.symbol,
+        radius.callers.len(),
+        radius.affected_tests.len()
+    );
+    for c in radius.callers.iter().take(40) {
+        let _ = writeln!(out, "  [hop {}] {}:{}  {}", c.depth, c.path, c.line, c.symbol);
+    }
+    if !radius.affected_tests.is_empty() {
+        out.push_str("\nAffected tests:\n");
+        for t in &radius.affected_tests {
+            let _ = writeln!(out, "  {t}");
+        }
+    }
+    Ok(out)
 }
 
 fn tool_symbols(repo: &Repo, root: &Path, args: &Value) -> Result<String> {

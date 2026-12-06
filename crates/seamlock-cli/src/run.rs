@@ -71,6 +71,9 @@ pub struct RunConfig {
     /// Tier-2 diff-against-base native type check (`tsc`, `ty`/`pyright`, `cargo check`, `go vet`)
     /// at the finish gate and in the final Merge-Readiness Pack.
     pub type_check: bool,
+    /// Disable automatic PageRank task pre-briefing injected into each agent's
+    /// turn-0 prompt (enabled by default in enforce mode with contracts).
+    pub no_briefing: bool,
     /// Lean gate (see `live::State::lean`).
     pub lean: bool,
     /// Trim large transient tool outputs (OpenCode plugin, `opencode_plugin.js`).
@@ -311,6 +314,7 @@ fn settings_json(cfg: &RunConfig, addr: &str, agent: &str, check: bool) -> Value
         json!({ "Stop": [{ "hooks": [hook("Stop", CHECK_TIMEOUT_SECS)] }] })
     } else {
         json!({
+            "PreToolUse": [{ "matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [hook("PreToolUse", 15)] }],
             "PostToolUse": [{ "matcher": "*", "hooks": [hook("PostToolUse", 120)] }],
             "Stop": [{ "hooks": [hook("Stop", effective_max_wait(cfg).as_secs() + CHECK_TIMEOUT_SECS)] }]
         })
@@ -1065,8 +1069,22 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     state.lean = cfg.lean;
     state.silent_waits = cfg.agent_cli == AgentCli::Opencode;
     if let Some(cmd) = &cfg.merge_driver {
-        let driver = format!("{cmd} merge --git %O %A %B -s %S -x %X -y %Y -p %P -l %L");
-        repo.set_merge_driver("seamlock-structured", &driver, STRUCTURED_MERGE_PATTERNS)?;
+        let resolved = if cmd == "auto" {
+            let locator = if cfg!(windows) { "where" } else { "which" };
+            Command::new(locator)
+                .arg("mergiraf")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+                .then(|| "mergiraf".to_owned())
+        } else {
+            Some(cmd.clone())
+        };
+        if let Some(bin) = resolved {
+            let driver = format!("{bin} merge --git %O %A %B -s %S -x %X -y %Y -p %P -l %L");
+            repo.set_merge_driver("seamlock-structured", &driver, STRUCTURED_MERGE_PATTERNS)?;
+        }
     }
     let shared: Shared = Arc::new(Mutex::new(state));
     // Heartbeat: `seamlock watch` tells a live run from a dead one within
@@ -1135,6 +1153,20 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         drop(listener);
     }
 
+    // Compute one base symbol index for prompt-matched PageRank task briefings
+    // (cuts turn-1 repo exploration tokens by handing each agent exact files,
+    // line spans, signatures, and caller counts upfront).
+    let briefing_index = if cfg.mode == Mode::Enforce && cfg.contracts && !cfg.no_briefing {
+        let mut w = Vec::new();
+        crate::index_revision(&repo, &base, &mut w).ok().map(|files| {
+            let mut ix = seamlock_lang::RepoIndex::new(files.values().cloned());
+            ix.set_ts_paths(seamlock_lang::load_tsconfig_paths(repo.root()));
+            ix
+        })
+    } else {
+        None
+    };
+
     // Spawn all agents at once.
     let mut running = Vec::new();
     let mut settings_paths = BTreeMap::new();
@@ -1150,6 +1182,14 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
             ))?,
         )?;
         let sid = uuid_v4();
+        let initial_prompt = match briefing_index
+            .as_ref()
+            .map(|ix| ix.task_briefing(&t.prompt, 24))
+            .filter(|b| !b.is_empty())
+        {
+            Some(brief) => format!("{}\n\n{brief}", t.prompt),
+            None => t.prompt.clone(),
+        };
         running.push(spawn_agent(
             cfg,
             AgentCtx {
@@ -1159,7 +1199,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
                 shared: &shared,
                 addr: &addr,
             },
-            &t.prompt,
+            &initial_prompt,
             SessionArg::New(&sid),
             &agents_dir,
             0,

@@ -89,6 +89,7 @@ fn every_ticket_failing_after_integration_is_repaired() {
         speculative_secs: None,
         fails_together: false,
         type_check: false,
+        no_briefing: false,
         lean: false,
         trim_outputs: false,
         fresh_repairs: false,

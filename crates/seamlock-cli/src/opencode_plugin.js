@@ -34,6 +34,11 @@ const TOOLS = {
   execute: "Bash",
 };
 
+const WRITE_TOOLS = new Set(["edit", "write", "patch", "multiedit"]);
+// Dedup write-time warnings per (file, notice) so a conflicting edit is
+// intercepted once before touching disk, but an informed retry always succeeds.
+const warnedBeforeWrite = new Set();
+
 function toolInput(tool, input) {
   const raw = input?.filePath ?? input?.file_path ?? input?.path;
   const out = {};
@@ -46,14 +51,14 @@ function toolInput(tool, input) {
   return out;
 }
 
-function notify(event) {
+function notify(event, hookEvent = "PostToolUse", timeout = 120000) {
   const tool = TOOLS[event.tool];
   if (!tool) return null;
   const payload = { session_id: event.sessionID, tool_name: tool, tool_input: toolInput(tool, event.input) };
   const r = spawnSync(
     settings.exe,
-    ["hook", "--addr", settings.addr, "--agent", settings.agent, "--event", "PostToolUse"],
-    { input: JSON.stringify(payload), encoding: "utf8", timeout: 120000 },
+    ["hook", "--addr", settings.addr, "--agent", settings.agent, "--event", hookEvent],
+    { input: JSON.stringify(payload), encoding: "utf8", timeout },
   );
   if (r.status !== 0 || !r.stdout?.trim()) return null;
   try {
@@ -110,6 +115,27 @@ export default {
   id: "seamlock",
   setup(ctx) {
     if (!settings?.enabled && !settings?.trim) return;
+    if (settings?.enabled) {
+      ctx.tool.hook("execute.before", async (event) => {
+        if (!WRITE_TOOLS.has(event.tool)) return;
+        let notice = null;
+        try {
+          notice = notify(event, "PreToolUse", 15000);
+        } catch {
+          // Never break the agent's tool call because of Seamlock.
+          return;
+        }
+        if (!notice) return;
+        const path = toolInput(TOOLS[event.tool], event.input).file_path ?? "";
+        const key = `${path}\0${notice}`;
+        if (!warnedBeforeWrite.has(key)) {
+          warnedBeforeWrite.add(key);
+          throw new Error(
+            `${notice}\n(Retry this edit once if you still intend to proceed after accounting for the peer change.)`,
+          );
+        }
+      });
+    }
     ctx.tool.hook("execute.after", async (event) => {
       try {
         trimResult(event);

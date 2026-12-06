@@ -7,6 +7,7 @@ version = "0.4.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
+homepage = "https://seamlock.io"
 repository = "https://github.com/lucas-rus/seamlock"
 readme = "README.md"
 keywords = ["ai", "agents", "git", "mcp", "merge"]

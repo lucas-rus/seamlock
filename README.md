@@ -12,6 +12,7 @@
 </p>
 
 <p align="center">
+  <a href="https://seamlock.io"><strong>seamlock.io</strong></a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#why-seamlock">Why Seamlock</a> ·
   <a href="#benchmarks">Benchmarks</a> ·

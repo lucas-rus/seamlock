@@ -241,6 +241,12 @@ pub fn detect_install_method(exe: &Path) -> InstallMethod {
 
 /// Upgrade Seamlock using the package manager that installed it.
 pub fn run_update(check_only: bool) -> Result<()> {
+    let _ = run_update_inner(check_only)?;
+    Ok(())
+}
+
+/// Returns `Ok(true)` if an upgrade was actually performed.
+fn run_update_inner(check_only: bool) -> Result<bool> {
     println!("Checking for updates (current: v{CURRENT_VERSION})...");
     let latest = fetch_latest_version();
     match &latest {
@@ -249,14 +255,14 @@ pub fn run_update(check_only: bool) -> Result<()> {
         }
         Some(ver) => {
             println!("Seamlock v{CURRENT_VERSION} is up to date (latest: v{ver}).");
-            return Ok(());
+            return Ok(false);
         }
         None => {
             println!("Could not reach GitHub Releases; attempting package-manager upgrade anyway.");
         }
     }
     if check_only {
-        return Ok(());
+        return Ok(false);
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
     let method = detect_install_method(&exe);
@@ -299,7 +305,7 @@ pub fn run_update(check_only: bool) -> Result<()> {
                 println!(
                     "Run in PowerShell to upgrade:\n  irm https://raw.githubusercontent.com/lucas-rus/seamlock/main/scripts/install.ps1 | iex"
                 );
-                return Ok(());
+                return Ok(false);
             }
             println!("Detected standalone binary -> running official installer...");
             Command::new("sh")
@@ -315,7 +321,7 @@ pub fn run_update(check_only: bool) -> Result<()> {
         anyhow::bail!("upgrade command exited with status {status}");
     }
     println!("Seamlock updated successfully.");
-    Ok(())
+    Ok(true)
 }
 
 fn has_cmd(name: &str) -> bool {
@@ -1398,16 +1404,25 @@ pub fn run_hub(help_text: &str) -> Result<()> {
             break;
         };
         match ext {
-            ExternalAction::Update => {
-                if let Err(e) = run_update(false) {
-                    app.push_log(false, format!("Update failed: {e}"));
-                } else {
-                    app.push_log(true, "Checked/updated Seamlock.");
+            ExternalAction::Update => match run_update_inner(false) {
+                Ok(true) => {
+                    println!("Restarting into updated Seamlock...");
+                    restart_into_updated_cli(&app.exe);
+                    return Ok(());
                 }
-                println!("\nPress Enter to return to Seamlock...");
-                let mut tmp = String::new();
-                let _ = io::stdin().read_line(&mut tmp);
-            }
+                Ok(false) => {
+                    app.push_log(true, format!("Seamlock v{CURRENT_VERSION} is already up to date."));
+                    println!("\nPress Enter to return to Seamlock...");
+                    let mut tmp = String::new();
+                    let _ = io::stdin().read_line(&mut tmp);
+                }
+                Err(e) => {
+                    app.push_log(false, format!("Update failed: {e}"));
+                    println!("\nPress Enter to return to Seamlock...");
+                    let mut tmp = String::new();
+                    let _ = io::stdin().read_line(&mut tmp);
+                }
+            },
             ExternalAction::WatchWeb(dir) => {
                 println!(
                     "Launching Seamlock Live Watch web dashboard for {} (press Ctrl+C to return)...",
@@ -1423,6 +1438,22 @@ pub fn run_hub(help_text: &str) -> Result<()> {
         app.last_poll = Instant::now();
     }
     Ok(())
+}
+
+fn restart_into_updated_cli(fallback_exe: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Prefer `seamlock` on PATH (e.g. updated npm/Homebrew shim), then fall back to current exe path.
+        let _ = Command::new("seamlock").exec();
+        let _ = Command::new(fallback_exe).exec();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = Command::new("seamlock")
+            .status()
+            .or_else(|_| Command::new(fallback_exe).status());
+    }
 }
 
 #[cfg(test)]

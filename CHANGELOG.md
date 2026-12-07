@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.10] - 2026-12-08
+- **Seamless Auto-Restart After `/update` (`hub.rs`):** running `/update` from inside the interactive TUI now automatically re-execs into the newly installed `seamlock` binary instead of returning to the old in-memory process.
+
 ## [0.4.9] - 2026-12-08
 - **Native In-CLI Live Watch (`hub.rs`):** selecting **Live Watch** or typing `/watch` now renders the live coordination dashboard directly inside the `seamlock` TUI (live 500 ms event updates, full-width responsive layout, `press Esc to go back`, zero port binding); `/watch web` remains available for the browser view.
 

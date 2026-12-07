@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.9] - 2026-12-08
+- **Native In-CLI Live Watch (`hub.rs`):** selecting **Live Watch** or typing `/watch` now renders the live coordination dashboard directly inside the `seamlock` TUI (live 500 ms event updates, full-width responsive layout, `press Esc to go back`, zero port binding); `/watch web` remains available for the browser view.
+
 ## [0.4.8] - 2026-12-08
 - **Auto-Free-Port Fallback for Live Watch (`web.rs`):** `seamlock watch --web` and `/watch` now automatically pick the next available local port if `127.0.0.1:4747` is already in use instead of failing with `Address already in use`.
 

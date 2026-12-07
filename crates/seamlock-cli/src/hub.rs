@@ -46,7 +46,8 @@ const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/up", "Start Seamlock for this repo"),
     ("/down", "Stop Seamlock for this repo"),
-    ("/watch", "Open Live Watch web dashboard for this repo"),
+    ("/watch", "Watch live agent coordination inside this terminal"),
+    ("/watch web", "Open Live Watch web dashboard in your browser"),
     ("/setup", "Configure MCP + ambient hooks for all detected editors"),
     (
         "/setup claude",
@@ -473,6 +474,7 @@ impl LiveSnap {
 enum View {
     Home,
     Editors,
+    Watch,
     Help,
 }
 
@@ -510,15 +512,19 @@ struct App {
     logs: Vec<LogLine>,
     snap: LiveSnap,
     last_poll: Instant,
+    watch_dir: Option<PathBuf>,
+    watch_follower: Option<crate::watch::Follower>,
+    last_watch_poll: Instant,
+    tz_offset_s: i64,
     tick: usize,
     quit: bool,
-    /// When set, temporarily leave alt-screen to run an interactive subprocess (e.g. update / watch).
+    /// When set, temporarily leave alt-screen to run an interactive subprocess (e.g. update / watch --web).
     pending_external: Option<ExternalAction>,
 }
 
 enum ExternalAction {
     Update,
-    Watch(PathBuf),
+    WatchWeb(PathBuf),
 }
 
 impl App {
@@ -538,6 +544,10 @@ impl App {
             }],
             snap,
             last_poll: Instant::now(),
+            watch_dir: None,
+            watch_follower: None,
+            last_watch_poll: Instant::now(),
+            tz_offset_s: crate::watch::local_offset(),
             tick: 0,
             quit: false,
             pending_external: None,
@@ -580,7 +590,7 @@ impl App {
             (daemon_title, daemon_label),
             (
                 "Live Watch",
-                "Open Live Watch web dashboard for this repo (/watch)".into(),
+                "Watch live agent coordination in this terminal (/watch)".into(),
             ),
             ("Updates", update_label),
             ("CLI Reference", "View slash commands and full CLI flags (/help)".into()),
@@ -591,7 +601,7 @@ impl App {
         match self.view {
             View::Home => self.home_items().len(),
             View::Editors => self.snap.editors.len() + 1, // +1 for "All detected editors"
-            View::Help => 1,
+            View::Watch | View::Help => 1,
         }
     }
 
@@ -663,23 +673,57 @@ impl App {
                     self.run_setup_client(ed.target);
                 }
             }
-            View::Help => {
+            View::Watch | View::Help => {
                 self.view = View::Home;
                 self.selected = 0;
             }
         }
     }
 
-    fn trigger_watch(&mut self) {
+    fn resolve_watch_dir(&self) -> Option<PathBuf> {
         let runs_dir = self.cwd.join(".seamlock/runs");
-        let target_dir = self
-            .snap
+        self.snap
             .repo_key
             .as_deref()
             .and_then(|k| ambient::daemon_dir(k).ok())
-            .or_else(|| runs_dir.exists().then_some(runs_dir));
-        if let Some(dir) = target_dir {
-            self.pending_external = Some(ExternalAction::Watch(dir));
+            .or_else(|| runs_dir.exists().then_some(runs_dir))
+    }
+
+    fn refresh_watch(&mut self) {
+        let Some(dir) = self.watch_dir.clone() else {
+            return;
+        };
+        let follow = !dir.join("events.jsonl").exists();
+        if let Ok(newest) = crate::watch::resolve(&dir)
+            && (self.watch_follower.is_none()
+                || (follow && self.watch_follower.as_ref().is_some_and(|f| f.run != newest)))
+        {
+            self.watch_follower = Some(crate::watch::Follower::new(newest));
+        }
+        if let Some(f) = self.watch_follower.as_mut() {
+            let _ = f.refresh();
+        }
+        self.last_watch_poll = Instant::now();
+    }
+
+    fn trigger_watch(&mut self) {
+        if let Some(dir) = self.resolve_watch_dir() {
+            self.watch_dir = Some(dir);
+            self.watch_follower = None;
+            self.view = View::Watch;
+            self.selected = 0;
+            self.refresh_watch();
+        } else {
+            self.push_log(
+                false,
+                "Not inside a git repository — cd into a repo and run `/up` or `/watch`.",
+            );
+        }
+    }
+
+    fn trigger_watch_web(&mut self) {
+        if let Some(dir) = self.resolve_watch_dir() {
+            self.pending_external = Some(ExternalAction::WatchWeb(dir));
         } else {
             self.push_log(
                 false,
@@ -729,7 +773,13 @@ impl App {
                     self.toggle_daemon();
                 }
             }
-            "watch" => self.trigger_watch(),
+            "watch" => {
+                if parts.get(1).copied() == Some("web") {
+                    self.trigger_watch_web();
+                } else {
+                    self.trigger_watch();
+                }
+            }
             "daemon" => match parts.get(1).copied() {
                 Some("start") => {
                     if self.snap.daemon.is_some() {
@@ -1122,6 +1172,56 @@ impl App {
                     )?;
                 }
             }
+            View::Watch => {
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print("  LIVE WATCH  "),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("(press Esc to go back · /watch web for browser view)\r\n\r\n"),
+                )?;
+                let watch_h = (rows as usize).saturating_sub(17).max(6);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if let Some(f) = &self.watch_follower {
+                    let title = self.snap.repo_name.clone().unwrap_or_else(|| f.title.clone());
+                    let frame = crate::watch::render_view(
+                        &f.st,
+                        &title,
+                        &crate::watch::View {
+                            width: width.max(40),
+                            height: watch_h,
+                            color: true,
+                            now_ms,
+                            tz_offset_s: self.tz_offset_s,
+                            tick: self.tick / 2,
+                        },
+                    );
+                    for line in frame.lines().take(watch_h) {
+                        queue!(out, ResetColor, crossterm::style::Print(format!("{line}\r\n")))?;
+                    }
+                } else {
+                    let repo = self.snap.repo_name.as_deref().unwrap_or("this repo");
+                    let state_msg = if self.snap.daemon.is_some() {
+                        format!(
+                            "Seamlock is running for {repo} — waiting for Claude Code, OpenCode, or Cursor activity..."
+                        )
+                    } else {
+                        format!(
+                            "Seamlock is stopped for {repo} — type /up to start coordination, then open your editor."
+                        )
+                    };
+                    queue!(
+                        out,
+                        SetForegroundColor(C_MUTE),
+                        crossterm::style::Print(format!("    {}\r\n", fit_str(&state_msg, width.saturating_sub(4)))),
+                    )?;
+                }
+            }
             View::Help => {
                 queue!(
                     out,
@@ -1134,7 +1234,8 @@ impl App {
                     SetForegroundColor(C_TEXT),
                     crossterm::style::Print("    /up               Start Seamlock for this repo\r\n"),
                     crossterm::style::Print("    /down             Stop Seamlock for this repo\r\n"),
-                    crossterm::style::Print("    /watch            Open Live Watch web dashboard for this repo\r\n"),
+                    crossterm::style::Print("    /watch            Watch live agent coordination in this terminal\r\n"),
+                    crossterm::style::Print("    /watch web        Open Live Watch web dashboard in your browser\r\n"),
                     crossterm::style::Print(
                         "    /setup [editor]   Configure MCP + ambient hooks (claude|opencode|cursor|antigravity|codex|windsurf|gemini|vscode)\r\n"
                     ),
@@ -1275,6 +1376,9 @@ pub fn run_hub(help_text: &str) -> Result<()> {
                 app.snap = LiveSnap::poll(&app.cwd);
                 app.last_poll = Instant::now();
             }
+            if app.view == View::Watch && app.last_watch_poll.elapsed() >= Duration::from_millis(500) {
+                app.refresh_watch();
+            }
             app.render()?;
             if event::poll(Duration::from_millis(TICK_MS))? {
                 match event::read()? {
@@ -1304,9 +1408,9 @@ pub fn run_hub(help_text: &str) -> Result<()> {
                 let mut tmp = String::new();
                 let _ = io::stdin().read_line(&mut tmp);
             }
-            ExternalAction::Watch(dir) => {
+            ExternalAction::WatchWeb(dir) => {
                 println!(
-                    "Launching Seamlock Live Watch for {} (press Ctrl+C to return)...",
+                    "Launching Seamlock Live Watch web dashboard for {} (press Ctrl+C to return)...",
                     dir.display()
                 );
                 let _ = Command::new(&app.exe).args(["watch", "--web"]).arg(&dir).status();

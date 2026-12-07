@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use seamlock_cli::live::{self, Mode};
 use seamlock_cli::mrp::{
     MergeReadinessPack, SmartMergeConfig, analyze_worktrees, build_mrp_for_run, render_mrp_markdown,
@@ -10,6 +10,7 @@ use seamlock_cli::{analyze_branches, report, simulate};
 use seamlock_core::diff_symbols;
 use seamlock_git::Repo;
 use seamlock_lang::python;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use std::time::Duration;
 #[command(name = "seamlock", version, about, long_about = None)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -165,6 +166,12 @@ enum Command {
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
+    },
+    /// Check for new Seamlock releases and upgrade using your package manager.
+    Update {
+        /// Only check whether a newer release exists without upgrading.
+        #[arg(long)]
+        check: bool,
     },
     /// Launch several AI coding agents in parallel worktrees, coordinate them
     /// live, integrate their work and run the tests.
@@ -394,7 +401,19 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let Some(cmd) = Cli::parse().command else {
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            let help = Cli::command().render_help().to_string();
+            return seamlock_cli::hub::run_hub(&help);
+        }
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    };
+    if !matches!(cmd, Command::Hook { .. } | Command::Mcp { .. } | Command::Update { .. }) {
+        seamlock_cli::hub::maybe_print_update_notice();
+    }
+    match cmd {
         Command::Symbols {
             files,
             uses,
@@ -769,8 +788,11 @@ fn main() -> Result<()> {
                     let root = st.pointer("/daemon/repo_root").and_then(|v| v.as_str()).unwrap_or("?");
                     let agents = st
                         .pointer("/live/agents")
-                        .and_then(|v| v.as_object())
-                        .map(|m| m.len())
+                        .and_then(|v| {
+                            v.as_array()
+                                .map(Vec::len)
+                                .or_else(|| v.as_object().map(serde_json::Map::len))
+                        })
                         .unwrap_or(0);
                     println!("running  pid={pid}  addr={addr}  sessions={agents}  repo={root}");
                 } else {
@@ -788,6 +810,9 @@ fn main() -> Result<()> {
                 seamlock_cli::ambient::serve_daemon(&repo)?;
             }
         },
+        Command::Update { check } => {
+            seamlock_cli::hub::run_update(check)?;
+        }
         Command::Watch {
             dir,
             once,

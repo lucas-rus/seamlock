@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod ambient;
+pub mod hub;
 pub mod live;
 pub mod mcp;
 pub mod mrp;

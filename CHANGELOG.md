@@ -2,6 +2,11 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.7] - 2026-12-08
+- **Interactive Claude Code-style TUI (`hub.rs` + `crossterm`):** running bare `seamlock` in a TTY opens a full-width, flicker-free live TUI styled in the `seamlock.io` palette with adaptive light/dark terminal contrast, dynamic resize across macOS/Linux/Windows, animated status refresh (80 ms ticks), arrow-key navigation, an interactive 8-editor setup picker (`Claude Code`, `OpenCode`, `Cursor`, `Antigravity`, `Codex`, `Windsurf`, `Gemini CLI`, `VS Code / Copilot`), and a live `/` slash-command autocomplete dropdown (`/up`, `/down`, `/watch`, `/setup [editor]`, `/editors`, `/status`, `/update`, `/help`, `/quit`). Non-TTY/piped invocations print standard `--help`.
+- **Non-Blocking 24-Hour Update Notifier & `seamlock update`:** checks GitHub Releases in a background thread once every 24 hours (`~/.seamlock/update-check.json`, skipped on `hook`, `mcp`, non-TTY, `CI`, or `SEAMLOCK_NO_UPDATE_CHECK=1`), prints a 1-line `stderr` banner when a newer release exists, and adds `seamlock update` (`--check`) with automatic npm / Homebrew / Cargo / standalone installer detection.
+- **Polish:** fixed `seamlock daemon status` active session count when `live.agents` is an array and wired `homepage = "https://seamlock.io"` across all 4 crates with zero Cargo manifest warnings.
+
 ## [0.4.0] - 2026-12-06
 - **Ambient Interactive Mode (`seamlock daemon` + `seamlock setup --hooks`):** zero-repo-footprint background daemon under `~/.seamlock/daemons/<repo_key>/` keyed by canonical `git-common-dir`, dynamically registering standalone Claude Code, OpenCode 2.x, and Cursor sessions across worktrees with fail-open `UserPromptSubmit` + `PreToolUse` + `PostToolUse` hooks.
 - **Personalized PageRank Turn-0 Task Briefing:** `RepoIndex::task_briefing` ranks the most relevant symbols, signatures, line spans, and caller counts for each ticket and injects a compact briefing before turn 1 (`--no-briefing` to opt out), plus live `UserPromptSubmit` briefing in Ambient Mode.

@@ -1,0 +1,1353 @@
+//! Interactive Claude Code-style TUI hub (`seamlock`), cached 24h update
+//! notifier, and self-updater (`seamlock update`).
+//!
+//! Styled with the `seamlock.io` brand palette (`#0b1020` canvas, `#2f4bff`
+//! cobalt seam, `#a9bbff` periwinkle accent, `#f6f5f0` warm white, `#37d67a`
+//! emerald, `#ff4b3a` coral, `#9aa3bd` muted slate). Refreshes live at ~80 ms
+//! ticks with arrow-key navigation (`↑`/`↓`), a live slash-command prompt
+//! (`/`), and a dedicated 8-editor setup view.
+
+use crate::{ambient, setup};
+use anyhow::{Context, Result};
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor};
+use crossterm::terminal::{
+    self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::{execute, queue};
+use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const UPDATE_CHECK_TTL_SECS: u64 = 24 * 60 * 60;
+const RELEASES_API: &str = "https://api.github.com/repos/lucas-rus/seamlock/releases/latest";
+const TICK_MS: u64 = 80;
+const STATUS_POLL_MS: u64 = 2000;
+
+// Exact `seamlock.io` palette (from styles.css), adaptive for BOTH light and dark terminals:
+// primary text uses `Color::Reset` (terminal's native high-contrast foreground), while the
+// selected row uses Seamlock's `#161d36` navy bar with `#f6f5f0` warm-white + `#a9bbff` text.
+const C_COBALT: Color = Color::Rgb { r: 47, g: 75, b: 255 }; // #2f4bff (high contrast on light & dark)
+const C_PERIWINKLE: Color = Color::Rgb { r: 169, g: 187, b: 255 }; // #a9bbff (on dark C_ROW_BG bar)
+const C_ON_DARK: Color = Color::Rgb { r: 246, g: 245, b: 240 }; // #f6f5f0 (on dark C_ROW_BG bar)
+const C_TEXT: Color = Color::Reset; // native high-contrast foreground on light & dark terminals
+const C_GREEN: Color = Color::Rgb { r: 29, g: 175, b: 92 }; // rich emerald (readable on light & dark)
+const C_RED: Color = Color::Rgb { r: 235, g: 64, b: 52 }; // #eb4034
+const C_MUTE: Color = Color::Rgb { r: 108, g: 117, b: 142 }; // balanced slate (readable on light & dark)
+const C_BORDER: Color = Color::Rgb { r: 112, g: 122, b: 150 }; // subtle rule on light & dark
+const C_ROW_BG: Color = Color::Rgb { r: 22, g: 29, b: 54 }; // #161d36 active selection bar
+
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/up", "Start Seamlock for this repo"),
+    ("/down", "Stop Seamlock for this repo"),
+    ("/watch", "Open Live Watch web dashboard for this repo"),
+    ("/setup", "Configure MCP + ambient hooks for all detected editors"),
+    (
+        "/setup claude",
+        "Configure Claude Code MCP + UserPromptSubmit/PreToolUse/PostToolUse hooks",
+    ),
+    (
+        "/setup opencode",
+        "Configure OpenCode MCP + execute.before/execute.after plugin",
+    ),
+    (
+        "/setup cursor",
+        "Configure Cursor MCP + beforeSubmitPrompt/preToolUse/postToolUse hooks",
+    ),
+    ("/setup antigravity", "Configure Antigravity MCP server (16 tools)"),
+    ("/setup codex", "Configure OpenAI Codex CLI (~/.codex/config.toml)"),
+    ("/setup windsurf", "Configure Windsurf MCP server"),
+    ("/setup gemini", "Configure Gemini CLI MCP server"),
+    ("/setup vscode", "Configure VS Code / Copilot (.vscode/mcp.json)"),
+    ("/editors", "Open interactive 8-editor setup picker"),
+    ("/status", "Refresh live repository, daemon, and editor status"),
+    ("/update", "Check for new Seamlock releases and upgrade"),
+    ("/help", "Show slash commands and CLI reference"),
+    ("/quit", "Exit Seamlock interactive hub"),
+];
+
+fn matching_slash_commands(input: &str) -> Vec<(&'static str, &'static str)> {
+    let q = input.trim().to_ascii_lowercase();
+    if !q.starts_with('/') {
+        return Vec::new();
+    }
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|(cmd, desc)| {
+            cmd.to_ascii_lowercase().starts_with(&q)
+                || cmd.to_ascii_lowercase().contains(&q[1..])
+                || desc.to_ascii_lowercase().contains(&q[1..])
+        })
+        .take(7)
+        .collect()
+}
+
+fn fit_str(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_owned()
+    } else if max_chars <= 1 {
+        "…".into()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UpdateCache {
+    latest: String,
+    checked_at: u64,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parse `"v0.4.1"` or `"0.4.1"` into `(major, minor, patch)`.
+pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = s.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let maj = parts.next()?.parse().ok()?;
+    let min = parts.next()?.parse().ok()?;
+    let pat = parts.next()?.parse().ok()?;
+    Some((maj, min, pat))
+}
+
+/// True if `candidate` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(c), Some(n)) => n > c,
+        _ => false,
+    }
+}
+
+fn update_cache_path() -> Option<PathBuf> {
+    ambient::seamlock_home().ok().map(|h| h.join("update-check.json"))
+}
+
+fn read_update_cache() -> Option<UpdateCache> {
+    let path = update_cache_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_update_cache(latest: &str) {
+    let Some(path) = update_cache_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let cache = UpdateCache {
+        latest: latest.trim_start_matches('v').to_owned(),
+        checked_at: now_secs(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&cache) {
+        let _ = std::fs::write(path, json + "\n");
+    }
+}
+
+/// Query GitHub Releases for the latest version tag (2s timeout, zero extra crates).
+pub fn fetch_latest_version() -> Option<String> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "2",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: seamlock-cli",
+            RELEASES_API,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let tag = val.get("tag_name").and_then(|v| v.as_str())?;
+    let clean = tag.trim_start_matches('v').to_owned();
+    write_update_cache(&clean);
+    Some(clean)
+}
+
+fn update_checks_disabled() -> bool {
+    std::env::var("SEAMLOCK_NO_UPDATE_CHECK").ok().as_deref() == Some("1")
+        || std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
+/// Return a newer version string if known from cache, refreshing asynchronously
+/// in a background thread when the 24h cache is stale.
+pub fn cached_newer_version() -> Option<String> {
+    if update_checks_disabled() {
+        return None;
+    }
+    let cache = read_update_cache();
+    let stale = cache
+        .as_ref()
+        .is_none_or(|c| now_secs().saturating_sub(c.checked_at) >= UPDATE_CHECK_TTL_SECS);
+    if stale {
+        std::thread::spawn(|| {
+            let _ = fetch_latest_version();
+        });
+    }
+    cache.and_then(|c| is_newer_version(CURRENT_VERSION, &c.latest).then_some(c.latest))
+}
+
+/// Print a 1-line stderr notice if a newer release is cached (only on interactive TTYs).
+pub fn maybe_print_update_notice() {
+    if !io::IsTerminal::is_terminal(&io::stderr()) {
+        return;
+    }
+    if let Some(latest) = cached_newer_version() {
+        eprintln!("[seamlock] Update available: v{CURRENT_VERSION} -> v{latest}  (run `seamlock update`)");
+    }
+}
+
+/// Detect how `seamlock` was installed from its executable path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallMethod {
+    Npm,
+    Homebrew,
+    Cargo,
+    Standalone,
+}
+
+pub fn detect_install_method(exe: &Path) -> InstallMethod {
+    let s = exe.to_string_lossy().to_ascii_lowercase();
+    if s.contains("node_modules") || s.contains("npm") || s.contains("pnpm") || s.contains("bun") {
+        InstallMethod::Npm
+    } else if s.contains("homebrew") || s.contains("cellar") || s.contains("linuxbrew") {
+        InstallMethod::Homebrew
+    } else if s.contains(".cargo/bin") || s.contains(".cargo\\bin") {
+        InstallMethod::Cargo
+    } else {
+        InstallMethod::Standalone
+    }
+}
+
+/// Upgrade Seamlock using the package manager that installed it.
+pub fn run_update(check_only: bool) -> Result<()> {
+    println!("Checking for updates (current: v{CURRENT_VERSION})...");
+    let latest = fetch_latest_version();
+    match &latest {
+        Some(ver) if is_newer_version(CURRENT_VERSION, ver) => {
+            println!("New release available: v{CURRENT_VERSION} -> v{ver}");
+        }
+        Some(ver) => {
+            println!("Seamlock v{CURRENT_VERSION} is up to date (latest: v{ver}).");
+            return Ok(());
+        }
+        None => {
+            println!("Could not reach GitHub Releases; attempting package-manager upgrade anyway.");
+        }
+    }
+    if check_only {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
+    let method = detect_install_method(&exe);
+    let status = match method {
+        InstallMethod::Npm => {
+            println!("Detected npm install -> running `npm install -g seamlock@latest`...");
+            Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" })
+                .args(["install", "-g", "seamlock@latest"])
+                .status()
+                .context("running npm install -g seamlock@latest")?
+        }
+        InstallMethod::Homebrew => {
+            println!("Detected Homebrew install -> running `brew upgrade lucas-rus/tap/seamlock`...");
+            Command::new("brew")
+                .args(["upgrade", "lucas-rus/tap/seamlock"])
+                .status()
+                .context("running brew upgrade")?
+        }
+        InstallMethod::Cargo => {
+            if Command::new("cargo-binstall")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                println!("Detected Cargo install -> running `cargo binstall -y seamlock-cli`...");
+                Command::new("cargo")
+                    .args(["binstall", "-y", "seamlock-cli"])
+                    .status()
+                    .context("running cargo binstall")?
+            } else {
+                println!("Detected Cargo install -> running `cargo install seamlock-cli --locked`...");
+                Command::new("cargo")
+                    .args(["install", "seamlock-cli", "--locked"])
+                    .status()
+                    .context("running cargo install")?
+            }
+        }
+        InstallMethod::Standalone => {
+            if cfg!(windows) {
+                println!(
+                    "Run in PowerShell to upgrade:\n  irm https://raw.githubusercontent.com/lucas-rus/seamlock/main/scripts/install.ps1 | iex"
+                );
+                return Ok(());
+            }
+            println!("Detected standalone binary -> running official installer...");
+            Command::new("sh")
+                .args([
+                    "-c",
+                    "curl -fsSL https://raw.githubusercontent.com/lucas-rus/seamlock/main/scripts/install.sh | sh",
+                ])
+                .status()
+                .context("running standalone installer")?
+        }
+    };
+    if !status.success() {
+        anyhow::bail!("upgrade command exited with status {status}");
+    }
+    println!("Seamlock updated successfully.");
+    Ok(())
+}
+
+fn has_cmd(name: &str) -> bool {
+    let finder = if cfg!(windows) { "where" } else { "which" };
+    Command::new(finder)
+        .arg(name)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn home_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn file_contains(path: &Path, needle: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|s| s.contains(needle))
+}
+
+#[derive(Clone, Debug)]
+struct EditorInfo {
+    name: &'static str,
+    target: setup::ClientTarget,
+    detected: bool,
+    configured: bool,
+    detail: &'static str,
+}
+
+fn detect_editors() -> Vec<EditorInfo> {
+    let home = home_path();
+    let p = |segs: &[&str]| -> PathBuf {
+        let mut b = home.clone().unwrap_or_default();
+        for s in segs {
+            b.push(s);
+        }
+        b
+    };
+    vec![
+        EditorInfo {
+            name: "Claude Code",
+            target: setup::ClientTarget::Claude,
+            detected: has_cmd("claude") || p(&[".claude"]).is_dir(),
+            configured: file_contains(&p(&[".claude", "settings.json"]), "seamlock")
+                || file_contains(&PathBuf::from(".claude/settings.local.json"), "seamlock"),
+            detail: "MCP + UserPromptSubmit / PreToolUse / PostToolUse hooks",
+        },
+        EditorInfo {
+            name: "OpenCode",
+            target: setup::ClientTarget::Opencode,
+            detected: has_cmd("opencode") || p(&[".config", "opencode"]).is_dir(),
+            configured: file_contains(&p(&[".config", "opencode", "opencode.json"]), "seamlock")
+                || p(&[".config", "opencode", "plugins", "seamlock-ambient.js"]).is_file(),
+            detail: "MCP + ambient execute.before / execute.after plugin",
+        },
+        EditorInfo {
+            name: "Cursor",
+            target: setup::ClientTarget::Cursor,
+            detected: p(&[".cursor"]).is_dir(),
+            configured: file_contains(&p(&[".cursor", "mcp.json"]), "seamlock")
+                || file_contains(&p(&[".cursor", "hooks.json"]), "seamlock"),
+            detail: "MCP + beforeSubmitPrompt / preToolUse / postToolUse hooks",
+        },
+        EditorInfo {
+            name: "Antigravity",
+            target: setup::ClientTarget::Antigravity,
+            detected: p(&[".gemini", "antigravity"]).is_dir() || p(&[".gemini", "config"]).is_dir(),
+            configured: file_contains(&p(&[".gemini", "config", "mcp_config.json"]), "seamlock"),
+            detail: "MCP server (16 symbol, brief, blast-radius & merge tools)",
+        },
+        EditorInfo {
+            name: "Codex CLI",
+            target: setup::ClientTarget::Codex,
+            detected: has_cmd("codex") || p(&[".codex"]).is_dir(),
+            configured: file_contains(&p(&[".codex", "config.toml"]), "seamlock"),
+            detail: "MCP server in ~/.codex/config.toml",
+        },
+        EditorInfo {
+            name: "Windsurf",
+            target: setup::ClientTarget::Windsurf,
+            detected: p(&[".codeium", "windsurf"]).is_dir(),
+            configured: file_contains(&p(&[".codeium", "windsurf", "mcp_config.json"]), "seamlock"),
+            detail: "MCP server in ~/.codeium/windsurf/mcp_config.json",
+        },
+        EditorInfo {
+            name: "Gemini CLI",
+            target: setup::ClientTarget::GeminiCli,
+            detected: has_cmd("gemini") || p(&[".gemini", "settings.json"]).is_file(),
+            configured: file_contains(&p(&[".gemini", "settings.json"]), "seamlock"),
+            detail: "MCP server in ~/.gemini/settings.json",
+        },
+        EditorInfo {
+            name: "VS Code / Copilot",
+            target: setup::ClientTarget::Vscode,
+            detected: Path::new(".vscode").is_dir(),
+            configured: file_contains(&PathBuf::from(".vscode/mcp.json"), "seamlock"),
+            detail: "MCP server in .vscode/mcp.json",
+        },
+    ]
+}
+
+#[derive(Clone, Debug)]
+struct LiveSnap {
+    repo_key: Option<String>,
+    repo_name: Option<String>,
+    branch: Option<String>,
+    daemon: Option<ambient::DaemonInfo>,
+    sessions: usize,
+    newer: Option<String>,
+    editors: Vec<EditorInfo>,
+}
+
+impl LiveSnap {
+    fn poll(cwd: &Path) -> Self {
+        let repo_id = ambient::repo_identity(cwd);
+        let (repo_key, repo_name, branch, daemon, sessions) = if let Some((key, root, _)) = repo_id {
+            let name = root.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+            let br = Command::new("git")
+                .args(["-C", &root.to_string_lossy(), "rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let d = ambient::read_live_daemon(&key);
+            let sess = d
+                .as_ref()
+                .and_then(|info| {
+                    crate::live::daemon_request(&info.addr, "status", "Status", &serde_json::json!({})).ok()
+                })
+                .and_then(|v| {
+                    v.get("agents").and_then(|a| {
+                        a.as_array()
+                            .map(Vec::len)
+                            .or_else(|| a.as_object().map(serde_json::Map::len))
+                    })
+                })
+                .unwrap_or(0);
+            (Some(key), name, br, d, sess)
+        } else {
+            (None, None, None, None, 0)
+        };
+        Self {
+            repo_key,
+            repo_name,
+            branch,
+            daemon,
+            sessions,
+            newer: cached_newer_version(),
+            editors: detect_editors(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Home,
+    Editors,
+    Help,
+}
+
+#[derive(Clone, Debug)]
+struct LogLine {
+    ok: bool,
+    text: String,
+}
+
+struct TermGuard;
+
+impl TermGuard {
+    fn enter() -> Result<Self> {
+        terminal::enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen, ResetColor);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+struct App {
+    exe: PathBuf,
+    cwd: PathBuf,
+    help_text: String,
+    view: View,
+    selected: usize,
+    slash_selected: usize,
+    input: String,
+    logs: Vec<LogLine>,
+    snap: LiveSnap,
+    last_poll: Instant,
+    tick: usize,
+    quit: bool,
+    /// When set, temporarily leave alt-screen to run an interactive subprocess (e.g. update / watch).
+    pending_external: Option<ExternalAction>,
+}
+
+enum ExternalAction {
+    Update,
+    Watch(PathBuf),
+}
+
+impl App {
+    fn new(exe: PathBuf, cwd: PathBuf, help_text: String) -> Self {
+        let snap = LiveSnap::poll(&cwd);
+        Self {
+            exe,
+            cwd,
+            help_text,
+            view: View::Home,
+            selected: 0,
+            slash_selected: 0,
+            input: String::new(),
+            logs: vec![LogLine {
+                ok: true,
+                text: "Use ↑/↓ + Enter, or type / (/up, /watch, /setup, /editors, /update, /help)".into(),
+            }],
+            snap,
+            last_poll: Instant::now(),
+            tick: 0,
+            quit: false,
+            pending_external: None,
+        }
+    }
+
+    fn push_log(&mut self, ok: bool, text: impl Into<String>) {
+        self.logs.push(LogLine { ok, text: text.into() });
+        if self.logs.len() > 6 {
+            let drain = self.logs.len() - 6;
+            self.logs.drain(0..drain);
+        }
+    }
+
+    fn home_items(&self) -> Vec<(&'static str, String)> {
+        let (daemon_title, daemon_label) = if self.snap.daemon.is_some() {
+            (
+                "Stop Seamlock",
+                "Stop Seamlock coordination for this repo (/down)".into(),
+            )
+        } else {
+            (
+                "Start Seamlock",
+                "Start Seamlock coordination for this repo (/up)".into(),
+            )
+        };
+        let update_label = match &self.snap.newer {
+            Some(v) => format!("Upgrade Seamlock (v{CURRENT_VERSION} -> v{v})"),
+            None => "Check for updates / Upgrade Seamlock (/update)".into(),
+        };
+        vec![
+            (
+                "Setup all detected editors",
+                "Wire MCP + hooks across every detected client (/setup)".into(),
+            ),
+            (
+                "Choose editor to setup",
+                "Claude Code, OpenCode, Cursor, Antigravity, Codex, Windsurf, Gemini, VS Code (/editors)".into(),
+            ),
+            (daemon_title, daemon_label),
+            (
+                "Live Watch",
+                "Open Live Watch web dashboard for this repo (/watch)".into(),
+            ),
+            ("Updates", update_label),
+            ("CLI Reference", "View slash commands and full CLI flags (/help)".into()),
+        ]
+    }
+
+    fn current_list_len(&self) -> usize {
+        match self.view {
+            View::Home => self.home_items().len(),
+            View::Editors => self.snap.editors.len() + 1, // +1 for "All detected editors"
+            View::Help => 1,
+        }
+    }
+
+    fn run_setup_client(&mut self, client: setup::ClientTarget) {
+        match setup::run_setup(&setup::SetupOptions {
+            client,
+            model: None,
+            project_local: false,
+            install_hooks: true,
+            seamlock_exe: self.exe.clone(),
+        }) {
+            Ok(actions) => {
+                for a in actions {
+                    self.push_log(true, a);
+                }
+            }
+            Err(e) => self.push_log(false, format!("Setup failed: {e}")),
+        }
+        self.snap = LiveSnap::poll(&self.cwd);
+        self.last_poll = Instant::now();
+    }
+
+    fn toggle_daemon(&mut self) {
+        if self.snap.repo_name.is_none() {
+            self.push_log(false, "Not inside a git repository — cd into a repo first.");
+            return;
+        }
+        if self.snap.daemon.is_some() {
+            match ambient::stop_daemon(&self.cwd) {
+                Ok(_) => self.push_log(true, "Stopped Seamlock for this repository."),
+                Err(e) => self.push_log(false, format!("Stop failed: {e}")),
+            }
+        } else {
+            match ambient::start_daemon(&self.cwd, &self.exe) {
+                Ok(info) => self.push_log(
+                    true,
+                    format!("Seamlock started for this repo ({}, pid {}).", info.addr, info.pid),
+                ),
+                Err(e) => self.push_log(false, format!("Start failed: {e}")),
+            }
+        }
+        self.snap = LiveSnap::poll(&self.cwd);
+        self.last_poll = Instant::now();
+    }
+
+    fn execute_selected(&mut self) {
+        match self.view {
+            View::Home => match self.selected {
+                0 => self.run_setup_client(setup::ClientTarget::All),
+                1 => {
+                    self.view = View::Editors;
+                    self.selected = 0;
+                }
+                2 => self.toggle_daemon(),
+                3 => self.trigger_watch(),
+                4 => {
+                    self.pending_external = Some(ExternalAction::Update);
+                }
+                5 => {
+                    self.view = View::Help;
+                    self.selected = 0;
+                }
+                _ => {}
+            },
+            View::Editors => {
+                if self.selected == 0 {
+                    self.run_setup_client(setup::ClientTarget::All);
+                } else if let Some(ed) = self.snap.editors.get(self.selected - 1).cloned() {
+                    self.run_setup_client(ed.target);
+                }
+            }
+            View::Help => {
+                self.view = View::Home;
+                self.selected = 0;
+            }
+        }
+    }
+
+    fn trigger_watch(&mut self) {
+        let runs_dir = self.cwd.join(".seamlock/runs");
+        let target_dir = self
+            .snap
+            .repo_key
+            .as_deref()
+            .and_then(|k| ambient::daemon_dir(k).ok())
+            .or_else(|| runs_dir.exists().then_some(runs_dir));
+        if let Some(dir) = target_dir {
+            self.pending_external = Some(ExternalAction::Watch(dir));
+        } else {
+            self.push_log(
+                false,
+                "Not inside a git repository — cd into a repo and run `/up` or `/watch`.",
+            );
+        }
+    }
+
+    fn execute_command(&mut self, raw: &str) {
+        let cmd = raw.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        let cleaned = cmd.trim_start_matches('/');
+        let parts: Vec<&str> = cleaned.split_whitespace().collect();
+        match parts.first().copied().unwrap_or("") {
+            "q" | "quit" | "exit" => self.quit = true,
+            "home" | "back" => {
+                self.view = View::Home;
+                self.selected = 0;
+            }
+            "editors" => {
+                self.view = View::Editors;
+                self.selected = 0;
+            }
+            "setup" => {
+                if let Some(arg) = parts.get(1) {
+                    match arg.parse::<setup::ClientTarget>() {
+                        Ok(target) => self.run_setup_client(target),
+                        Err(e) => self.push_log(false, e.to_string()),
+                    }
+                } else {
+                    self.run_setup_client(setup::ClientTarget::All);
+                }
+            }
+            "up" | "start" => {
+                if self.snap.daemon.is_some() {
+                    self.push_log(true, "Ambient daemon is already running.");
+                } else {
+                    self.toggle_daemon();
+                }
+            }
+            "down" | "stop" => {
+                if self.snap.daemon.is_none() {
+                    self.push_log(true, "Ambient daemon is already stopped.");
+                } else {
+                    self.toggle_daemon();
+                }
+            }
+            "watch" => self.trigger_watch(),
+            "daemon" => match parts.get(1).copied() {
+                Some("start") => {
+                    if self.snap.daemon.is_some() {
+                        self.push_log(true, "Ambient daemon is already running.");
+                    } else {
+                        self.toggle_daemon();
+                    }
+                }
+                Some("stop") => {
+                    if self.snap.daemon.is_none() {
+                        self.push_log(true, "Ambient daemon is already stopped.");
+                    } else {
+                        self.toggle_daemon();
+                    }
+                }
+                Some("status") | None => {
+                    self.snap = LiveSnap::poll(&self.cwd);
+                    if let Some(d) = &self.snap.daemon {
+                        self.push_log(
+                            true,
+                            format!(
+                                "Daemon running at {} (pid {}, {} active session(s)).",
+                                d.addr, d.pid, self.snap.sessions
+                            ),
+                        );
+                    } else {
+                        self.push_log(true, "Ambient daemon is stopped. Run `/up` to launch.");
+                    }
+                }
+                Some(other) => self.push_log(
+                    false,
+                    format!("Unknown daemon subcommand `{other}` (start|stop|status)."),
+                ),
+            },
+            "status" | "refresh" => {
+                self.snap = LiveSnap::poll(&self.cwd);
+                self.last_poll = Instant::now();
+                self.push_log(true, "Refreshed live repository, daemon, and editor status.");
+            }
+            "update" | "upgrade" => {
+                self.pending_external = Some(ExternalAction::Update);
+            }
+            "help" => {
+                self.view = View::Help;
+                self.selected = 0;
+            }
+            other => {
+                self.push_log(
+                    false,
+                    format!("Unknown command `/{other}`. Try /up, /down, /watch, /setup, /editors, /status, /update, /help, /quit."),
+                );
+            }
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'd')) {
+            self.quit = true;
+            return;
+        }
+        let slash_matches = matching_slash_commands(&self.input);
+        let in_slash = self.input.starts_with('/') && !slash_matches.is_empty();
+        match key.code {
+            KeyCode::Up => {
+                if in_slash {
+                    let len = slash_matches.len();
+                    self.slash_selected = if self.slash_selected == 0 {
+                        len - 1
+                    } else {
+                        self.slash_selected - 1
+                    };
+                } else {
+                    let len = self.current_list_len();
+                    if len > 0 {
+                        self.selected = if self.selected == 0 { len - 1 } else { self.selected - 1 };
+                    }
+                }
+            }
+            KeyCode::Down => {
+                if in_slash {
+                    self.slash_selected = (self.slash_selected + 1) % slash_matches.len();
+                } else {
+                    let len = self.current_list_len();
+                    if len > 0 {
+                        self.selected = (self.selected + 1) % len;
+                    }
+                }
+            }
+            KeyCode::Tab => {
+                if in_slash {
+                    let idx = self.slash_selected.min(slash_matches.len() - 1);
+                    self.input = slash_matches[idx].0.to_owned();
+                    self.slash_selected = 0;
+                }
+            }
+            KeyCode::Esc => {
+                if !self.input.is_empty() {
+                    self.input.clear();
+                    self.slash_selected = 0;
+                } else if self.view != View::Home {
+                    self.view = View::Home;
+                    self.selected = 0;
+                }
+            }
+            KeyCode::Enter => {
+                if !self.input.trim().is_empty() {
+                    let cmd = if in_slash && !SLASH_COMMANDS.iter().any(|(c, _)| *c == self.input.trim()) {
+                        let idx = self.slash_selected.min(slash_matches.len() - 1);
+                        self.input.clear();
+                        self.slash_selected = 0;
+                        slash_matches[idx].0.to_owned()
+                    } else {
+                        self.slash_selected = 0;
+                        std::mem::take(&mut self.input)
+                    };
+                    self.execute_command(&cmd);
+                } else {
+                    self.execute_selected();
+                }
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+                self.slash_selected = 0;
+            }
+            KeyCode::Char(c) => {
+                if self.input.is_empty() {
+                    match c {
+                        'q' => {
+                            self.quit = true;
+                            return;
+                        }
+                        'j' => {
+                            let len = self.current_list_len();
+                            if len > 0 {
+                                self.selected = (self.selected + 1) % len;
+                            }
+                            return;
+                        }
+                        'k' => {
+                            let len = self.current_list_len();
+                            if len > 0 {
+                                self.selected = if self.selected == 0 { len - 1 } else { self.selected - 1 };
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                self.input.push(c);
+                self.slash_selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn render(&self) -> Result<()> {
+        let mut out = io::stdout();
+        let (cols, rows) = terminal::size().unwrap_or((100, 30));
+        // Scale dynamically with the full terminal width across macOS, Linux, and Windows.
+        let width = (cols as usize).saturating_sub(4).max(24);
+        let rule = "─".repeat(width);
+        let spin = SPINNER[self.tick % SPINNER.len()];
+
+        queue!(out, BeginSynchronizedUpdate, MoveTo(0, 0), Clear(ClearType::All))?;
+
+        // Header bar (seamlock.io cobalt + native high-contrast foreground)
+        queue!(
+            out,
+            SetForegroundColor(C_COBALT),
+            SetAttribute(Attribute::Bold),
+            crossterm::style::Print("  ▌┆▐ "),
+            SetForegroundColor(C_TEXT),
+            crossterm::style::Print("SEAMLOCK"),
+            SetAttribute(Attribute::Reset),
+            SetForegroundColor(C_MUTE),
+            crossterm::style::Print(format!("  v{CURRENT_VERSION}  ·  https://seamlock.io")),
+        )?;
+        if let Some(ref latest) = self.snap.newer {
+            queue!(
+                out,
+                SetForegroundColor(C_GREEN),
+                SetAttribute(Attribute::Bold),
+                crossterm::style::Print(format!("   ↑ v{latest} available (/update)")),
+                SetAttribute(Attribute::Reset),
+            )?;
+        }
+        queue!(out, crossterm::style::Print("\r\n"))?;
+
+        // Divider
+        queue!(
+            out,
+            SetForegroundColor(C_BORDER),
+            crossterm::style::Print(format!("  {rule}\r\n")),
+            ResetColor,
+        )?;
+
+        // Live status strip
+        let repo_str = match (&self.snap.repo_name, &self.snap.branch) {
+            (Some(r), Some(b)) => format!("{r} ({b})"),
+            (Some(r), None) => r.clone(),
+            _ => "not in a git repo".into(),
+        };
+        queue!(
+            out,
+            SetForegroundColor(C_MUTE),
+            crossterm::style::Print("  repo    "),
+            SetForegroundColor(C_TEXT),
+            crossterm::style::Print(format!("{repo_str}   ")),
+            SetForegroundColor(C_MUTE),
+            crossterm::style::Print("daemon  "),
+        )?;
+        if let Some(ref d) = self.snap.daemon {
+            queue!(
+                out,
+                SetForegroundColor(C_GREEN),
+                crossterm::style::Print(format!("{spin} running")),
+                SetForegroundColor(C_MUTE),
+                crossterm::style::Print(format!(" ({} · {} sessions)\r\n", d.addr, self.snap.sessions)),
+            )?;
+        } else {
+            queue!(
+                out,
+                SetForegroundColor(C_MUTE),
+                crossterm::style::Print("○ stopped\r\n"),
+            )?;
+        }
+
+        // Connected editors pill strip
+        queue!(out, SetForegroundColor(C_MUTE), crossterm::style::Print("  editors "),)?;
+        let mut shown = 0usize;
+        for ed in &self.snap.editors {
+            if !ed.detected && !ed.configured {
+                continue;
+            }
+            if shown > 0 {
+                queue!(out, SetForegroundColor(C_BORDER), crossterm::style::Print(" · "))?;
+            }
+            if ed.configured {
+                queue!(
+                    out,
+                    SetForegroundColor(C_GREEN),
+                    crossterm::style::Print(format!("✓ {}", ed.name)),
+                )?;
+            } else {
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    crossterm::style::Print(format!("○ {}", ed.name)),
+                )?;
+            }
+            shown += 1;
+        }
+        if shown == 0 {
+            queue!(
+                out,
+                SetForegroundColor(C_MUTE),
+                crossterm::style::Print("none detected yet (press Enter to configure)"),
+            )?;
+        }
+        queue!(
+            out,
+            ResetColor,
+            crossterm::style::Print("\r\n"),
+            SetForegroundColor(C_BORDER),
+            crossterm::style::Print(format!("  {rule}\r\n\r\n")),
+            ResetColor,
+        )?;
+
+        // Main interactive view
+        match self.view {
+            View::Home => {
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print("  ACTIONS  "),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("(↑/↓ move · Enter run · / for commands · q quit)\r\n\r\n"),
+                )?;
+                let list_focused = self.input.is_empty();
+                let desc_max = width.saturating_sub(34).max(12);
+                for (i, (title, desc)) in self.home_items().into_iter().enumerate() {
+                    let active = list_focused && i == self.selected;
+                    let d = fit_str(&desc, desc_max);
+                    if active {
+                        let pad = width.saturating_sub(32 + d.chars().count());
+                        queue!(
+                            out,
+                            crossterm::style::Print("  "),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            SetAttribute(Attribute::Bold),
+                            crossterm::style::Print(format!("❯ {title:<28}")),
+                            SetAttribute(Attribute::Reset),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_ON_DARK),
+                            crossterm::style::Print(format!("  {d}{}", " ".repeat(pad))),
+                            ResetColor,
+                            crossterm::style::Print("\r\n"),
+                        )?;
+                    } else {
+                        queue!(
+                            out,
+                            SetForegroundColor(C_TEXT),
+                            crossterm::style::Print(format!("    {title:<28}")),
+                            SetForegroundColor(C_MUTE),
+                            crossterm::style::Print(format!("  {d}\r\n")),
+                        )?;
+                    }
+                }
+            }
+            View::Editors => {
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print("  SETUP EDITORS  "),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("(↑/↓ select · Enter install MCP + hooks · press Esc to go back)\r\n\r\n"),
+                )?;
+                let detail_max = width.saturating_sub(27).max(12);
+                let render_row = |out: &mut io::Stdout,
+                                  active: bool,
+                                  badge: &str,
+                                  badge_c: Color,
+                                  name: &str,
+                                  detail: &str|
+                 -> Result<()> {
+                    let d = fit_str(detail, detail_max);
+                    if active {
+                        let pad = width.saturating_sub(25 + d.chars().count());
+                        queue!(
+                            out,
+                            crossterm::style::Print("  "),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            SetAttribute(Attribute::Bold),
+                            crossterm::style::Print("❯ "),
+                            SetForegroundColor(badge_c),
+                            crossterm::style::Print(format!("{badge} ")),
+                            SetForegroundColor(C_ON_DARK),
+                            crossterm::style::Print(format!("{name:<20}")),
+                            SetAttribute(Attribute::Reset),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            crossterm::style::Print(format!(" {d}{}", " ".repeat(pad))),
+                            ResetColor,
+                            crossterm::style::Print("\r\n"),
+                        )?;
+                    } else {
+                        queue!(
+                            out,
+                            crossterm::style::Print("    "),
+                            SetForegroundColor(badge_c),
+                            crossterm::style::Print(format!("{badge} ")),
+                            SetForegroundColor(C_TEXT),
+                            crossterm::style::Print(format!("{name:<20}")),
+                            SetForegroundColor(C_MUTE),
+                            crossterm::style::Print(format!(" {d}\r\n")),
+                        )?;
+                    }
+                    Ok(())
+                };
+                let list_focused = self.input.is_empty();
+                render_row(
+                    &mut out,
+                    list_focused && self.selected == 0,
+                    "★",
+                    C_COBALT,
+                    "All detected",
+                    "Configure every installed editor on this machine at once",
+                )?;
+                for (idx, ed) in self.snap.editors.iter().enumerate() {
+                    let (badge, col) = if ed.configured {
+                        ("✓", C_GREEN)
+                    } else if ed.detected {
+                        ("○", C_COBALT)
+                    } else {
+                        ("·", C_MUTE)
+                    };
+                    render_row(
+                        &mut out,
+                        list_focused && self.selected == idx + 1,
+                        badge,
+                        col,
+                        ed.name,
+                        ed.detail,
+                    )?;
+                }
+            }
+            View::Help => {
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print("  SLASH COMMANDS & CLI REFERENCE  "),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("(press Esc or Enter to go back)\r\n\r\n"),
+                    SetForegroundColor(C_TEXT),
+                    crossterm::style::Print("    /up               Start Seamlock for this repo\r\n"),
+                    crossterm::style::Print("    /down             Stop Seamlock for this repo\r\n"),
+                    crossterm::style::Print("    /watch            Open Live Watch web dashboard for this repo\r\n"),
+                    crossterm::style::Print(
+                        "    /setup [editor]   Configure MCP + ambient hooks (claude|opencode|cursor|antigravity|codex|windsurf|gemini|vscode)\r\n"
+                    ),
+                    crossterm::style::Print("    /editors          Open interactive 8-editor setup picker\r\n"),
+                    crossterm::style::Print("    /status           Refresh live status now\r\n"),
+                    crossterm::style::Print("    /update           Check for updates and upgrade Seamlock\r\n"),
+                    crossterm::style::Print("    /quit             Exit Seamlock hub\r\n\r\n"),
+                )?;
+                let max_help = rows.saturating_sub(22) as usize;
+                for line in self.help_text.lines().take(max_help.max(4)) {
+                    queue!(
+                        out,
+                        SetForegroundColor(C_MUTE),
+                        crossterm::style::Print(format!("    {line}\r\n")),
+                    )?;
+                }
+            }
+        }
+
+        // Recent activity log (scales up on taller terminals)
+        let log_cap = if rows >= 34 {
+            6
+        } else if rows >= 26 {
+            4
+        } else {
+            2
+        };
+        queue!(
+            out,
+            crossterm::style::Print("\r\n"),
+            SetForegroundColor(C_BORDER),
+            crossterm::style::Print(format!("  {rule}\r\n")),
+        )?;
+        for log in self.logs.iter().rev().take(log_cap).rev() {
+            let (mark, col) = if log.ok { ("✓", C_GREEN) } else { ("✗", C_RED) };
+            let txt = fit_str(&log.text, width.saturating_sub(4));
+            queue!(
+                out,
+                SetForegroundColor(col),
+                crossterm::style::Print(format!("  {mark} ")),
+                SetForegroundColor(C_MUTE),
+                crossterm::style::Print(format!("{txt}\r\n")),
+            )?;
+        }
+
+        // Claude Code-style interactive command prompt bar at bottom
+        queue!(
+            out,
+            SetForegroundColor(C_BORDER),
+            crossterm::style::Print(format!("  {rule}\r\n")),
+            SetForegroundColor(C_COBALT),
+            SetAttribute(Attribute::Bold),
+            crossterm::style::Print("  ❯ "),
+            SetAttribute(Attribute::Reset),
+        )?;
+        if self.input.is_empty() {
+            let hint = fit_str(
+                "Type / for commands (/up, /down, /watch, /setup, /editors, /update, /help) — or ↑/↓ + Enter",
+                width.saturating_sub(4),
+            );
+            queue!(out, SetForegroundColor(C_MUTE), crossterm::style::Print(hint))?;
+        } else {
+            queue!(
+                out,
+                SetForegroundColor(C_TEXT),
+                crossterm::style::Print(&self.input),
+                SetForegroundColor(C_COBALT),
+                crossterm::style::Print("▏"),
+            )?;
+        }
+        queue!(out, crossterm::style::Print("\r\n"))?;
+
+        // Live `/` slash-command recommendations dropdown (Claude Code style)
+        if self.input.starts_with('/') {
+            let matches = matching_slash_commands(&self.input);
+            if matches.is_empty() {
+                queue!(
+                    out,
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print(
+                        "    No matching slash command (try /up, /down, /watch, /setup, /editors, /update, /help — press Esc to go back)\r\n"
+                    ),
+                )?;
+            } else {
+                let active_idx = self.slash_selected.min(matches.len() - 1);
+                let desc_w = width.saturating_sub(26).max(10);
+                for (i, (cmd, desc)) in matches.into_iter().enumerate() {
+                    let d = fit_str(desc, desc_w);
+                    if i == active_idx {
+                        let pad = width.saturating_sub(24 + d.chars().count());
+                        queue!(
+                            out,
+                            crossterm::style::Print("  "),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            SetAttribute(Attribute::Bold),
+                            crossterm::style::Print(format!("❯ {cmd:<20}")),
+                            SetAttribute(Attribute::Reset),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_ON_DARK),
+                            crossterm::style::Print(format!("  {d}{}", " ".repeat(pad))),
+                            ResetColor,
+                            crossterm::style::Print("\r\n"),
+                        )?;
+                    } else {
+                        queue!(
+                            out,
+                            SetForegroundColor(C_COBALT),
+                            crossterm::style::Print(format!("    {cmd:<20}")),
+                            SetForegroundColor(C_MUTE),
+                            crossterm::style::Print(format!("  {d}\r\n")),
+                        )?;
+                    }
+                }
+                queue!(
+                    out,
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("    ↑/↓ select · Tab autocomplete · Enter run · press Esc to go back\r\n"),
+                )?;
+            }
+        }
+        queue!(out, ResetColor, EndSynchronizedUpdate)?;
+        out.flush()?;
+        Ok(())
+    }
+}
+
+/// Interactive Claude Code-style Seamlock TUI launcher invoked when running bare `seamlock` in a TTY.
+pub fn run_hub(help_text: &str) -> Result<()> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut app = App::new(exe, cwd, help_text.to_owned());
+
+    loop {
+        let _guard = TermGuard::enter()?;
+        while !app.quit && app.pending_external.is_none() {
+            if app.last_poll.elapsed() >= Duration::from_millis(STATUS_POLL_MS) {
+                app.snap = LiveSnap::poll(&app.cwd);
+                app.last_poll = Instant::now();
+            }
+            app.render()?;
+            if event::poll(Duration::from_millis(TICK_MS))? {
+                match event::read()? {
+                    Event::Key(k) => app.handle_key(k),
+                    Event::Resize(_, _) => {
+                        // Immediate redraw at the new terminal dimensions (macOS, Linux SIGWINCH, Windows Console).
+                        app.render()?;
+                    }
+                    _ => {}
+                }
+            }
+            app.tick = app.tick.wrapping_add(1);
+        }
+        drop(_guard);
+
+        let Some(ext) = app.pending_external.take() else {
+            break;
+        };
+        match ext {
+            ExternalAction::Update => {
+                if let Err(e) = run_update(false) {
+                    app.push_log(false, format!("Update failed: {e}"));
+                } else {
+                    app.push_log(true, "Checked/updated Seamlock.");
+                }
+                println!("\nPress Enter to return to Seamlock...");
+                let mut tmp = String::new();
+                let _ = io::stdin().read_line(&mut tmp);
+            }
+            ExternalAction::Watch(dir) => {
+                println!(
+                    "Launching Seamlock Live Watch for {} (press Ctrl+C to return)...",
+                    dir.display()
+                );
+                let _ = Command::new(&app.exe).args(["watch", "--web"]).arg(&dir).status();
+                println!("\nPress Enter to return to Seamlock...");
+                let mut tmp = String::new();
+                let _ = io::stdin().read_line(&mut tmp);
+            }
+        }
+        app.snap = LiveSnap::poll(&app.cwd);
+        app.last_poll = Instant::now();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_and_install_method_detection_work() {
+        assert!(is_newer_version("0.4.0", "0.4.1"));
+        assert!(is_newer_version("0.4.0", "v0.5.0"));
+        assert!(is_newer_version("0.4.9", "1.0.0"));
+        assert!(!is_newer_version("0.4.0", "0.4.0"));
+        assert!(!is_newer_version("0.4.1", "0.4.0"));
+
+        assert_eq!(
+            detect_install_method(Path::new("/usr/local/lib/node_modules/seamlock/bin/seamlock")),
+            InstallMethod::Npm
+        );
+        assert_eq!(
+            detect_install_method(Path::new("/opt/homebrew/Cellar/seamlock/0.4.0/bin/seamlock")),
+            InstallMethod::Homebrew
+        );
+        assert_eq!(
+            detect_install_method(Path::new("/home/dev/.cargo/bin/seamlock")),
+            InstallMethod::Cargo
+        );
+        assert_eq!(
+            detect_install_method(Path::new("/usr/local/bin/seamlock")),
+            InstallMethod::Standalone
+        );
+    }
+}

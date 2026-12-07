@@ -150,10 +150,28 @@ fn handle(s: TcpStream, latest: &Mutex<String>) {
     }
 }
 
-/// Serve the live view of `dir` (a run, or a parent to follow) on `port`.
+/// Bind `127.0.0.1:port`, falling back to nearby ports (and finally an OS-assigned port) if busy.
+fn bind_port(port: u16) -> std::io::Result<TcpListener> {
+    if port == 0 {
+        return TcpListener::bind(("127.0.0.1", 0));
+    }
+    let mut last_err = None;
+    for candidate in port..=port.saturating_add(50) {
+        match TcpListener::bind(("127.0.0.1", candidate)) {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0)).map_err(|_| last_err.unwrap())
+}
+
+/// Serve the live view of `dir` (a run, or a parent to follow) on `port` (or next free port).
 pub fn serve(dir: &Path, port: u16, interval: Duration) -> Result<()> {
     let follow = !dir.join("events.jsonl").exists();
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = bind_port(port)?;
     let addr = listener.local_addr()?;
     eprintln!("seamlock watch: live view at http://{addr}  (Ctrl+C to stop)");
     let latest = Arc::new(Mutex::new(String::from("{}")));

@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.8] - 2026-12-08
+- **Auto-Free-Port Fallback for Live Watch (`web.rs`):** `seamlock watch --web` and `/watch` now automatically pick the next available local port if `127.0.0.1:4747` is already in use instead of failing with `Address already in use`.
+
 ## [0.4.7] - 2026-12-08
 - **Interactive Claude Code-style TUI (`hub.rs` + `crossterm`):** running bare `seamlock` in a TTY opens a full-width, flicker-free live TUI styled in the `seamlock.io` palette with adaptive light/dark terminal contrast, dynamic resize across macOS/Linux/Windows, animated status refresh (80 ms ticks), arrow-key navigation, an interactive 8-editor setup picker (`Claude Code`, `OpenCode`, `Cursor`, `Antigravity`, `Codex`, `Windsurf`, `Gemini CLI`, `VS Code / Copilot`), and a live `/` slash-command autocomplete dropdown (`/up`, `/down`, `/watch`, `/setup [editor]`, `/editors`, `/status`, `/update`, `/help`, `/quit`). Non-TTY/piped invocations print standard `--help`.
 - **Non-Blocking 24-Hour Update Notifier & `seamlock update`:** checks GitHub Releases in a background thread once every 24 hours (`~/.seamlock/update-check.json`, skipped on `hook`, `mcp`, non-TTY, `CI`, or `SEAMLOCK_NO_UPDATE_CHECK=1`), prints a 1-line `stderr` banner when a newer release exists, and adds `seamlock update` (`--check`) with automatic npm / Homebrew / Cargo / standalone installer detection.

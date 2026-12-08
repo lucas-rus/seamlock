@@ -232,15 +232,18 @@ pub fn write_opencode_json(path: &Path, exe: &str, model: Option<&str>) -> Resul
 fn setup_claude(exe: &str, model: Option<&str>, project_local: bool) -> Result<String> {
     let mcp_args = build_mcp_args("claude", model);
     if has_bin("claude") {
+        let scope = if project_local { "project" } else { "user" };
+        // Remove any existing `seamlock` entry in this scope so `claude mcp add`
+        // updates stale paths cleanly instead of refusing to overwrite.
+        let _ = Command::new("claude")
+            .args(["mcp", "remove", "--scope", scope, "seamlock"])
+            .output();
         let mut cmd = Command::new("claude");
-        cmd.args(["mcp", "add", "--scope"]);
-        cmd.arg(if project_local { "project" } else { "user" });
-        cmd.args(["seamlock", "--", exe]);
+        cmd.args(["mcp", "add", "--scope", scope, "seamlock", "--", exe]);
         cmd.args(&mcp_args);
         if let Ok(out) = cmd.output()
             && out.status.success()
         {
-            let scope = if project_local { "project" } else { "user" };
             return Ok(format!(
                 "Claude Code ({scope}): registered `seamlock` via `claude mcp add`"
             ));

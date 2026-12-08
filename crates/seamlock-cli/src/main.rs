@@ -336,6 +336,9 @@ enum Command {
         #[arg(long)]
         auto: bool,
     },
+    /// Compact status badge for editor status bars (e.g. Claude Code statusLine).
+    #[command(hide = true)]
+    Statusline,
 }
 
 #[derive(Subcommand)]
@@ -410,7 +413,10 @@ fn main() -> Result<()> {
         println!();
         return Ok(());
     };
-    if !matches!(cmd, Command::Hook { .. } | Command::Mcp { .. } | Command::Update { .. }) {
+    if !matches!(
+        cmd,
+        Command::Hook { .. } | Command::Mcp { .. } | Command::Update { .. } | Command::Statusline
+    ) {
         seamlock_cli::hub::maybe_print_update_notice();
     }
     match cmd {
@@ -838,6 +844,12 @@ fn main() -> Result<()> {
             let addr = addr.unwrap_or_default();
             let agent = agent.unwrap_or_else(|| "agent".into());
             std::process::exit(live::hook_client(&addr, &agent, &event));
+        }
+        Command::Statusline => {
+            let line = seamlock_cli::ambient::render_statusline();
+            if !line.is_empty() {
+                println!("{line}");
+            }
         }
     }
     Ok(())

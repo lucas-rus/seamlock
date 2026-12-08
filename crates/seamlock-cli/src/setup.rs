@@ -284,6 +284,25 @@ pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
     upsert(hooks, "PreToolUse", "Edit|Write|MultiEdit|NotebookEdit", 10);
     upsert(hooks, "PostToolUse", "*", 30);
 
+    // Install Seamlock's live statusline indicator unless the user already has a custom one.
+    let replace_statusline = match root.get("statusLine") {
+        None => true,
+        Some(existing) => {
+            let s = existing.to_string();
+            s.contains("seamlock") && s.contains("statusline") && !s.contains("seamlock-team")
+        }
+    };
+    if replace_statusline {
+        root.insert(
+            "statusLine".into(),
+            json!({
+                "type": "command",
+                "command": format!("\"{exe}\" statusline"),
+                "refreshInterval": 2
+            }),
+        );
+    }
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -291,7 +310,7 @@ pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
     }
     std::fs::write(path, serde_json::to_string_pretty(&Value::Object(root))? + "\n")?;
     Ok(format!(
-        "Claude Code: installed ambient SessionStart + UserPromptSubmit + PreToolUse + PostToolUse hooks in {}",
+        "Claude Code: installed ambient hooks + statusLine indicator in {}",
         path.display()
     ))
 }

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.4.12"
+version = "0.4.13"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -15,9 +15,9 @@ categories = ["development-tools", "command-line-utilities"]
 authors = ["Lucas-Michael Rus-Gheorghiu"]
 
 [workspace.dependencies]
-seamlock-core = { path = "crates/seamlock-core", version = "0.4.12" }
-seamlock-lang = { path = "crates/seamlock-lang", version = "0.4.12" }
-seamlock-git = { path = "crates/seamlock-git", version = "0.4.12" }
+seamlock-core = { path = "crates/seamlock-core", version = "0.4.13" }
+seamlock-lang = { path = "crates/seamlock-lang", version = "0.4.13" }
+seamlock-git = { path = "crates/seamlock-git", version = "0.4.13" }
 
 tree-sitter = "0.27"
 tree-sitter-python = "0.25"

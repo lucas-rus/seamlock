@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.13] - 2026-12-08
+- **Live Editor Status Indicator (`seamlock statusline` + Claude Code `statusLine`):** added `seamlock statusline` showing a compact live badge (`┃¦┃ seamlock ● on · N sessions` / `┃¦┃ seamlock ○ off`) and wired it automatically into Claude Code's `statusLine` (2s refresh) during `/setup claude` without overwriting custom user statuslines.
+
 ## [0.4.12] - 2026-12-08
 - **Claude Code Hook Format & Instant `SessionStart` Presence (`setup.rs`, `live.rs`, `watch.rs`, `ambient.rs`):** fixed Claude Code ambient hooks to pass the full command string (`"<seamlock>" hook --auto --event <Event>`) instead of an unsupported `"args"` array, added `SessionStart` hook registration so opening Claude Code immediately appears in Live Watch (`session_join`), and added a 5-second daemon `heartbeat` so idle ambient daemons always show as live instead of `stopped?`.
 

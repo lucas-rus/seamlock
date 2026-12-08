@@ -379,3 +379,52 @@ pub fn auto_hook_client(event: &str, explicit_agent: Option<&str>) -> i32 {
     }
     resp.get("exit_code").and_then(Value::as_i64).unwrap_or(0) as i32
 }
+
+/// Compact 1-line status indicator for editor status bars (e.g. Claude Code `statusLine`).
+///
+/// Reads optional JSON from stdin when piped (`workspace.current_dir` / `cwd`),
+/// checks whether the repo's Seamlock ambient daemon is live, and prints a
+/// colored badge (`┃¦┃ seamlock ● on` or `┃¦┃ seamlock ○ off`).
+pub fn render_statusline() -> String {
+    let mut input = Value::Null;
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).is_ok() && !raw.trim().is_empty() {
+            input = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        }
+    }
+    let cwd = input
+        .pointer("/workspace/current_dir")
+        .or_else(|| input.get("cwd"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let Some(cwd) = cwd else {
+        return String::new();
+    };
+    let Some((repo_key, _, _)) = repo_identity(&cwd) else {
+        return String::new();
+    };
+    if let Some(info) = read_live_daemon(&repo_key) {
+        let sessions = live::daemon_request(&info.addr, "status", "Status", &json!({}))
+            .ok()
+            .and_then(|v| {
+                v.get("agents").and_then(|a| {
+                    a.as_array()
+                        .map(Vec::len)
+                        .or_else(|| a.as_object().map(serde_json::Map::len))
+                })
+            })
+            .unwrap_or(0);
+        if sessions > 0 {
+            let noun = if sessions == 1 { "session" } else { "sessions" };
+            format!(
+                "\x1b[38;2;47;75;255m┃¦┃\x1b[0m \x1b[1mseamlock\x1b[0m \x1b[38;2;55;214;122m● on\x1b[0m \x1b[38;2;108;117;142m· {sessions} {noun}\x1b[0m"
+            )
+        } else {
+            "\x1b[38;2;47;75;255m┃¦┃\x1b[0m \x1b[1mseamlock\x1b[0m \x1b[38;2;55;214;122m● on\x1b[0m".to_owned()
+        }
+    } else {
+        "\x1b[38;2;108;117;142m┃¦┃ seamlock ○ off\x1b[0m".to_owned()
+    }
+}

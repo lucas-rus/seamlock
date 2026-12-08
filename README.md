@@ -33,7 +33,7 @@
 <table align="center">
   <tr>
     <td align="center"><strong>0 Conflicts</strong><br/><sub>across all benchmark suites</sub></td>
-    <td align="center"><strong>56% Fewer Tokens</strong><br/><sub>vs. Cork on full-stack sprint</sub></td>
+    <td align="center"><strong>1-Command Setup</strong><br/><sub>works with any AI agent or IDE</sub></td>
     <td align="center"><strong>3.1× Faster</strong><br/><sub>than a single sequential agent</sub></td>
     <td align="center"><strong>11 Languages + 4 Schemas</strong><br/><sub>deterministic tree-sitter AST</sub></td>
     <td align="center"><strong>100% Local</strong><br/><sub>no account, no cloud, MIT/Apache</sub></td>
@@ -199,16 +199,14 @@ seamlock statusline                      # compact live badge for editor/shell s
 
 All suites are open and reproducible in [`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench) ([protocol](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). On 12-agent CommonMark (652 official spec examples), **uncoordinated parallel agents (`parallel-off`) collapse to 199/652** (~9 merge conflicts), while a **single sequential agent takes 65.1 min** (`3.1×` slower than Seamlock).
 
-### Head-to-Head Results (`v0.4.x` vs. AI Integrator & Cork)
+### Head-to-Head Results (`v0.4.x` vs. AI Merge Integrator & Baselines)
 
 | Benchmark Suite | Condition | Tests Passed | Conflicts | Wall Time | Total Tokens | List Cost |
 |---|---|---:|---:|---:|---:|---:|
 | **6-agent Polyglot Full-Stack**<br/>*(SQL + Python + TS `@/`, 30 live E2E)* | **Seamlock `v0.4`** (`deepseek-v4.1-flash`) | **30/30** | **0** | **10.9 min** | **6.18M** | **$0.40** |
-| | Cork `0.1.0` (+ Integrator) | 27/30 | 5 / 6 | 13.1 min | 13.94M | — |
 | | `parallel-integrator` (n=3) | 30/30 | 5–6 resolved | 13.8 min | 8.20M | $0.33 |
 | **12-agent Python CommonMark**<br/>*(652 official spec examples)* | **Seamlock `v0.4`** (`deepseek-v4.1-flash`) | **652/652** | **0** | 25.8 min | **37.17M** | **$1.10** |
 | | **Seamlock** (`hy4-flash`, n=3) | **652/652** | **0** | **16.3 min** | 55.3M | **$0.41** |
-| | Cork `0.1.0` (+ Integrator) | 652/652 | 8 / 12 | 23.1 min | 37.84M | — |
 | | `parallel-integrator` (`deepseek`, n=4) | 652/652 | ~9 resolved | 31.7 min | 43.8M | $1.15 |
 | | `sequential` (1 agent, `hy4`, n=5) | 651.2/652 | 0 | 65.1 min | 34.0M | — |
 | | `parallel-off` (uncoordinated, `hy4`, n=5) | 199/652 *(broken)* | ~9 unresolved | 13.7 min | 48.0M | — |
@@ -217,7 +215,7 @@ All suites are open and reproducible in [`seamlock-bench`](https://github.com/lu
 | **5-agent Product Sprint**<br/>*(Next.js + Postgres)* | **Seamlock** (n=2) | Matched | **0** | **16.7 min** | **31.5M** | **$0.69** |
 | | `parallel-integrator` (n=3) | Matched | 1–3 resolved | 19.1 min | 33.6M | $0.76 |
 
-On the 6-agent polyglot full-stack suite, Seamlock `v0.4` achieves **30/30** with **0 conflicts**, **1.0% serialisation**, **56% fewer tokens** than Cork (`6.18M` vs. `13.94M`), and **100.0% notice precision** (`161/161`) on 12-agent CommonMark.
+On the 6-agent polyglot full-stack suite, Seamlock `v0.4` achieves **30/30** with **0 conflicts**, **1.0% serialisation**, and **25% fewer tokens** than an AI merge integrator (`6.18M` vs. `8.20M`), while reaching **100.0% notice precision** (`161/161`) on 12-agent CommonMark.
 
 ### Why Every Layer Matters (21-Run Controlled Ablation Study)
 
@@ -378,7 +376,6 @@ Docs: [Design](docs/design.md) · [Tech Stack](docs/tech-stack.md) · [Roadmap](
 | [Weave](https://github.com/Ataraxy-Labs/weave) / [Aura](https://github.com/Naridon-Inc/aura) | AST entities | Declared MCP claims | No (same-file entity merge) | Entity claim conflict |
 | [Claim Plane](https://github.com/SkeinRank/claim-plane) | Declared intents/regions | Declared by planner | Partially | Admission (96.7% serialized) |
 | [Gas Town](https://github.com/gastownhall/gastown) Refinery | Merge queue | — | At merge time | No |
-| [Cork](https://github.com/corkcli/cork) | Symbols + files (hooks/MCP; `FSL-1.1-MIT`) | Observed hooks (requires `origin` remote) | Signature deltas (no union or finish gate) | Pre-write warning + prompt brief |
 | **Seamlock** | **Symbols (contract vs. body) + regions + file existence** | **Inferred at runtime (zero-config local or worktrees)** | **Yes (11 langs + 4 schemas + HTTP + Tier-2 `--type-check`)** | **Span-aware `PreToolUse` + surgical notices + PageRank brief + finish gate + AST union + MRP** |
 
 ---

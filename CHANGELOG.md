@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.11] - 2026-12-08
+- **Registry-Verified Update Checks (`hub.rs` + `release.yml`):** `seamlock` now checks the exact registry that installed it (npm `latest` + `HEAD`-verifying both the meta-package and platform-binary tarballs; crates.io for Cargo; GitHub Releases for Homebrew/standalone) so users are only notified of an update once it is actually downloadable, and `publish-npm` waits for platform packages before publishing the top-level `seamlock` package.
+
 ## [0.4.10] - 2026-12-08
 - **Seamless Auto-Restart After `/update` (`hub.rs`):** running `/update` from inside the interactive TUI now automatically re-execs into the newly installed `seamlock` binary instead of returning to the old in-memory process.
 

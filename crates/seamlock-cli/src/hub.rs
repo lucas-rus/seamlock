@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UPDATE_CHECK_TTL_SECS: u64 = 24 * 60 * 60;
 const RELEASES_API: &str = "https://api.github.com/repos/lucas-rus/seamlock/releases/latest";
+const NPM_LATEST_API: &str = "https://registry.npmjs.org/seamlock/latest";
+const CRATES_API: &str = "https://crates.io/api/v1/crates/seamlock-cli";
 const TICK_MS: u64 = 80;
 const STATUS_POLL_MS: u64 = 2000;
 
@@ -159,27 +161,78 @@ fn write_update_cache(latest: &str) {
     }
 }
 
-/// Query GitHub Releases for the latest version tag (2s timeout, zero extra crates).
-pub fn fetch_latest_version() -> Option<String> {
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "2",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: seamlock-cli",
-            RELEASES_API,
-        ])
-        .output()
-        .ok()?;
+fn curl_json(url: &str, accept: Option<&str>) -> Option<serde_json::Value> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "3", "-H", "User-Agent: seamlock-cli"]);
+    if let Some(a) = accept {
+        cmd.args(["-H", a]);
+    }
+    let out = cmd.arg(url).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let tag = val.get("tag_name").and_then(|v| v.as_str())?;
-    let clean = tag.trim_start_matches('v').to_owned();
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn url_head_ok(url: &str) -> bool {
+    Command::new("curl")
+        .args(["-fsSI", "--max-time", "3", "-H", "User-Agent: seamlock-cli", url])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn npm_platform_pkg() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("seamlock-darwin-arm64"),
+        ("macos", "x86_64") => Some("seamlock-darwin-x64"),
+        ("linux", "aarch64") => Some("seamlock-linux-arm64"),
+        ("linux", "x86_64") => Some("seamlock-linux-x64"),
+        ("windows", "x86_64") => Some("seamlock-windows-x64"),
+        _ => None,
+    }
+}
+
+/// Query the package registry that matches how `seamlock` is installed, and only
+/// advertise a newer version once its downloadable artifact is actually live.
+pub fn fetch_latest_version() -> Option<String> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
+    let clean = match detect_install_method(&exe) {
+        InstallMethod::Npm => {
+            let val = curl_json(NPM_LATEST_API, None)?;
+            let ver = val.get("version").and_then(|v| v.as_str())?.trim_start_matches('v');
+            if is_newer_version(CURRENT_VERSION, ver) {
+                let tarball = val
+                    .get("dist")
+                    .and_then(|d| d.get("tarball"))
+                    .and_then(|t| t.as_str())?;
+                if !url_head_ok(tarball) {
+                    return None;
+                }
+                if let Some(plat) = npm_platform_pkg() {
+                    let plat_url = format!("https://registry.npmjs.org/{plat}/-/{plat}-{ver}.tgz");
+                    if !url_head_ok(&plat_url) {
+                        return None;
+                    }
+                }
+            }
+            ver.to_owned()
+        }
+        InstallMethod::Cargo => {
+            let val = curl_json(CRATES_API, None)?;
+            val.get("crate")
+                .and_then(|c| c.get("max_stable_version"))
+                .and_then(|v| v.as_str())?
+                .trim_start_matches('v')
+                .to_owned()
+        }
+        InstallMethod::Homebrew | InstallMethod::Standalone => {
+            let val = curl_json(RELEASES_API, Some("Accept: application/vnd.github+json"))?;
+            val.get("tag_name")
+                .and_then(|v| v.as_str())?
+                .trim_start_matches('v')
+                .to_owned()
+        }
+    };
     write_update_cache(&clean);
     Some(clean)
 }
@@ -258,7 +311,8 @@ fn run_update_inner(check_only: bool) -> Result<bool> {
             return Ok(false);
         }
         None => {
-            println!("Could not reach GitHub Releases; attempting package-manager upgrade anyway.");
+            println!("No downloadable update available right now (current: v{CURRENT_VERSION}).");
+            return Ok(false);
         }
     }
     if check_only {

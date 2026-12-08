@@ -46,6 +46,19 @@ const C_ROW_BG: Color = Color::Rgb { r: 22, g: 29, b: 54 }; // #161d36 active se
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
+    (
+        "/repos",
+        "Scan for git repos on this machine, pick one, and launch an agent",
+    ),
+    ("/open", "Choose an agent or editor to launch in the current repo"),
+    ("/open claude", "Start Seamlock and launch Claude Code in this repo"),
+    ("/open opencode", "Start Seamlock and launch OpenCode in this repo"),
+    ("/open cursor", "Start Seamlock and open Cursor in this repo"),
+    ("/open antigravity", "Start Seamlock and open Antigravity in this repo"),
+    ("/open codex", "Start Seamlock and launch Codex CLI in this repo"),
+    ("/open windsurf", "Start Seamlock and open Windsurf in this repo"),
+    ("/open gemini", "Start Seamlock and launch Gemini CLI in this repo"),
+    ("/open vscode", "Start Seamlock and open VS Code in this repo"),
     ("/up", "Start Seamlock for this repo"),
     ("/down", "Stop Seamlock for this repo"),
     ("/watch", "Watch live agent coordination inside this terminal"),
@@ -443,7 +456,8 @@ fn detect_editors() -> Vec<EditorInfo> {
             name: "Antigravity",
             target: setup::ClientTarget::Antigravity,
             detected: p(&[".gemini", "antigravity"]).is_dir() || p(&[".gemini", "config"]).is_dir(),
-            configured: file_contains(&p(&[".gemini", "config", "mcp_config.json"]), "seamlock"),
+            configured: file_contains(&p(&[".gemini", "antigravity", "mcp_config.json"]), "seamlock")
+                || file_contains(&p(&[".gemini", "config", "mcp_config.json"]), "seamlock"),
             detail: "MCP server (16 symbol, brief, blast-radius & merge tools)",
         },
         EditorInfo {
@@ -530,9 +544,249 @@ impl LiveSnap {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RepoEntry {
+    name: String,
+    path: PathBuf,
+    display_path: String,
+    branch: Option<String>,
+    running: bool,
+}
+
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn shorten_home(path: &Path) -> String {
+    if let Some(home) = user_home()
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
+}
+
+fn git_branch(root: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if let Some(r) = trimmed.strip_prefix("ref: refs/heads/") {
+        Some(r.to_owned())
+    } else if !trimmed.is_empty() {
+        Some(trimmed.chars().take(7).collect())
+    } else {
+        None
+    }
+}
+
+fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
+    use std::collections::BTreeSet;
+    let mut seen = BTreeSet::<PathBuf>::new();
+    let mut roots = Vec::<PathBuf>::new();
+
+    let mut push_repo = |p: PathBuf| {
+        if !p.join(".git").exists() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        if seen.insert(canon.clone()) {
+            roots.push(canon);
+        }
+    };
+
+    // 1. Current repo (if cwd is inside one)
+    if let Some((_, root, _)) = ambient::repo_identity(cwd) {
+        push_repo(root);
+    }
+
+    // 2. Previously seen repos from ~/.seamlock/daemons/*/daemon.json
+    if let Ok(home) = ambient::seamlock_home()
+        && let Ok(entries) = std::fs::read_dir(home.join("daemons"))
+    {
+        for entry in entries.flatten() {
+            let dj = entry.path().join("daemon.json");
+            if let Ok(raw) = std::fs::read_to_string(dj)
+                && let Ok(info) = serde_json::from_str::<ambient::DaemonInfo>(&raw)
+            {
+                let p = PathBuf::from(&info.repo_root);
+                if p.is_dir() {
+                    push_repo(p);
+                }
+            }
+        }
+    }
+
+    // 3. Scan a directory up to `depth` levels deep for `.git` repos (fast, bounded).
+    fn walk_for_repos(dir: &Path, depth: usize, out: &mut impl FnMut(PathBuf), budget: &mut usize) {
+        if *budget == 0 || depth == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            if *budget == 0 {
+                return;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.')
+                || matches!(
+                    name,
+                    "node_modules" | "target" | "vendor" | "dist" | "build" | "Library" | "Applications" | ".Trash"
+                )
+            {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            *budget = budget.saturating_sub(1);
+            if path.join(".git").exists() {
+                out(path);
+            } else if depth > 1 {
+                walk_for_repos(&path, depth - 1, out, budget);
+            }
+        }
+    }
+
+    let mut budget = 250usize;
+    walk_for_repos(cwd, 2, &mut push_repo, &mut budget);
+
+    if let Some(home) = user_home() {
+        for sub in [
+            "Projects",
+            "projects",
+            "dev",
+            "Dev",
+            "code",
+            "Code",
+            "src",
+            "workspace",
+            "Workspace",
+            "repos",
+            "BSc",
+            "Desktop",
+            "Documents",
+        ] {
+            let cand = home.join(sub);
+            if cand.is_dir() {
+                walk_for_repos(&cand, 2, &mut push_repo, &mut budget);
+            }
+        }
+    }
+
+    let active_root = ambient::repo_identity(cwd).map(|(_, r, _)| std::fs::canonicalize(&r).unwrap_or(r));
+
+    let mut items: Vec<RepoEntry> = roots
+        .into_iter()
+        .take(40)
+        .map(|path| {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("repo").to_owned();
+            let display_path = shorten_home(&path);
+            let branch = git_branch(&path);
+            let running = ambient::repo_identity(&path)
+                .and_then(|(k, _, _)| ambient::read_live_daemon(&k))
+                .is_some();
+            RepoEntry {
+                name,
+                path,
+                display_path,
+                branch,
+                running,
+            }
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        let a_act = active_root.as_ref().is_some_and(|r| r == &a.path);
+        let b_act = active_root.as_ref().is_some_and(|r| r == &b.path);
+        b_act
+            .cmp(&a_act)
+            .then_with(|| b.running.cmp(&a.running))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    items
+}
+
+fn is_terminal_agent(target: setup::ClientTarget) -> bool {
+    matches!(
+        target,
+        setup::ClientTarget::Claude
+            | setup::ClientTarget::Opencode
+            | setup::ClientTarget::Codex
+            | setup::ClientTarget::GeminiCli
+    )
+}
+
+fn launch_gui_editor(target: setup::ClientTarget, dir: &Path) -> Result<String> {
+    let try_spawn = |bin: &str, args: &[&str]| -> bool {
+        Command::new(bin)
+            .args(args)
+            .arg(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    };
+    let (label, launched) = match target {
+        setup::ClientTarget::Cursor => {
+            let ok = try_spawn("cursor", &[]) || (cfg!(target_os = "macos") && try_spawn("open", &["-a", "Cursor"]));
+            ("Cursor", ok)
+        }
+        setup::ClientTarget::Antigravity => {
+            let ok = try_spawn("agy", &[])
+                || try_spawn("antigravity", &[])
+                || (cfg!(target_os = "macos") && try_spawn("open", &["-a", "Antigravity"]));
+            ("Antigravity", ok)
+        }
+        setup::ClientTarget::Windsurf => {
+            let ok =
+                try_spawn("windsurf", &[]) || (cfg!(target_os = "macos") && try_spawn("open", &["-a", "Windsurf"]));
+            ("Windsurf", ok)
+        }
+        setup::ClientTarget::Vscode => {
+            let ok = try_spawn("code", &[])
+                || (cfg!(target_os = "macos") && try_spawn("open", &["-a", "Visual Studio Code"]));
+            ("VS Code", ok)
+        }
+        _ => anyhow::bail!("not a GUI editor"),
+    };
+    if launched {
+        Ok(format!("Opened {label} in {}", shorten_home(dir)))
+    } else {
+        anyhow::bail!("Could not launch {label} — make sure its CLI/app is installed on this machine.")
+    }
+}
+
+fn launch_cli_agent(target: setup::ClientTarget, dir: &Path) -> Result<()> {
+    let (label, bin, pass_dir_arg) = match target {
+        setup::ClientTarget::Claude => ("Claude Code", "claude", false),
+        setup::ClientTarget::Opencode => ("OpenCode", "opencode", true),
+        setup::ClientTarget::Codex => ("Codex CLI", "codex", false),
+        setup::ClientTarget::GeminiCli => ("Gemini CLI", "gemini", false),
+        _ => anyhow::bail!("not a terminal agent"),
+    };
+    println!(
+        "Launching {label} in {} (exit {label} to return to Seamlock)...\n",
+        shorten_home(dir)
+    );
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(dir);
+    if pass_dir_arg {
+        cmd.arg(dir);
+    }
+    let _ = cmd.status().with_context(|| format!("launching `{bin}`"))?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Home,
+    Repos,
+    Launch,
     Editors,
     Watch,
     Help,
@@ -571,6 +825,7 @@ struct App {
     input: String,
     logs: Vec<LogLine>,
     snap: LiveSnap,
+    repos: Vec<RepoEntry>,
     last_poll: Instant,
     watch_dir: Option<PathBuf>,
     watch_follower: Option<crate::watch::Follower>,
@@ -578,13 +833,14 @@ struct App {
     tz_offset_s: i64,
     tick: usize,
     quit: bool,
-    /// When set, temporarily leave alt-screen to run an interactive subprocess (e.g. update / watch --web).
+    /// When set, temporarily leave alt-screen to run an interactive subprocess (e.g. update / watch --web / CLI agent).
     pending_external: Option<ExternalAction>,
 }
 
 enum ExternalAction {
     Update,
     WatchWeb(PathBuf),
+    LaunchCli { target: setup::ClientTarget, dir: PathBuf },
 }
 
 impl App {
@@ -600,9 +856,10 @@ impl App {
             input: String::new(),
             logs: vec![LogLine {
                 ok: true,
-                text: "Use ↑/↓ + Enter, or type / (/up, /watch, /setup, /editors, /update, /help)".into(),
+                text: "Use ↑/↓ + Enter, or type / (/repos, /open, /up, /watch, /setup, /update, /help)".into(),
             }],
             snap,
+            repos: Vec::new(),
             last_poll: Instant::now(),
             watch_dir: None,
             watch_follower: None,
@@ -611,6 +868,70 @@ impl App {
             tick: 0,
             quit: false,
             pending_external: None,
+        }
+    }
+
+    fn sorted_launch_editors(&self) -> Vec<EditorInfo> {
+        let mut eds = self.snap.editors.clone();
+        eds.sort_by(|a, b| {
+            b.configured
+                .cmp(&a.configured)
+                .then_with(|| b.detected.cmp(&a.detected))
+        });
+        eds
+    }
+
+    fn open_repos_view(&mut self) {
+        self.repos = scan_repos(&self.cwd);
+        self.view = View::Repos;
+        self.selected = 0;
+        if self.repos.is_empty() {
+            self.push_log(
+                false,
+                "No git repositories found in this directory or common dev folders.",
+            );
+        } else {
+            self.push_log(true, format!("Found {} git repository(ies).", self.repos.len()));
+        }
+    }
+
+    fn launch_or_setup_agent(&mut self, target: setup::ClientTarget) {
+        if self.snap.repo_name.is_none() {
+            self.push_log(false, "Pick a repository first (/repos) before launching an agent.");
+            self.open_repos_view();
+            return;
+        }
+        let mut ed = self.snap.editors.iter().find(|e| e.target == target).cloned();
+        if ed.as_ref().is_some_and(|e| !e.configured) {
+            self.push_log(true, format!("Setting up {} first...", ed.as_ref().unwrap().name));
+            self.run_setup_client(target);
+            ed = self.snap.editors.iter().find(|e| e.target == target).cloned();
+        }
+        // Ensure Seamlock is running for this repo before opening the agent.
+        if self.snap.daemon.is_none() {
+            match ambient::start_daemon(&self.cwd, &self.exe) {
+                Ok(info) => {
+                    self.push_log(true, format!("Started Seamlock ({}, pid {}).", info.addr, info.pid));
+                    self.snap = LiveSnap::poll(&self.cwd);
+                    self.last_poll = Instant::now();
+                }
+                Err(e) => self.push_log(false, format!("Could not start Seamlock: {e}")),
+            }
+        }
+        let dir = self.cwd.clone();
+        if is_terminal_agent(target) {
+            self.pending_external = Some(ExternalAction::LaunchCli { target, dir });
+        } else {
+            match launch_gui_editor(target, &dir) {
+                Ok(msg) => self.push_log(true, msg),
+                Err(e) => {
+                    if let Some(info) = ed {
+                        self.push_log(false, format!("{e} ({} is now configured.)", info.name));
+                    } else {
+                        self.push_log(false, e.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -638,7 +959,17 @@ impl App {
             Some(v) => format!("Upgrade Seamlock (v{CURRENT_VERSION} -> v{v})"),
             None => "Check for updates / Upgrade Seamlock (/update)".into(),
         };
+        let repo_label = match &self.snap.repo_name {
+            Some(r) => format!("Switch repo or launch an agent (current: {r}) (/repos)"),
+            None => "Scan for git repos, pick one, and launch an agent (/repos)".into(),
+        };
+        let launch_label = match &self.snap.repo_name {
+            Some(r) => format!("Pick a set-up agent (or auto-setup) to open in {r} (/open)"),
+            None => "Pick a repo first, then launch Claude, OpenCode, Cursor, Antigravity... (/open)".into(),
+        };
         vec![
+            ("Open a repo", repo_label),
+            ("Launch agent", launch_label),
             (
                 "Setup all detected editors",
                 "Wire MCP + hooks across every detected client (/setup)".into(),
@@ -660,6 +991,8 @@ impl App {
     fn current_list_len(&self) -> usize {
         match self.view {
             View::Home => self.home_items().len(),
+            View::Repos => self.repos.len().max(1),
+            View::Launch => self.snap.editors.len(),
             View::Editors => self.snap.editors.len() + 1, // +1 for "All detected editors"
             View::Watch | View::Help => 1,
         }
@@ -710,22 +1043,50 @@ impl App {
     fn execute_selected(&mut self) {
         match self.view {
             View::Home => match self.selected {
-                0 => self.run_setup_client(setup::ClientTarget::All),
+                0 => self.open_repos_view(),
                 1 => {
+                    if self.snap.repo_name.is_none() {
+                        self.open_repos_view();
+                    } else {
+                        self.view = View::Launch;
+                        self.selected = 0;
+                    }
+                }
+                2 => self.run_setup_client(setup::ClientTarget::All),
+                3 => {
                     self.view = View::Editors;
                     self.selected = 0;
                 }
-                2 => self.toggle_daemon(),
-                3 => self.trigger_watch(),
-                4 => {
+                4 => self.toggle_daemon(),
+                5 => self.trigger_watch(),
+                6 => {
                     self.pending_external = Some(ExternalAction::Update);
                 }
-                5 => {
+                7 => {
                     self.view = View::Help;
                     self.selected = 0;
                 }
                 _ => {}
             },
+            View::Repos => {
+                if let Some(repo) = self.repos.get(self.selected).cloned() {
+                    self.cwd = repo.path.clone();
+                    self.snap = LiveSnap::poll(&self.cwd);
+                    self.last_poll = Instant::now();
+                    self.push_log(true, format!("Selected repo {} ({}).", repo.name, repo.display_path));
+                    self.view = View::Launch;
+                    self.selected = 0;
+                } else {
+                    self.view = View::Home;
+                    self.selected = 0;
+                }
+            }
+            View::Launch => {
+                let eds = self.sorted_launch_editors();
+                if let Some(ed) = eds.get(self.selected).cloned() {
+                    self.launch_or_setup_agent(ed.target);
+                }
+            }
             View::Editors => {
                 if self.selected == 0 {
                     self.run_setup_client(setup::ClientTarget::All);
@@ -804,6 +1165,28 @@ impl App {
             "home" | "back" => {
                 self.view = View::Home;
                 self.selected = 0;
+            }
+            "repos" | "repo" => self.open_repos_view(),
+            "open" | "launch" => {
+                if let Some(arg) = parts.get(1) {
+                    match arg.parse::<setup::ClientTarget>() {
+                        Ok(setup::ClientTarget::All) => {
+                            if self.snap.repo_name.is_none() {
+                                self.open_repos_view();
+                            } else {
+                                self.view = View::Launch;
+                                self.selected = 0;
+                            }
+                        }
+                        Ok(target) => self.launch_or_setup_agent(target),
+                        Err(e) => self.push_log(false, e.to_string()),
+                    }
+                } else if self.snap.repo_name.is_none() {
+                    self.open_repos_view();
+                } else {
+                    self.view = View::Launch;
+                    self.selected = 0;
+                }
             }
             "editors" => {
                 self.view = View::Editors;
@@ -1152,6 +1535,137 @@ impl App {
                     }
                 }
             }
+            View::Repos => {
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print("  REPOSITORIES  "),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print(
+                        "(↑/↓ select · Enter pick repo & choose agent · press Esc to go back)\r\n\r\n"
+                    ),
+                )?;
+                let list_focused = self.input.is_empty();
+                if self.repos.is_empty() {
+                    queue!(
+                        out,
+                        SetForegroundColor(C_MUTE),
+                        crossterm::style::Print(
+                            "    No git repositories found. cd into a repo folder and re-run `seamlock`.\r\n"
+                        ),
+                    )?;
+                } else {
+                    let max_rows = (rows as usize).saturating_sub(17).max(5);
+                    let start = if self.selected >= max_rows {
+                        self.selected + 1 - max_rows
+                    } else {
+                        0
+                    };
+                    let path_max = width.saturating_sub(36).max(12);
+                    for (i, repo) in self.repos.iter().enumerate().skip(start).take(max_rows) {
+                        let active = list_focused && i == self.selected;
+                        let (dot, dot_c) = if repo.running {
+                            ("●", C_GREEN)
+                        } else {
+                            ("○", C_MUTE)
+                        };
+                        let br = repo.branch.as_deref().map(|b| format!("({b}) ")).unwrap_or_default();
+                        let meta = fit_str(&format!("{br}{}", repo.display_path), path_max);
+                        let name_s = fit_str(&repo.name, 24);
+                        if active {
+                            let pad = width.saturating_sub(32 + meta.chars().count());
+                            queue!(
+                                out,
+                                crossterm::style::Print("  "),
+                                SetBackgroundColor(C_ROW_BG),
+                                SetForegroundColor(C_PERIWINKLE),
+                                SetAttribute(Attribute::Bold),
+                                crossterm::style::Print("❯ "),
+                                SetForegroundColor(dot_c),
+                                crossterm::style::Print(format!("{dot} ")),
+                                SetForegroundColor(C_ON_DARK),
+                                crossterm::style::Print(format!("{name_s:<24}")),
+                                SetAttribute(Attribute::Reset),
+                                SetBackgroundColor(C_ROW_BG),
+                                SetForegroundColor(C_PERIWINKLE),
+                                crossterm::style::Print(format!("  {meta}{}", " ".repeat(pad))),
+                                ResetColor,
+                                crossterm::style::Print("\r\n"),
+                            )?;
+                        } else {
+                            queue!(
+                                out,
+                                crossterm::style::Print("    "),
+                                SetForegroundColor(dot_c),
+                                crossterm::style::Print(format!("{dot} ")),
+                                SetForegroundColor(C_TEXT),
+                                crossterm::style::Print(format!("{name_s:<24}")),
+                                SetForegroundColor(C_MUTE),
+                                crossterm::style::Print(format!("  {meta}\r\n")),
+                            )?;
+                        }
+                    }
+                }
+            }
+            View::Launch => {
+                let repo = self.snap.repo_name.as_deref().unwrap_or("this repo");
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print(format!("  LAUNCH AGENT IN {repo}  ")),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("(↑/↓ select · Enter open or auto-setup · press Esc to go back)\r\n\r\n"),
+                )?;
+                let list_focused = self.input.is_empty();
+                let detail_max = width.saturating_sub(28).max(12);
+                for (i, ed) in self.sorted_launch_editors().into_iter().enumerate() {
+                    let active = list_focused && i == self.selected;
+                    let (badge, col, status_txt) = if ed.configured {
+                        ("✓", C_GREEN, format!("set up · open in {repo}"))
+                    } else if ed.detected {
+                        ("○", C_COBALT, format!("not set up · Enter to setup & open in {repo}"))
+                    } else {
+                        ("·", C_MUTE, "not set up · Enter to setup".into())
+                    };
+                    let d = fit_str(&status_txt, detail_max);
+                    if active {
+                        let pad = width.saturating_sub(26 + d.chars().count());
+                        queue!(
+                            out,
+                            crossterm::style::Print("  "),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            SetAttribute(Attribute::Bold),
+                            crossterm::style::Print("❯ "),
+                            SetForegroundColor(col),
+                            crossterm::style::Print(format!("{badge} ")),
+                            SetForegroundColor(C_ON_DARK),
+                            crossterm::style::Print(format!("{:<20}", ed.name)),
+                            SetAttribute(Attribute::Reset),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            crossterm::style::Print(format!("  {d}{}", " ".repeat(pad))),
+                            ResetColor,
+                            crossterm::style::Print("\r\n"),
+                        )?;
+                    } else {
+                        queue!(
+                            out,
+                            crossterm::style::Print("    "),
+                            SetForegroundColor(col),
+                            crossterm::style::Print(format!("{badge} ")),
+                            SetForegroundColor(C_TEXT),
+                            crossterm::style::Print(format!("{:<20}", ed.name)),
+                            SetForegroundColor(C_MUTE),
+                            crossterm::style::Print(format!("  {d}\r\n")),
+                        )?;
+                    }
+                }
+            }
             View::Editors => {
                 queue!(
                     out,
@@ -1292,6 +1806,12 @@ impl App {
                     SetForegroundColor(C_MUTE),
                     crossterm::style::Print("(press Esc or Enter to go back)\r\n\r\n"),
                     SetForegroundColor(C_TEXT),
+                    crossterm::style::Print(
+                        "    /repos            Scan for git repos, pick one, and launch an agent\r\n"
+                    ),
+                    crossterm::style::Print(
+                        "    /open [editor]    Launch an agent/editor in the current repo (auto-setup if needed)\r\n"
+                    ),
                     crossterm::style::Print("    /up               Start Seamlock for this repo\r\n"),
                     crossterm::style::Print("    /down             Stop Seamlock for this repo\r\n"),
                     crossterm::style::Print("    /watch            Watch live agent coordination in this terminal\r\n"),
@@ -1486,6 +2006,16 @@ pub fn run_hub(help_text: &str) -> Result<()> {
                 println!("\nPress Enter to return to Seamlock...");
                 let mut tmp = String::new();
                 let _ = io::stdin().read_line(&mut tmp);
+            }
+            ExternalAction::LaunchCli { target, dir } => {
+                if let Err(e) = launch_cli_agent(target, &dir) {
+                    app.push_log(false, format!("Launch failed: {e}"));
+                    println!("\nPress Enter to return to Seamlock...");
+                    let mut tmp = String::new();
+                    let _ = io::stdin().read_line(&mut tmp);
+                } else {
+                    app.push_log(true, format!("Returned from {target:?} in {}.", shorten_home(&dir)));
+                }
             }
         }
         app.snap = LiveSnap::poll(&app.cwd);

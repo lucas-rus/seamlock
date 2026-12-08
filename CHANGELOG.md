@@ -2,6 +2,10 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.14] - 2026-12-08
+- **Interactive Repo Scanner & Agent Launcher (`/repos` + `/open` in `hub.rs`):** scans your machine for git repositories (active repo, previously used repos, current folder, and common dev roots), lets you pick a repo, and immediately prompts which coding agent/editor to launch in that repo — listing set-up agents first and auto-running setup if you pick an unconfigured one before starting Seamlock and opening Claude Code, OpenCode, Cursor, Antigravity, Codex, Windsurf, Gemini CLI, or VS Code.
+- **Windows CRLF Fix & Claude MCP Overwrite (`live.rs`, `setup.rs`):** normalized CRLF line endings in `PreToolUse` span matching (fixing Windows CI and CRLF repos) and made `/setup claude` remove stale `seamlock` MCP entries before re-adding.
+
 ## [0.4.13] - 2026-12-08
 - **Live Editor Status Indicator (`seamlock statusline` + Claude Code `statusLine`):** added `seamlock statusline` showing a compact live badge (`┃¦┃ seamlock ● on · N sessions` / `┃¦┃ seamlock ○ off`) and wired it automatically into Claude Code's `statusLine` (2s refresh) during `/setup claude` without overwriting custom user statuslines.
 

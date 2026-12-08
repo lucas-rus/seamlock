@@ -152,6 +152,16 @@ impl WatchState {
         let d = e.get("data").cloned().unwrap_or(Value::Null);
         let ev = e.get("event").and_then(Value::as_str).unwrap_or("");
         match ev {
+            "session_join" => {
+                let who = s(&d, "agent");
+                let branch = d.get("branch").and_then(Value::as_str).unwrap_or("");
+                self.agent(&who, t).state = AgentState::Working;
+                if branch.is_empty() {
+                    self.say(t, format!("joined    {who} connected"));
+                } else {
+                    self.say(t, format!("joined    {who} connected ({branch})"));
+                }
+            }
             "footprint" => {
                 let a = self.agent(&s(&d, "agent"), t);
                 a.edits += 1;

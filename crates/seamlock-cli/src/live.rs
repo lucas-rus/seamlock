@@ -1453,7 +1453,7 @@ fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {
 pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (String, i32) {
     if matches!(
         event,
-        "PreToolUse" | "PostToolUse" | "UserPromptSubmit" | "Stop" | "Negotiate" | "Ack"
+        "SessionStart" | "PreToolUse" | "PostToolUse" | "UserPromptSubmit" | "Stop" | "Negotiate" | "Ack"
     ) {
         ensure_ambient_agent(shared, agent, input);
     }

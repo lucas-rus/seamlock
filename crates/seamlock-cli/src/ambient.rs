@@ -152,6 +152,17 @@ pub fn serve_daemon(repo_path: &Path) -> Result<()> {
     std::fs::write(&tmp_path, serde_json::to_string_pretty(&info)? + "\n")?;
     std::fs::rename(&tmp_path, &final_path)?;
 
+    // Keep `heartbeat` fresh so Live Watch knows the ambient daemon is alive even while idle.
+    let hb_path = dir.join("heartbeat");
+    let _ = std::fs::write(&hb_path, format!("{}\n", std::process::id()));
+    std::thread::spawn(move || {
+        let pid_s = format!("{}\n", std::process::id());
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let _ = std::fs::write(&hb_path, &pid_s);
+        }
+    });
+
     live::serve(listener, shared);
     Ok(())
 }

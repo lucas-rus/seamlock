@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.12] - 2026-12-08
+- **Claude Code Hook Format & Instant `SessionStart` Presence (`setup.rs`, `live.rs`, `watch.rs`, `ambient.rs`):** fixed Claude Code ambient hooks to pass the full command string (`"<seamlock>" hook --auto --event <Event>`) instead of an unsupported `"args"` array, added `SessionStart` hook registration so opening Claude Code immediately appears in Live Watch (`session_join`), and added a 5-second daemon `heartbeat` so idle ambient daemons always show as live instead of `stopped?`.
+
 ## [0.4.11] - 2026-12-08
 - **Registry-Verified Update Checks (`hub.rs` + `release.yml`):** `seamlock` now checks the exact registry that installed it (npm `latest` + `HEAD`-verifying both the meta-package and platform-binary tarballs; crates.io for Cargo; GitHub Releases for Homebrew/standalone) so users are only notified of an update once it is actually downloadable, and `publish-npm` waits for platform packages before publishing the top-level `seamlock` package.
 

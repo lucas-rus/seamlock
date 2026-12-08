@@ -267,8 +267,7 @@ pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
             "matcher": matcher,
             "hooks": [{
                 "type": "command",
-                "command": exe,
-                "args": ["hook", "--auto", "--event", event],
+                "command": format!("\"{exe}\" hook --auto --event {event}"),
                 "timeout": timeout
             }]
         });
@@ -280,6 +279,7 @@ pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
             list.push(entry);
         }
     };
+    upsert(hooks, "SessionStart", "*", 10);
     upsert(hooks, "UserPromptSubmit", "*", 10);
     upsert(hooks, "PreToolUse", "Edit|Write|MultiEdit|NotebookEdit", 10);
     upsert(hooks, "PostToolUse", "*", 30);
@@ -291,7 +291,7 @@ pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
     }
     std::fs::write(path, serde_json::to_string_pretty(&Value::Object(root))? + "\n")?;
     Ok(format!(
-        "Claude Code: installed ambient UserPromptSubmit + PreToolUse + PostToolUse hooks in {}",
+        "Claude Code: installed ambient SessionStart + UserPromptSubmit + PreToolUse + PostToolUse hooks in {}",
         path.display()
     ))
 }

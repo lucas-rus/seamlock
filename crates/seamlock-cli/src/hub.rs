@@ -737,10 +737,15 @@ fn launch_gui_editor(target: setup::ClientTarget, dir: &Path) -> Result<String> 
             ("Cursor", ok)
         }
         setup::ClientTarget::Antigravity => {
-            let ok = try_spawn("agy", &[])
-                || try_spawn("antigravity", &[])
+            let ok = try_spawn("antigravity", &[])
                 || (cfg!(target_os = "macos") && try_spawn("open", &["-a", "Antigravity"]));
-            ("Antigravity", ok)
+            if ok {
+                return Ok(format!(
+                    "Opened Antigravity Desktop — select {} in Projects (or install `agy` CLI to open directly in the repo).",
+                    shorten_home(dir)
+                ));
+            }
+            ("Antigravity", false)
         }
         setup::ClientTarget::Windsurf => {
             let ok =
@@ -767,6 +772,7 @@ fn cli_agent_spec(target: setup::ClientTarget) -> Option<(&'static str, &'static
         setup::ClientTarget::Opencode => Some(("OpenCode", "opencode", true)),
         setup::ClientTarget::Codex => Some(("Codex CLI", "codex", false)),
         setup::ClientTarget::GeminiCli => Some(("Gemini CLI", "gemini", false)),
+        setup::ClientTarget::Antigravity if has_cmd("agy") => Some(("Antigravity CLI (agy)", "agy", false)),
         _ => None,
     }
 }
@@ -1046,7 +1052,7 @@ impl App {
             }
         }
         let dir = self.cwd.clone();
-        if is_terminal_agent(target) {
+        if is_terminal_agent(target) || (target == setup::ClientTarget::Antigravity && has_cmd("agy")) {
             if let Some(msg) = launch_cli_in_new_terminal(target, &dir) {
                 self.push_log(true, msg);
             } else {

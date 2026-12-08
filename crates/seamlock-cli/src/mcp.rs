@@ -175,7 +175,7 @@ fn tools() -> Value {
         },
         {
             "name": "seamlock_status",
-            "description": "Progress of a Seamlock run (per-agent edits, notices, gate blocks, merges), or list repository runs when `run_id` is omitted.",
+            "description": "Check whether Seamlock is UP or DOWN for this repository (live daemon state, active sessions, and runs), or inspect a specific `run_id`.",
             "inputSchema": { "type": "object", "properties": { "run_id": { "type": "string" } } }
         },
         {
@@ -263,12 +263,39 @@ pub fn serve(cfg: McpConfig) -> Result<()> {
                     .get("protocolVersion")
                     .and_then(Value::as_str)
                     .unwrap_or(PROTOCOL);
+                let live_status = std::env::current_dir()
+                    .map(|cwd| ambient_status_line(&cwd))
+                    .unwrap_or_else(|_| "Seamlock status: unknown".into());
+                let instructions = format!(
+                    "{live_status}\nSeamlock coordinates and merges parallel coding work at the symbol/contract level (Python, TypeScript/JS, Rust, Go, C/C++, Ruby, PHP, Java, C#, Kotlin, Swift, SQL/Prisma/Protobuf/OpenAPI schemas, and HTTP routes). Call seamlock_status (no args) at any time to check if Seamlock is UP or DOWN and see active sessions. Use seamlock_symbols and seamlock_diff_contracts to inspect APIs concisely, seamlock_worktrees or seamlock_analyze to detect cross-branch contract breaks, seamlock_smart_merge to merge branches safely, or seamlock_run to launch coordinated parallel agents."
+                );
                 json!({ "jsonrpc": "2.0", "id": id, "result": {
                     "protocolVersion": version,
-                    "capabilities": { "tools": {} },
+                    "capabilities": { "tools": {}, "resources": {} },
                     "serverInfo": { "name": "seamlock", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Seamlock coordinates and merges parallel coding work at the symbol/contract level (Python, TypeScript/JS, Rust, Go, C/C++, SQL/Prisma/Protobuf/OpenAPI schemas, and HTTP routes). Use seamlock_symbols and seamlock_diff_contracts to inspect APIs concisely, seamlock_worktrees or seamlock_analyze to detect cross-branch contract breaks, seamlock_smart_merge to merge branches safely, or seamlock_run to launch coordinated parallel agents."
+                    "instructions": instructions
                 }})
+            }
+            "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "resources": [{
+                    "uri": "seamlock://status",
+                    "name": "Seamlock Live Status",
+                    "description": "Whether Seamlock ambient coordination is currently UP or DOWN for this repository, with active sessions.",
+                    "mimeType": "text/plain"
+                }]
+            }}),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if uri == "seamlock://status" {
+                    let text = std::env::current_dir()
+                        .map(|cwd| ambient_status_line(&cwd))
+                        .unwrap_or_else(|_| "Seamlock status: unknown".into());
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {
+                        "contents": [{ "uri": uri, "mimeType": "text/plain", "text": text }]
+                    }})
+                } else {
+                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": format!("unknown resource {uri}") } })
+                }
             }
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
             "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools() } }),
@@ -994,7 +1021,36 @@ fn result(root: &Path, id: &str) -> Result<String> {
     ))
 }
 
+fn ambient_status_line(dir: &Path) -> String {
+    let Some((repo_key, root, _)) = crate::ambient::repo_identity(dir) else {
+        return "Seamlock status: not inside a git repository.".into();
+    };
+    let repo_name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+    if let Some(info) = crate::ambient::read_live_daemon(&repo_key) {
+        let sessions = crate::live::daemon_request(&info.addr, "status", "Status", &json!({}))
+            .ok()
+            .and_then(|v| {
+                v.get("agents").and_then(|a| {
+                    a.as_array()
+                        .map(Vec::len)
+                        .or_else(|| a.as_object().map(serde_json::Map::len))
+                })
+            })
+            .unwrap_or(0);
+        let noun = if sessions == 1 { "session" } else { "sessions" };
+        format!(
+            "Seamlock status: UP (repo `{repo_name}`, daemon {}, pid {}, {sessions} active {noun})",
+            info.addr, info.pid
+        )
+    } else {
+        format!(
+            "Seamlock status: DOWN (repo `{repo_name}` — run `seamlock` -> `/up` or `seamlock daemon start` to start)"
+        )
+    }
+}
+
 fn list_runs(root: &Path) -> Result<String> {
+    let header = ambient_status_line(root);
     let mut rows = Vec::new();
     if let Ok(rd) = std::fs::read_dir(mcp_dir(root)) {
         for e in rd.filter_map(|e| e.ok()) {
@@ -1020,10 +1076,12 @@ fn list_runs(root: &Path) -> Result<String> {
     }
     rows.sort();
     if rows.is_empty() {
-        return Ok("No Seamlock runs in this repository yet.".into());
+        return Ok(format!(
+            "{header}\n\nNo orchestrated Seamlock runs in this repository yet."
+        ));
     }
     Ok(format!(
-        "| run | state | agents | coordination |\n|---|---|---|---|\n{}",
+        "{header}\n\n| run | state | agents | coordination |\n|---|---|---|---|\n{}",
         rows.join("\n")
     ))
 }

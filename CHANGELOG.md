@@ -2,6 +2,10 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.16] - 2026-12-08
+- **Live MCP UP/DOWN Status (`mcp.rs`):** `seamlock mcp` now reports whether Seamlock is UP or DOWN (with repo name, daemon address, PID, and active session count) in `initialize` `instructions`, in `seamlock_status` (no args), and as a live `seamlock://status` MCP resource across all MCP clients.
+- **Antigravity CLI (`agy`) Terminal Launch (`hub.rs`):** launches `agy` in a separate terminal window directly inside the selected repo when installed, falling back to Antigravity Desktop with a clear hint otherwise.
+
 ## [0.4.15] - 2026-12-08
 - **Launch CLI Agents in a Separate Terminal Window (`hub.rs`):** picking Claude Code, OpenCode, Codex CLI, or Gemini CLI from `/repos` or `/open` now opens a new terminal window (Terminal.app / iTerm2 on macOS, Windows Terminal / cmd on Windows, WezTerm/Kitty/Alacritty/GNOME Terminal/Konsole/xterm on Linux) directly inside the selected repo so `seamlock` stays open for `/watch` or launching parallel agents (falling back to the current terminal on headless/SSH sessions).
 

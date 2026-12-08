@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.15] - 2026-12-08
+- **Launch CLI Agents in a Separate Terminal Window (`hub.rs`):** picking Claude Code, OpenCode, Codex CLI, or Gemini CLI from `/repos` or `/open` now opens a new terminal window (Terminal.app / iTerm2 on macOS, Windows Terminal / cmd on Windows, WezTerm/Kitty/Alacritty/GNOME Terminal/Konsole/xterm on Linux) directly inside the selected repo so `seamlock` stays open for `/watch` or launching parallel agents (falling back to the current terminal on headless/SSH sessions).
+
 ## [0.4.14] - 2026-12-08
 - **Interactive Repo Scanner & Agent Launcher (`/repos` + `/open` in `hub.rs`):** scans your machine for git repositories (active repo, previously used repos, current folder, and common dev roots), lets you pick a repo, and immediately prompts which coding agent/editor to launch in that repo — listing set-up agents first and auto-running setup if you pick an unconfigured one before starting Seamlock and opening Claude Code, OpenCode, Cursor, Antigravity, Codex, Windsurf, Gemini CLI, or VS Code.
 - **Windows CRLF Fix & Claude MCP Overwrite (`live.rs`, `setup.rs`):** normalized CRLF line endings in `PreToolUse` span matching (fixing Windows CI and CRLF repos) and made `/setup claude` remove stale `seamlock` MCP entries before re-adding.

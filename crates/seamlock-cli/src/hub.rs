@@ -761,14 +761,141 @@ fn launch_gui_editor(target: setup::ClientTarget, dir: &Path) -> Result<String> 
     }
 }
 
+fn cli_agent_spec(target: setup::ClientTarget) -> Option<(&'static str, &'static str, bool)> {
+    match target {
+        setup::ClientTarget::Claude => Some(("Claude Code", "claude", false)),
+        setup::ClientTarget::Opencode => Some(("OpenCode", "opencode", true)),
+        setup::ClientTarget::Codex => Some(("Codex CLI", "codex", false)),
+        setup::ClientTarget::GeminiCli => Some(("Gemini CLI", "gemini", false)),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Try to open `target` (`claude`, `opencode`, `codex`, `gemini`) in a brand-new
+/// OS terminal window pointed at `dir`, leaving the `seamlock` TUI open for `/watch`
+/// or launching additional parallel agents. Returns `None` on headless/SSH environments.
+fn launch_cli_in_new_terminal(target: setup::ClientTarget, dir: &Path) -> Option<String> {
+    let (label, bin, pass_dir_arg) = cli_agent_spec(target)?;
+    if !has_cmd(bin) {
+        return None;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let dir_q = shell_quote(&dir.to_string_lossy());
+        let shell_cmd = if pass_dir_arg {
+            format!("cd {dir_q} && {bin} {dir_q}")
+        } else {
+            format!("cd {dir_q} && {bin}")
+        };
+        let as_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let term = std::env::var("TERM_PROGRAM").unwrap_or_default();
+        let script = if term == "iTerm.app" {
+            format!(
+                "tell application \"iTerm\"\n  activate\n  set newWin to (create window with default profile)\n  tell current session of newWin to write text \"{as_escaped}\"\nend tell"
+            )
+        } else {
+            format!("tell application \"Terminal\"\n  activate\n  do script \"{as_escaped}\"\nend tell")
+        };
+        if Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(format!(
+                "Opened {label} in a new terminal window ({}) — type /watch to monitor live.",
+                shorten_home(dir)
+            ));
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let dir_s = dir.to_string_lossy().into_owned();
+        let cmd_str = if pass_dir_arg {
+            format!("{bin} \"{dir_s}\"")
+        } else {
+            bin.to_owned()
+        };
+        let spawned = Command::new("wt.exe")
+            .args(["new-tab", "-d", &dir_s, "cmd", "/k", &cmd_str])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+            || Command::new("cmd")
+                .args(["/C", "start", "", "/D", &dir_s, "cmd", "/k", &cmd_str])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok();
+        if spawned {
+            return Some(format!(
+                "Opened {label} in a new terminal window ({}) — type /watch to monitor live.",
+                shorten_home(dir)
+            ));
+        }
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return None;
+        }
+        let dir_s = dir.to_string_lossy().into_owned();
+        let dir_q = shell_quote(&dir_s);
+        let shell_cmd = if pass_dir_arg {
+            format!("cd {dir_q} && {bin} {dir_q}; exec ${{SHELL:-sh}}")
+        } else {
+            format!("cd {dir_q} && {bin}; exec ${{SHELL:-sh}}")
+        };
+        let try_term = |prog: &str, args: &[&str]| -> bool {
+            has_cmd(prog)
+                && Command::new(prog)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+        };
+        let ok = try_term("wezterm", &["start", "--cwd", &dir_s, "--", "sh", "-lc", &shell_cmd])
+            || try_term("kitty", &["--directory", &dir_s, "sh", "-lc", &shell_cmd])
+            || try_term(
+                "alacritty",
+                &["--working-directory", &dir_s, "-e", "sh", "-lc", &shell_cmd],
+            )
+            || try_term(
+                "gnome-terminal",
+                &["--working-directory", &dir_s, "--", "sh", "-lc", &shell_cmd],
+            )
+            || try_term("konsole", &["--workdir", &dir_s, "-e", "sh", "-lc", &shell_cmd])
+            || try_term("x-terminal-emulator", &["-e", "sh", "-lc", &shell_cmd])
+            || try_term("xterm", &["-e", "sh", "-lc", &shell_cmd]);
+        if ok {
+            return Some(format!(
+                "Opened {label} in a new terminal window ({}) — type /watch to monitor live.",
+                shorten_home(dir)
+            ));
+        }
+        None
+    }
+}
+
 fn launch_cli_agent(target: setup::ClientTarget, dir: &Path) -> Result<()> {
-    let (label, bin, pass_dir_arg) = match target {
-        setup::ClientTarget::Claude => ("Claude Code", "claude", false),
-        setup::ClientTarget::Opencode => ("OpenCode", "opencode", true),
-        setup::ClientTarget::Codex => ("Codex CLI", "codex", false),
-        setup::ClientTarget::GeminiCli => ("Gemini CLI", "gemini", false),
-        _ => anyhow::bail!("not a terminal agent"),
-    };
+    let (label, bin, pass_dir_arg) = cli_agent_spec(target).ok_or_else(|| anyhow::anyhow!("not a terminal agent"))?;
     println!(
         "Launching {label} in {} (exit {label} to return to Seamlock)...\n",
         shorten_home(dir)
@@ -920,7 +1047,11 @@ impl App {
         }
         let dir = self.cwd.clone();
         if is_terminal_agent(target) {
-            self.pending_external = Some(ExternalAction::LaunchCli { target, dir });
+            if let Some(msg) = launch_cli_in_new_terminal(target, &dir) {
+                self.push_log(true, msg);
+            } else {
+                self.pending_external = Some(ExternalAction::LaunchCli { target, dir });
+            }
         } else {
             match launch_gui_editor(target, &dir) {
                 Ok(msg) => self.push_log(true, msg),

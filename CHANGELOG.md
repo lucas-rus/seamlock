@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.19] - 2026-12-09
+- **Interactive TUI Plugin Slash Commands (`hub.rs`, `plugin.rs`):** when an external plugin is installed and signed in, the `seamlock` TUI automatically surfaces its slash commands in the `/` autocomplete menu and routes output directly into the live activity log.
+
 ## [0.4.18] - 2026-12-08
 - **External Plugin Dispatcher & README Refresh (`plugin.rs`, `README.md`):** added checksum-verified external plugin loading under `~/.seamlock/plugins/` (gated behind opt-in beta flag) and refreshed `README.md` for `v0.4.x` (interactive TUI hub, ambient mode, 16 MCP tools, 11 languages).
 

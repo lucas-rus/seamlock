@@ -88,13 +88,24 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/quit", "Exit Seamlock interactive hub"),
 ];
 
+const PLUGIN_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/team", "Show live team status, members, and active seams"),
+    ("/members", "List teammates and spawned agents in this team"),
+    ("/invite", "Mint a fresh 6-character expiring invite code"),
+    ("/join", "Join a team using a 6-character invite code (`/join <CODE>`)"),
+    ("/say", "Send a message to a teammate (`/say <name|team> <message>`)"),
+    ("/kick", "Remove a teammate from this team (`/kick <name>`, creator only)"),
+];
+
 fn matching_slash_commands(input: &str) -> Vec<(&'static str, &'static str)> {
     let q = input.trim().to_ascii_lowercase();
     if !q.starts_with('/') {
         return Vec::new();
     }
+    let plugin_on = crate::plugin::is_teams_active();
     SLASH_COMMANDS
         .iter()
+        .chain(if plugin_on { PLUGIN_SLASH_COMMANDS.iter() } else { [].iter() })
         .copied()
         .filter(|(cmd, desc)| {
             cmd.to_ascii_lowercase().starts_with(&q)
@@ -1420,6 +1431,30 @@ impl App {
             "help" => {
                 self.view = View::Help;
                 self.selected = 0;
+            }
+            "team" | "teams" | "members" | "who" | "teammates" | "invite" | "join" | "say" | "kick"
+                if crate::plugin::is_teams_active() =>
+            {
+                let sub = match cmd {
+                    "team" | "teams" => "status",
+                    other => other,
+                };
+                let mut fwd: Vec<String> = vec![sub.to_owned()];
+                fwd.extend(parts.into_iter().skip(1).map(str::to_owned));
+                match crate::plugin::run_teams_capture(&self.cwd, &fwd) {
+                    Ok((ok, out)) => {
+                        if out.is_empty() {
+                            self.push_log(ok, format!("/{cmd} completed."));
+                        } else {
+                            for line in out.lines().take(12) {
+                                if !line.trim().is_empty() {
+                                    self.push_log(ok, line.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => self.push_log(false, format!("/{cmd} failed: {e}")),
+                }
             }
             other => {
                 self.push_log(

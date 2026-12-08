@@ -49,6 +49,41 @@ pub fn run_teams(args: &[String]) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+/// True when the external plugin binary is installed AND a saved login key exists.
+pub fn is_teams_active() -> bool {
+    if find_existing_teams_bin().is_none() {
+        return false;
+    }
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return false;
+    };
+    PathBuf::from(home)
+        .join(".config")
+        .join("seamlock-team")
+        .join("server_key")
+        .is_file()
+}
+
+/// Run the installed plugin binary inside `cwd` and capture combined output for TUI display.
+pub fn run_teams_capture(cwd: &Path, args: &[String]) -> Result<(bool, String)> {
+    let bin = find_existing_teams_bin().context("plugin binary not installed")?;
+    let out = Command::new(&bin)
+        .args(args)
+        .current_dir(cwd)
+        .env("NO_COLOR", "1")
+        .output()
+        .with_context(|| format!("running plugin {}", bin.display()))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(err.trim());
+    }
+    Ok((out.status.success(), text.trim().to_owned()))
+}
+
 fn plugin_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

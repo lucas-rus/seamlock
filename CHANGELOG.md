@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.17] - 2026-12-08
+- **Immediate Update Detection in `seamlock` TUI (`hub.rs`):** opening `seamlock` now always runs a non-blocking, registry-verified background update check immediately on startup (and refreshes every 1h for subcommands), lighting up the header badge (`↑ vX.Y.Z available (/update)`), the `Updates` row, and an activity log notification as soon as a verified downloadable release is live.
+
 ## [0.4.16] - 2026-12-08
 - **Live MCP UP/DOWN Status (`mcp.rs`):** `seamlock mcp` now reports whether Seamlock is UP or DOWN (with repo name, daemon address, PID, and active session count) in `initialize` `instructions`, in `seamlock_status` (no args), and as a live `seamlock://status` MCP resource across all MCP clients.
 - **Antigravity CLI (`agy`) Terminal Launch (`hub.rs`):** launches `agy` in a separate terminal window directly inside the selected repo when installed, falling back to Antigravity Desktop with a clear hint otherwise.

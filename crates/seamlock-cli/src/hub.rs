@@ -23,7 +23,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const UPDATE_CHECK_TTL_SECS: u64 = 24 * 60 * 60;
+const UPDATE_CHECK_TTL_SECS: u64 = 60 * 60;
 const RELEASES_API: &str = "https://api.github.com/repos/lucas-rus/seamlock/releases/latest";
 const NPM_LATEST_API: &str = "https://registry.npmjs.org/seamlock/latest";
 const CRATES_API: &str = "https://crates.io/api/v1/crates/seamlock-cli";
@@ -255,8 +255,23 @@ fn update_checks_disabled() -> bool {
         || std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0" && v != "false")
 }
 
+static UPDATE_CHECK_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn spawn_background_update_check() {
+    use std::sync::atomic::Ordering;
+    if UPDATE_CHECK_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        std::thread::spawn(|| {
+            let _ = fetch_latest_version();
+            UPDATE_CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
 /// Return a newer version string if known from cache, refreshing asynchronously
-/// in a background thread when the 24h cache is stale.
+/// in a background thread when the cache is stale.
 pub fn cached_newer_version() -> Option<String> {
     if update_checks_disabled() {
         return None;
@@ -266,9 +281,7 @@ pub fn cached_newer_version() -> Option<String> {
         .as_ref()
         .is_none_or(|c| now_secs().saturating_sub(c.checked_at) >= UPDATE_CHECK_TTL_SECS);
     if stale {
-        std::thread::spawn(|| {
-            let _ = fetch_latest_version();
-        });
+        spawn_background_update_check();
     }
     cache.and_then(|c| is_newer_version(CURRENT_VERSION, &c.latest).then_some(c.latest))
 }
@@ -963,6 +976,7 @@ struct App {
     watch_dir: Option<PathBuf>,
     watch_follower: Option<crate::watch::Follower>,
     last_watch_poll: Instant,
+    notified_update: Option<String>,
     tz_offset_s: i64,
     tick: usize,
     quit: bool,
@@ -997,6 +1011,7 @@ impl App {
             watch_dir: None,
             watch_follower: None,
             last_watch_poll: Instant::now(),
+            notified_update: None,
             tz_offset_s: crate::watch::local_offset(),
             tick: 0,
             quit: false,
@@ -2084,6 +2099,9 @@ impl App {
 pub fn run_hub(help_text: &str) -> Result<()> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if !update_checks_disabled() {
+        spawn_background_update_check();
+    }
     let mut app = App::new(exe, cwd, help_text.to_owned());
 
     loop {
@@ -2091,6 +2109,15 @@ pub fn run_hub(help_text: &str) -> Result<()> {
         while !app.quit && app.pending_external.is_none() {
             if app.last_poll.elapsed() >= Duration::from_millis(STATUS_POLL_MS) {
                 app.snap = LiveSnap::poll(&app.cwd);
+                if let Some(ver) = app.snap.newer.clone()
+                    && app.notified_update.as_deref() != Some(ver.as_str())
+                {
+                    app.notified_update = Some(ver.clone());
+                    app.push_log(
+                        true,
+                        format!("Update available: v{CURRENT_VERSION} -> v{ver} — type /update to upgrade now."),
+                    );
+                }
                 app.last_poll = Instant::now();
             }
             if app.view == View::Watch && app.last_watch_poll.elapsed() >= Duration::from_millis(500) {

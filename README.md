@@ -151,7 +151,7 @@ All DeepSeek runs use `opencode-go/deepseek-v4.1-flash` with default Seamlock (`
 | **12-agent Python CommonMark** (652 official spec examples) | **Seamlock** (`hy4-flash`, n=3) | **652/652** | **0** | **16.3 min** | 55.3M | **$0.41** |
 | | **Seamlock** (`deepseek-v4.1-flash`) | **652/652** | **0** | **20.0 min** | **34.0M** | **$0.99** |
 | | `parallel-integrator` (`deepseek-v4.1-flash`, n=4) | 652/652 | ~9 resolved | 31.7 min | 43.8M | $1.15 |
-| | `sequential` (1 agent, `hy4` n=5) | 651.2/652 | 0 | 65.1 min *(4.0× slower)* | 34.0M | — |
+| | `sequential` (1 agent, `hy4` n=5) | 651.2/652 | 0 | 65.1 min *(3.1× slower than Seamlock on the same model, 20.8 min)* | 34.0M | — |
 | | `parallel-off` (uncoordinated, `hy4` n=5) | 199/652 *(broken)* | ~9 unresolved | 13.7 min | 48.0M | — |
 | **6-agent Polyglot Full-Stack** (SQL + Python + TS `@/`, 30 live E2E) | **Seamlock** (n=2) | **30/30** | **0** | **8.8 min** | **7.7M** | $0.40 |
 | | `parallel-integrator` (n=3) | 30/30 | 5–6 resolved | 13.8 min | 8.2M | **$0.33** |
@@ -160,7 +160,7 @@ All DeepSeek runs use `opencode-go/deepseek-v4.1-flash` with default Seamlock (`
 | **6-agent TypeScript Dispatch App** (48 integration tests) | **Seamlock** (n=2) | **48/48** | **0** | **3.7 min** | **2.1M** | **$0.16** |
 | | `parallel-integrator` (n=2) | 48/48 | 2–3 resolved | 6.8 min | 4.0M | $0.21 |
 
-On 12-agent CommonMark, Seamlock is **37% faster**, uses **22% fewer tokens**, and costs **14% less** than an AI merge integrator on DeepSeek—and with our latest early-read tracking and MRO fixes on `hy4-flash`, reaches **652/652 in 16.3 min** (`4.0×` faster than sequential, **$0.41/run**). On the 6-agent polyglot full-stack suite, the current engine cuts wall time by **34%** and total tokens by **31%** compared to `v0.3.0` (`8.8 min` vs `13.3 min`, `7.7M` vs `11.1M`), running faster and using fewer total tokens than the integrator.
+On 12-agent CommonMark, Seamlock is **37% faster**, uses **22% fewer tokens**, and costs **14% less** than an AI merge integrator on DeepSeek—and with our latest early-read tracking and MRO fixes on `hy4-flash`, reaches **652/652 in 16.3 min** (**$0.41/run**). On the 6-agent polyglot full-stack suite, the current engine cuts wall time by **34%** and total tokens by **31%** compared to `v0.3.0` (`8.8 min` vs `13.3 min`, `7.7M` vs `11.1M`), running faster and using fewer total tokens than the integrator.
 
 ### Why Every Layer Matters (21-Run Controlled Ablation Study)
 

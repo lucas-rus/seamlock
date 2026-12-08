@@ -339,6 +339,11 @@ enum Command {
     /// Compact status badge for editor status bars (e.g. Claude Code statusLine).
     #[command(hide = true)]
     Statusline,
+    #[command(hide = true)]
+    Teams {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -415,7 +420,7 @@ fn main() -> Result<()> {
     };
     if !matches!(
         cmd,
-        Command::Hook { .. } | Command::Mcp { .. } | Command::Update { .. } | Command::Statusline
+        Command::Hook { .. } | Command::Mcp { .. } | Command::Update { .. } | Command::Statusline | Command::Teams { .. }
     ) {
         seamlock_cli::hub::maybe_print_update_notice();
     }
@@ -850,6 +855,9 @@ fn main() -> Result<()> {
             if !line.is_empty() {
                 println!("{line}");
             }
+        }
+        Command::Teams { args } => {
+            std::process::exit(seamlock_cli::plugin::run_teams(&args)?);
         }
     }
     Ok(())

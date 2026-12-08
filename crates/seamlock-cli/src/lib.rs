@@ -7,6 +7,7 @@ pub mod live;
 pub mod mcp;
 pub mod mrp;
 pub mod plan;
+pub mod plugin;
 pub mod probe;
 pub mod regions;
 pub mod report;

@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.18] - 2026-12-08
+- **External Plugin Dispatcher & README Refresh (`plugin.rs`, `README.md`):** added checksum-verified external plugin loading under `~/.seamlock/plugins/` (gated behind opt-in beta flag) and refreshed `README.md` for `v0.4.x` (interactive TUI hub, ambient mode, 16 MCP tools, 11 languages).
+
 ## [0.4.17] - 2026-12-08
 - **Immediate Update Detection in `seamlock` TUI (`hub.rs`):** opening `seamlock` now always runs a non-blocking, registry-verified background update check immediately on startup (and refreshes every 1h for subcommands), lighting up the header badge (`↑ vX.Y.Z available (/update)`), the `Updates` row, and an activity log notification as soon as a verified downloadable release is live.
 

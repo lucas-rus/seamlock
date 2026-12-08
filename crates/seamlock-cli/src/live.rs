@@ -1561,10 +1561,12 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .and_then(|needle| {
-            let content = std::fs::read_to_string(path).ok()?;
-            let byte_pos = content.find(needle)?;
+            let raw = std::fs::read_to_string(path).ok()?;
+            let content = raw.replace("\r\n", "\n");
+            let norm_needle = needle.replace("\r\n", "\n");
+            let byte_pos = content.find(&norm_needle)?;
             let start_line = content[..byte_pos].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
-            let extra_lines = needle.bytes().filter(|&b| b == b'\n').count() as u32;
+            let extra_lines = norm_needle.bytes().filter(|&b| b == b'\n').count() as u32;
             Some((start_line, start_line + extra_lines))
         });
 

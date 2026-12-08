@@ -34,7 +34,7 @@
   <tr>
     <td align="center"><strong>0 Conflicts</strong><br/><sub>across all benchmark suites</sub></td>
     <td align="center"><strong>1-Command Setup</strong><br/><sub>works with any AI agent or IDE</sub></td>
-    <td align="center"><strong>3.9× Faster</strong><br/><sub>than a single sequential agent</sub></td>
+    <td align="center"><strong>3.7× Faster</strong><br/><sub>than a single sequential agent</sub></td>
     <td align="center"><strong>11 Languages + 4 Schemas</strong><br/><sub>deterministic tree-sitter AST</sub></td>
     <td align="center"><strong>100% Local</strong><br/><sub>no account, no cloud, MIT/Apache</sub></td>
   </tr>
@@ -197,7 +197,7 @@ seamlock statusline                      # compact live badge for editor/shell s
   <img src="docs/assets/benchmarks.png" alt="Seamlock vs AI Merge Integrator across 4 multi-agent suites" width="100%" />
 </p>
 
-All suites are open and reproducible in [`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench) ([protocol](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). On 12-agent CommonMark (652 official spec examples), **uncoordinated parallel agents (`parallel-off`) collapse to 199/652** (~9 merge conflicts), while a **single sequential agent takes 63.1 min** on the same model (`hy4-flash`, `3.9×` slower than Seamlock).
+All suites are open and reproducible in [`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench) ([protocol](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). On 12-agent CommonMark (652 official spec examples), **uncoordinated parallel agents (`parallel-off`) collapse to 199/652** (~9 merge conflicts), while a **single sequential agent takes 60.1 min** on the same model (`hy4-flash`, n=3, `3.7×` slower than Seamlock).
 
 ### Head-to-Head Results (`v0.4.x` vs. AI Merge Integrator & Baselines)
 
@@ -208,7 +208,7 @@ All suites are open and reproducible in [`seamlock-bench`](https://github.com/lu
 | **12-agent Python CommonMark**<br/>*(652 official spec examples)* | **Seamlock `v0.4`** (`deepseek-v4.1-flash`) | **652/652** | **0** | 25.8 min | **37.17M** | **$1.10** |
 | | **Seamlock** (`hy4-flash`, n=3) | **652/652** | **0** | **16.3 min** | 55.3M | **$0.41** |
 | | `parallel-integrator` (`deepseek`, n=4) | 652/652 | ~9 resolved | 31.7 min | 43.8M | $1.15 |
-| | `sequential` (1 agent, `hy4-flash`, n=2) | 652/652 | 0 | 63.1 min *(3.9× slower)* | 34.2M | $0.29 |
+| | `sequential` (1 agent, `hy4-flash`, n=3) | 652/652 | 0 | 60.1 min *(3.7× slower)* | 32.0M | $0.28 |
 | | `parallel-off` (uncoordinated, `hy4`, n=5) | 199/652 *(broken)* | ~9 unresolved | 13.7 min | 48.0M | — |
 | **6-agent TypeScript Dispatch App**<br/>*(48 integration tests)* | **Seamlock** (n=2) | **48/48** | **0** | **3.7 min** | **2.1M** | **$0.16** |
 | | `parallel-integrator` (n=2) | 48/48 | 2–3 resolved | 6.8 min | 4.0M | $0.21 |

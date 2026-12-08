@@ -4,47 +4,59 @@
 
 <p align="center">
   <a href="https://github.com/lucas-rus/seamlock/actions/workflows/ci.yml"><img src="https://github.com/lucas-rus/seamlock/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/lucas-rus/seamlock/releases/latest"><img src="https://img.shields.io/github/v/release/lucas-rus/seamlock?color=38bdf8&label=release" alt="Latest Release" /></a>
-  <a href="https://www.npmjs.com/package/seamlock"><img src="https://img.shields.io/npm/v/seamlock?color=38bdf8&label=npm" alt="npm" /></a>
-  <a href="https://pypi.org/project/seamlock/"><img src="https://img.shields.io/pypi/v/seamlock?color=34d399&label=PyPI" alt="PyPI" /></a>
+  <a href="https://github.com/lucas-rus/seamlock/releases/latest"><img src="https://img.shields.io/github/v/release/lucas-rus/seamlock?color=2f4bff&label=release" alt="Latest Release" /></a>
+  <a href="https://www.npmjs.com/package/seamlock"><img src="https://img.shields.io/npm/v/seamlock?color=2f4bff&label=npm" alt="npm" /></a>
+  <a href="https://pypi.org/project/seamlock/"><img src="https://img.shields.io/pypi/v/seamlock?color=37d67a&label=PyPI" alt="PyPI" /></a>
   <a href="https://crates.io/crates/seamlock-cli"><img src="https://img.shields.io/crates/v/seamlock-cli?color=f59e0b&label=crates.io" alt="crates.io" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-818cf8.svg" alt="License" /></a>
+</p>
+
+<h3 align="center">Run multiple AI coding agents on the same repo—without merge conflicts or silent cross-file breakage.</h3>
+
+<p align="center">
+  Fast, 100% local Rust coordination engine, interactive CLI hub, and 16-tool <a href="https://modelcontextprotocol.io">MCP</a> server for<br/>
+  <strong>Claude Code · OpenCode · Cursor · Antigravity · Codex CLI · Windsurf · Gemini CLI · VS Code</strong>
 </p>
 
 <p align="center">
   <a href="https://seamlock.io"><strong>seamlock.io</strong></a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#the-interactive-cli-hub">Interactive CLI</a> ·
   <a href="#how-engineers-use-seamlock-today">Use Cases</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#mcp-integration">16 MCP Tools</a> ·
-  <a href="#cli-reference">CLI</a> ·
+  <a href="#cli-reference">CLI Reference</a> ·
   <a href="#comparison">Comparison</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
----
-
-**Seamlock** is a fast, local Rust coordination engine, interactive TUI hub, and 16-tool [MCP](https://modelcontextprotocol.io) server for running **multiple AI coding agents in parallel on the same repository**—whether interactively in separate terminals/editors (**Claude Code, OpenCode, Cursor, Codex CLI, Antigravity, Windsurf, Gemini CLI, VS Code / Copilot**) or autonomously in headless swarms—without merge conflicts or silent cross-file breakage.
-
-Instead of coarse whole-file locks or expensive post-hoc merge agents, Seamlock parses **11 languages + 4 schema formats** with tree-sitter, tracks **symbol contracts** (signatures, types, exports, schemas, HTTP routes) and **live edit regions** across git worktrees, warns affected agents before they write conflicting code, and verifies every merge before it lands.
+<table align="center">
+  <tr>
+    <td align="center"><strong>0 Conflicts</strong><br/><sub>across all benchmark suites</sub></td>
+    <td align="center"><strong>56% Fewer Tokens</strong><br/><sub>vs. Cork on full-stack sprint</sub></td>
+    <td align="center"><strong>3.1× Faster</strong><br/><sub>than a single sequential agent</sub></td>
+    <td align="center"><strong>11 Languages + 4 Schemas</strong><br/><sub>deterministic tree-sitter AST</sub></td>
+    <td align="center"><strong>100% Local</strong><br/><sub>no account, no cloud, MIT/Apache</sub></td>
+  </tr>
+</table>
 
 ---
 
 ## Quick Start
 
-Install Seamlock on macOS, Linux, or Windows:
+Install Seamlock in one command on macOS, Linux, or Windows:
 
 ```bash
+# npm (macOS, Linux, Windows)
+npm install -g seamlock
+
 # Homebrew (macOS & Linux)
 brew install lucas-rus/tap/seamlock
-
-# npm / npx (macOS, Linux, Windows)
-npm install -g seamlock
 
 # PyPI (pipx / uvx — macOS, Linux, Windows)
 pipx install seamlock
 
-# crates.io (prebuilt via cargo-binstall, or cargo install seamlock-cli)
+# crates.io (prebuilt via cargo-binstall, or `cargo install seamlock-cli`)
 cargo binstall seamlock-cli
 
 # Shell (macOS / Linux) or PowerShell (Windows)
@@ -52,17 +64,60 @@ curl -fsSL https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.sh 
 # irm https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.ps1 | iex
 ```
 
-Then just run:
+Then just type:
 
 ```bash
 seamlock
 ```
 
-Running bare `seamlock` opens the **interactive TUI hub**:
-- **`/setup`** — Auto-detect and connect any of 8 coding agents/editors (MCP + ambient hooks + live 2s `statusLine` badge for Claude Code).
-- **`/repos` / `/open`** — Scan your machine for git repos, start the background ambient daemon, and launch Claude Code, OpenCode, Codex, Gemini, Antigravity (`agy`), Cursor, Windsurf, or VS Code in a separate terminal window.
-- **`/watch`** — Watch every active AI session, symbol contract change, and merge hand-off live inside the terminal (or `/watch web` in your browser).
-- **`/update`** — Registry-verified one-command self-update with automatic seamless restart.
+No YAML, no config files committed to your repo, no account required.
+
+---
+
+## The Interactive CLI Hub
+
+Running bare `seamlock` opens a full-width, flicker-free interactive TUI (adaptive on both light and dark terminals, responsive to terminal resize across macOS, Linux, and Windows) with `/` slash-command autocomplete:
+
+```text
+┃¦┃ SEAMLOCK v0.4.17 · https://seamlock.io
+────────────────────────────────────────────────────────────────────────────────
+  repo    my-app (main)   daemon  ● running (127.0.0.1:63859 · 2 sessions)
+  editors ✓ Claude Code · ✓ OpenCode · ○ Cursor · ✓ Antigravity · ○ Codex CLI
+
+  ACTIONS (↑/↓ move · Enter run · / for commands · q quit)
+
+  ❯ Open a repo                  Switch repo or launch an agent (/repos)
+    Launch agent                 Pick a set-up agent (or auto-setup) to open (/open)
+    Setup all detected editors   Wire MCP + hooks across every detected client (/setup)
+    Choose editor to setup       Claude Code, OpenCode, Cursor, Antigravity, ... (/editors)
+    Stop Seamlock                Stop Seamlock coordination for this repo (/down)
+    Live Watch                   Watch live agent coordination in this terminal (/watch)
+    Updates                      Check for updates / Upgrade Seamlock (/update)
+```
+
+### The 3-Step Workflow
+
+1. **Pick a repo (`/repos`)** — Seamlock scans your current directory, previously used repos, and common dev folders (`~/Projects`, `~/dev`, `~/code`, `~/src`, `~/workspace`, etc.) in milliseconds and shows each repo's branch and live status.
+2. **Launch your agent (`/open`)** — Immediately lists your **set-up agents first** (`✓`), followed by unconfigured ones (`○`). Picking an unconfigured agent runs its setup automatically, starts Seamlock for the repo, and launches **Claude Code, OpenCode, Codex CLI, Gemini CLI, or Antigravity CLI (`agy`) in a separate terminal window** (or opens **Cursor, Windsurf, VS Code, or Antigravity Desktop** directly)—leaving your `seamlock` window open.
+3. **Monitor live (`/watch`)** — Watch active sessions, symbol contract edits, write guardrails, and merge hand-offs directly inside the terminal (or `/watch web` for the browser coordination graph). In Claude Code, a live 2-second status badge also appears right below your prompt:
+
+```text
+┃¦┃ seamlock ● on · 3 sessions
+```
+
+### Interactive Slash Commands
+
+| Command | What It Does |
+|---|---|
+| `/repos` | Scan your machine for git repos, switch active repo, and jump straight to launching an agent |
+| `/open [editor]` | Start Seamlock and launch Claude Code, OpenCode, Cursor, Antigravity, Codex, Windsurf, Gemini, or VS Code in this repo (auto-sets up unconfigured editors) |
+| `/up` / `/down` | Start or stop Seamlock's zero-footprint background daemon for the active repo |
+| `/watch` | Open the native in-CLI Live Watch dashboard (`Esc` returns to Home; `/watch web` opens the browser view with auto-free-port fallback) |
+| `/setup [editor]` | Wire MCP + ambient hooks + Claude Code `statusLine` for all detected editors or a specific one |
+| `/editors` | Interactive 8-editor setup picker with live detected/configured status |
+| `/status` | Refresh live repository, daemon, session count, and editor status |
+| `/update` | Registry-verified self-upgrade (only advertises updates once your OS binary is live on npm/crates.io/GitHub Releases) with automatic in-place restart |
+| `/help` / `/quit` | Show slash commands & CLI flags, or exit (`Esc` clears input or goes back and never accidentally quits) |
 
 ---
 
@@ -72,17 +127,17 @@ Running bare `seamlock` opens the **interactive TUI hub**:
   <tr>
     <td width="50%">
       <strong>1. Multiple Interactive AI Sessions on One Repo</strong><br/>
-      Run 2–6 standalone Claude Code, OpenCode, or Cursor sessions side by side across terminals or git worktrees. Seamlock's zero-footprint <strong>Ambient Daemon</strong> (<code>seamlock daemon</code> + <code>setup --hooks</code>) injects a Personalized PageRank task brief on prompt submit, guards overlapping writes in microseconds at <code>PreToolUse</code>, and shows a live status badge (<code>┃¦┃ seamlock ● on · 3 sessions</code>) right in Claude Code.
+      Run 2–6 standalone Claude Code, OpenCode, or Cursor sessions side by side in separate terminals or git worktrees. Seamlock's zero-footprint <strong>Ambient Daemon</strong> (<code>/up</code> + <code>/setup</code>) registers sessions on <code>SessionStart</code>, injects a Personalized PageRank task briefing on <code>UserPromptSubmit</code>, intercepts overlapping writes in microseconds at <code>PreToolUse</code>, and displays a live <code>┃¦┃ seamlock ● on</code> status badge in Claude Code.
     </td>
     <td width="50%">
       <strong>2. Autonomous Parallel Agent Swarms</strong><br/>
-      Feed a sprint's tickets in <code>tasks.json</code> (or multi-wave <code>--milestones</code>) to <code>seamlock run</code>. Seamlock spawns isolated worktrees, coordinates live contract &amp; region hand-offs, holds agents at the finish gate until their call sites conform and tests pass, and outputs an auditable <strong>Merge-Readiness Pack</strong> (<code>mrp.md</code> / <code>mrp.json</code>).
+      Hand a sprint's tickets in <code>tasks.json</code> (or multi-wave <code>--milestones</code>) to <code>seamlock run</code>. Seamlock spawns isolated worktrees, coordinates live symbol contracts &amp; edit regions, holds agents at the finish gate until call sites conform and tests pass, and outputs an auditable <strong>Merge-Readiness Pack</strong> (<code>mrp.md</code> / <code>mrp.json</code>).
     </td>
   </tr>
   <tr>
     <td width="50%">
       <strong>3. Token-Efficient Symbol Navigation via MCP</strong><br/>
-      Give any MCP client surgical codebase tools: <code>seamlock_brief</code> (PageRank-ranked task context), <code>seamlock_symbols</code> (~10× fewer tokens than reading whole files), <code>seamlock_read_symbol</code>, <code>seamlock_edit_symbol</code> (with tree-sitter syntax validation &amp; automatic rollback), and <code>seamlock_blast_radius</code>.
+      Give any MCP client surgical codebase tools: <code>seamlock_brief</code> (PageRank-ranked task context), <code>seamlock_symbols</code> (~10× fewer tokens than reading whole files), <code>seamlock_read_symbol</code>, <code>seamlock_edit_symbol</code> (with tree-sitter syntax validation &amp; automatic rollback), <code>seamlock_blast_radius</code>, and live UP/DOWN status via <code>seamlock_status</code> &amp; <code>seamlock://status</code>.
     </td>
     <td width="50%">
       <strong>4. Cross-PR Contract CI &amp; Smart Merging</strong><br/>
@@ -99,7 +154,7 @@ Git worktrees stop parallel agents from overwriting each other's files, but they
 
 - **28%** of AI-agent pull requests on GitHub hit merge conflicts ([AgenticFlict](https://arxiv.org/abs/2604.03551)).
 - Two cooperating agents succeed **~30% less often** than one agent doing both tasks ([CooperBench](https://arxiv.org/abs/2601.13295)).
-- The nastiest failures are invisible to `git merge`: patches that **pass alone and crash together** ([arXiv:2609.25396](https://arxiv.org/abs/2609.25396)).
+- The hardest failures are invisible to `git merge`: patches that **pass alone and crash together** ([arXiv:2609.25396](https://arxiv.org/abs/2609.25396)).
 
 ```python
 # notify/email.py   (Agent A: add rate-limiting)      # auth/reset.py   (Agent B: password reset)
@@ -116,12 +171,12 @@ Seamlock treats each agent's worktree like a CPU cache and each symbol like a ca
 
 1. **Inferred footprints & PageRank briefings.** Hooks and worktree diffs map what each agent reads, writes, and calls onto a live symbol graph—no manual file claims. Turn-0 and `UserPromptSubmit` briefings rank the highest-impact symbols, signatures, and caller counts before the first edit.
 2. **Contract vs. body separation.** Every symbol is split into its public *contract* (signature, types, schema, route) and its *body*. Body edits never block anyone. Contract edits are classified as **compatible** (informational notice) or **breaking** (short lease + targeted notice with exact before/after signatures and `file:line` callers).
-3. **Span-aware write guardrails & region coherence.** `PreToolUse` intercepts true write hazards (exclusive file leases, file-existence races, active region collisions, span-overlapping contract leases) in microseconds with zero false alarms on disjoint same-file edits. Pure two-sided insertions combine automatically via AST-verified union.
+3. **Span-aware write guardrails & region coherence.** `PreToolUse` intercepts true write hazards (exclusive file leases, file-existence races, active region collisions, span-overlapping contract leases) in microseconds with zero false alarms on disjoint same-file edits (CRLF-safe on Windows). Pure two-sided insertions combine automatically via AST-verified union.
 4. **Finish gate, Tier-2 type checking & MRP.** An agent cannot finish while holding a stale contract, duplicate symbol, or clobbered peer hunk. Branches integrate in finish order, run diff-against-base Tier-2 checkers (`tsc`, `pyright`/`ty`, `cargo check`, `go vet`) and your test suite with $O(\log k)$ regression bisection, and emit a verified **Merge-Readiness Pack** (`mrp.md` / `mrp.json`).
 
 ---
 
-## Live Watch & Interactive Hub
+## Live Watch Demo
 
 <p align="center">
   <img src="docs/assets/seamlock-watch-demo.gif" alt="seamlock watch live terminal dashboard coordinating 12 parallel agents" width="100%" />
@@ -191,7 +246,7 @@ On the 6-agent polyglot full-stack suite, Seamlock `v0.4` achieves **30/30** wit
 
 ## MCP Integration
 
-Seamlock runs locally next to your repository as a **16-tool [MCP](https://modelcontextprotocol.io) server** with live UP/DOWN status in `initialize` instructions, `seamlock_status`, and the `seamlock://status` resource.
+Seamlock runs locally next to your repository as a **16-tool [MCP](https://modelcontextprotocol.io) server** with live **UP/DOWN** status surfaced in `initialize` instructions, `seamlock_status`, and the `seamlock://status` MCP resource.
 
 ### Connect Your Client in One Command
 
@@ -222,8 +277,8 @@ seamlock setup --hooks
 | **Merging &amp; Protocol** | `seamlock_smart_merge` | Producer-first merge with AST-verified insertion union, `--type-check`, and $O(\log k)$ bisection |
 | | `seamlock_negotiate` | Propose a signature adjustment to a symbol's live lease holder |
 | | `seamlock_ack` | Acknowledge a peer's contract change after adapting call sites |
-| **Team Orchestration** | `seamlock_run` | Launch a coordinated parallel agent run (`tasks.json` or multi-wave `--milestones`) |
-| | `seamlock_status` | Live daemon UP/DOWN status, active sessions, agent progress, holds, and events |
+| **Orchestration &amp; Status** | `seamlock_run` | Launch a coordinated parallel agent run (`tasks.json` or multi-wave `--milestones`) |
+| | `seamlock_status` | Live daemon UP/DOWN status, active sessions, agent progress, holds, and runs |
 | | `seamlock_result` | Fetch final run summary and Merge-Readiness Pack (`mrp.md` / `mrp.json`) |
 | | `seamlock_cancel` | Stop an active run and clean up worktrees |
 
@@ -237,7 +292,8 @@ Requires git >= 2.38 (2.44+ recommended for `git merge-file --diff-algorithm`; R
 seamlock                                         # interactive TUI hub (/repos, /open, /setup, /watch, /update)
 seamlock setup [--client <name>] [--hooks]       # connect MCP + ambient hooks + Claude Code statusLine
 seamlock daemon start|status|stop                # manage zero-footprint ambient background daemon
-seamlock update [--check]                        # registry-verified self-update (npm/Homebrew/Cargo/shell)
+seamlock statusline                              # compact live status badge for editor/shell status bars
+seamlock update [--check]                        # registry-verified self-update with auto-restart
 seamlock plan --rev HEAD                         # identify shared hubs & producer-first parallel clusters
 seamlock symbols src/                            # symbol contracts & spans across 11 languages + 4 schemas
 seamlock diff old.py new.py                      # contract vs. body changes between two versions
@@ -306,7 +362,7 @@ flowchart LR
 | [`seamlock-core`](crates/seamlock-core) | Symbol contracts, body digests, MESI-style coherence protocol, leases, duplicate-symbol guard, finish gate, exhaustive BFS model checker |
 | [`seamlock-lang`](crates/seamlock-lang) | Tree-sitter &amp; schema front-ends (11 languages + 4 schemas), incremental `RepoIndex`, Personalized PageRank briefing, HTTP route linking |
 | [`seamlock-git`](crates/seamlock-git) | Git plumbing, in-memory `merge-tree`, patience/diff3 AST-verified insertion union, worktree snapshots, optional `mergiraf` driver |
-| [`seamlock-cli`](crates/seamlock-cli) | `seamlock` binary: interactive TUI hub, ambient daemon, 16-tool MCP server, Live Watch (TUI + Web), smart merge, Tier-2 typecheck, MRP |
+| [`seamlock-cli`](crates/seamlock-cli) | `seamlock` binary: interactive TUI hub, repo scanner &amp; agent launcher, ambient daemon, 16-tool MCP server, Live Watch (TUI + Web), smart merge, Tier-2 typecheck, MRP |
 
 Docs: [Design](docs/design.md) · [Tech Stack](docs/tech-stack.md) · [Roadmap](docs/roadmap.md) · [Related Work](docs/research/related-work.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

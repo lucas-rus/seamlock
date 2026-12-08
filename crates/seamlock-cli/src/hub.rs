@@ -383,7 +383,7 @@ fn run_update_inner(check_only: bool) -> Result<bool> {
         InstallMethod::Standalone => {
             if cfg!(windows) {
                 println!(
-                    "Run in PowerShell to upgrade:\n  irm https://raw.githubusercontent.com/lucas-rus/seamlock/main/scripts/install.ps1 | iex"
+                    "Run in PowerShell to upgrade:\n  irm https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.ps1 | iex"
                 );
                 return Ok(false);
             }
@@ -391,7 +391,7 @@ fn run_update_inner(check_only: bool) -> Result<bool> {
             Command::new("sh")
                 .args([
                     "-c",
-                    "curl -fsSL https://raw.githubusercontent.com/lucas-rus/seamlock/main/scripts/install.sh | sh",
+                    "curl -fsSL https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.sh | sh",
                 ])
                 .status()
                 .context("running standalone installer")?

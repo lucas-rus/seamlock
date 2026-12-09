@@ -1356,7 +1356,8 @@ impl App {
         }
         let cleaned = cmd.trim_start_matches('/');
         let parts: Vec<&str> = cleaned.split_whitespace().collect();
-        match parts.first().copied().unwrap_or("") {
+        let head = parts.first().copied().unwrap_or("");
+        match head {
             "q" | "quit" | "exit" => self.quit = true,
             "home" | "back" => {
                 self.view = View::Home;
@@ -1471,10 +1472,10 @@ impl App {
                 if crate::plugin::is_teams_active() =>
             {
                 let rest: Vec<String> = parts.into_iter().skip(1).map(str::to_owned).collect();
-                let fwd: Vec<String> = if matches!(cmd, "team" | "teams") {
+                let fwd: Vec<String> = if matches!(head, "team" | "teams") {
                     if rest.is_empty() { vec!["status".into()] } else { rest }
                 } else {
-                    let mut v = vec![cmd.to_owned()];
+                    let mut v = vec![head.to_owned()];
                     v.extend(rest);
                     v
                 };

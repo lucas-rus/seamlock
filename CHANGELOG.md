@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.22] - 2026-12-09
+- **Fix Multi-Word Plugin Slash Dispatch (`hub.rs`):** fixed subcommand extraction in `execute_command` so multi-word plugin slash commands (e.g. `/teams init`) split cleanly into separate argv tokens instead of passing the full line as one argument.
+
 ## [0.4.21] - 2026-12-09
 - **Full Plugin Command Routing in TUI (`hub.rs`):** when an external plugin is active and signed in, typing `/` immediately displays plugin commands alongside core commands, and all subcommands (both captured and interactive) route cleanly from the interactive TUI.
 

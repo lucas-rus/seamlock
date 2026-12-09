@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.25] - 2026-12-09
+- **Unified `/update` for Core + External Plugin (`hub.rs`, `plugin.rs`):** running `/update` (or `seamlock update`) now also checks and updates the installed external plugin binary by SHA-256 checksum whenever signed in, with zero extra network calls for non-signed-in users.
+
 ## [0.4.24] - 2026-12-09
 - **Cleaner TUI Slash Menu (`hub.rs`, `plugin.rs`):** deduplicated plugin slash autocomplete entries and passed `SEAMLOCK_TUI=1` so plugin output hints match the TUI slash syntax.
 

@@ -374,11 +374,13 @@ fn run_update_inner(check_only: bool) -> Result<bool> {
         }
         Some(ver) => {
             println!("Seamlock v{CURRENT_VERSION} is up to date (latest: v{ver}).");
-            return Ok(false);
+            let plugin_updated = crate::plugin::update_teams_plugin_if_needed(check_only).unwrap_or(false);
+            return Ok(plugin_updated);
         }
         None => {
             println!("No downloadable update available right now (current: v{CURRENT_VERSION}).");
-            return Ok(false);
+            let plugin_updated = crate::plugin::update_teams_plugin_if_needed(check_only).unwrap_or(false);
+            return Ok(plugin_updated);
         }
     }
     if check_only {
@@ -441,6 +443,7 @@ fn run_update_inner(check_only: bool) -> Result<bool> {
         anyhow::bail!("upgrade command exited with status {status}");
     }
     println!("Seamlock updated successfully.");
+    let _ = crate::plugin::update_teams_plugin_if_needed(false);
     Ok(true)
 }
 

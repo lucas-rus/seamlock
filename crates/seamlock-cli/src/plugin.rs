@@ -297,8 +297,58 @@ fn install_teams_plugin() -> Result<PathBuf> {
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     }
     std::fs::rename(&staged, &dest)?;
+    if let Some(expected) = sha256.as_deref().filter(|s| !s.is_empty()) {
+        let _ = std::fs::write(dest.with_extension("sha256"), expected.trim());
+    }
     eprintln!("✓ Installed seamlock-teams {version} to {}", dest.display());
     Ok(dest)
+}
+
+/// Check and update the installed external plugin binary when signed in.
+/// Returns `Ok(true)` if the plugin was updated, `Ok(false)` if already up to date or inactive.
+pub fn update_teams_plugin_if_needed(check_only: bool) -> Result<bool> {
+    if !is_teams_active() {
+        return Ok(false);
+    }
+    let plat = platform_key()?;
+    let dist_url = std::env::var("SEAMLOCK_TEAMS_DIST_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TEAMS_DIST_URL.to_owned());
+    let manifest_url = format!("{}/api/v1/cli/latest", dist_url.trim_end_matches('/'));
+    let manifest_out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "1",
+            "--retry-connrefused",
+            &manifest_url,
+        ])
+        .output()
+        .with_context(|| format!("fetching {manifest_url}"))?;
+    if !manifest_out.status.success() {
+        return Ok(false);
+    }
+    let manifest_str = String::from_utf8(manifest_out.stdout).context("non-UTF-8 plugin manifest")?;
+    let (version, _url, sha256) = parse_manifest_asset(&manifest_str, plat)?;
+    let dest = plugin_bin_path()?;
+    let saved_sha = std::fs::read_to_string(dest.with_extension("sha256"))
+        .ok()
+        .map(|s| s.trim().to_owned());
+    if let (Some(cur), Some(remote)) = (saved_sha.as_deref(), sha256.as_deref())
+        && cur.eq_ignore_ascii_case(remote.trim())
+        && dest.is_file()
+    {
+        return Ok(false);
+    }
+    if check_only {
+        println!("Plugin update available: {version}");
+        return Ok(false);
+    }
+    install_teams_plugin()?;
+    Ok(true)
 }
 
 #[cfg(test)]

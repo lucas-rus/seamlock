@@ -1324,23 +1324,73 @@ impl App {
         }
     }
 
+    /// Resolve the best directory for Live Watch: checks active MCP runs
+    /// (`.seamlock/mcp/<run_id>/<inner>`), CLI runs (`.seamlock/runs/<run_id>`),
+    /// and the repo's ambient daemon dir (`~/.seamlock/daemons/<repo_key>`),
+    /// preferring whichever has the newest non-empty `events.jsonl`.
     fn resolve_watch_dir(&self) -> Option<PathBuf> {
-        let runs_dir = self.cwd.join(".seamlock/runs");
-        self.snap
-            .repo_key
-            .as_deref()
-            .and_then(|k| ambient::daemon_dir(k).ok())
-            .or_else(|| runs_dir.exists().then_some(runs_dir))
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mcp_root = self.cwd.join(".seamlock/mcp");
+        if let Ok(rd) = std::fs::read_dir(&mcp_root) {
+            for run_entry in rd.flatten() {
+                let rp = run_entry.path();
+                if rp.join("events.jsonl").is_file() {
+                    candidates.push(rp);
+                } else if let Ok(inner_rd) = std::fs::read_dir(&rp) {
+                    for inner in inner_rd.flatten() {
+                        let ip = inner.path();
+                        if ip.join("events.jsonl").is_file() {
+                            candidates.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+        let runs_root = self.cwd.join(".seamlock/runs");
+        if let Ok(rd) = std::fs::read_dir(&runs_root) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.join("events.jsonl").is_file() {
+                    candidates.push(p);
+                }
+            }
+        }
+        let ambient_dir = self.snap.repo_key.as_deref().and_then(|k| ambient::daemon_dir(k).ok());
+        if let Some(ref ad) = ambient_dir
+            && ad.join("events.jsonl").is_file()
+        {
+            candidates.push(ad.clone());
+        }
+
+        let score = |dir: &Path| -> (bool, SystemTime) {
+            let ev = dir.join("events.jsonl");
+            let meta = std::fs::metadata(&ev).ok();
+            let non_empty = meta.as_ref().is_some_and(|m| m.len() > 0);
+            let ev_t = meta.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
+            let hb_t = std::fs::metadata(dir.join("heartbeat"))
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            let latest = if non_empty { ev_t.max(hb_t) } else { ev_t };
+            (non_empty, latest)
+        };
+
+        candidates
+            .into_iter()
+            .max_by_key(|d| score(d))
+            .or(ambient_dir)
+            .or_else(|| runs_root.exists().then_some(runs_root))
     }
 
     fn refresh_watch(&mut self) {
+        if let Some(best) = self.resolve_watch_dir() {
+            self.watch_dir = Some(best);
+        }
         let Some(dir) = self.watch_dir.clone() else {
             return;
         };
-        let follow = !dir.join("events.jsonl").exists();
         if let Ok(newest) = crate::watch::resolve(&dir)
-            && (self.watch_follower.is_none()
-                || (follow && self.watch_follower.as_ref().is_some_and(|f| f.run != newest)))
+            && self.watch_follower.as_ref().is_none_or(|f| f.run != newest)
         {
             self.watch_follower = Some(crate::watch::Follower::new(newest));
         }

@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.29] - 2026-12-09
+- **Auto-Follow Active MCP & CLI Runs in `/watch` (`hub.rs`):** `resolve_watch_dir` and `refresh_watch` now scan `.seamlock/mcp/<run_id>/<inner>`, `.seamlock/runs/<run_id>`, and the ambient daemon directory, automatically locking onto the newest active run (such as a `seamlock_run` swarm launched from OpenCode or Claude Code) instead of staying stuck on an empty ambient daemon log.
+
 ## [0.4.28] - 2026-12-09
 - **Full-Screen `v0.3.2`-Style Live Watch Inside the New TUI (`hub.rs`, `live.rs`, `watch.rs`, `ambient.rs`):** Ambient Mode now logs live tool & prompt actions (`Edit`, `Write`, `Read`, `Bash`, `Grep`, `Prompt`) so Live Watch renders the exact `⎿  4s ago  Edit src/...` detail lines and edit counters under every active session, uses compact readable session names (`<repo>-<4chars>` instead of full UUIDs), and hides the hub activity log while on `/watch` so Live Watch uses the full terminal height while keeping `Esc` back and the bottom `/` slash prompt.
 

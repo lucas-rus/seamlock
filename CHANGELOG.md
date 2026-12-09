@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.23] - 2026-12-09
+- **Simultaneous Signed-In Setup & `/login` Command (`hub.rs`):** `/setup` (and the interactive editor picker) now automatically runs external plugin editor setup alongside local Seamlock setup when signed in (while non-signed-in users stay strictly on local Seamlock), and `/login` is surfaced in the `/` menu (private-beta gated).
+
 ## [0.4.22] - 2026-12-09
 - **Fix Multi-Word Plugin Slash Dispatch (`hub.rs`):** fixed subcommand extraction in `execute_command` so multi-word plugin slash commands (e.g. `/teams init`) split cleanly into separate argv tokens instead of passing the full line as one argument.
 

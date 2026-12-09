@@ -83,6 +83,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/setup vscode", "Configure VS Code / Copilot (.vscode/mcp.json)"),
     ("/editors", "Open interactive 8-editor setup picker"),
     ("/status", "Refresh live repository, daemon, and editor status"),
+    ("/login", "Sign in to Seamlock (private beta)"),
     ("/update", "Check for new Seamlock releases and upgrade"),
     ("/help", "Show slash commands and CLI reference"),
     ("/quit", "Exit Seamlock interactive hub"),
@@ -1209,6 +1210,33 @@ impl App {
             }
             Err(e) => self.push_log(false, format!("Setup failed: {e}")),
         }
+        if crate::plugin::is_teams_active() && self.snap.repo_name.is_some() {
+            let target = match client {
+                setup::ClientTarget::All => "auto",
+                setup::ClientTarget::Claude => "claude",
+                setup::ClientTarget::Opencode => "opencode",
+                setup::ClientTarget::Cursor => "cursor",
+                setup::ClientTarget::Antigravity => "antigravity",
+                setup::ClientTarget::Codex => "codex",
+                setup::ClientTarget::Windsurf => "windsurf",
+                setup::ClientTarget::GeminiCli => "gemini",
+                setup::ClientTarget::Vscode => "vscode",
+            };
+            let args = vec!["setup".to_owned(), target.to_owned()];
+            match crate::plugin::run_teams_capture(&self.cwd, &args) {
+                Ok((ok, out)) => {
+                    for line in out.lines().take(8) {
+                        if !line.trim().is_empty() {
+                            self.push_log(ok, line.to_owned());
+                        }
+                    }
+                    if ok && let Some(badge) = crate::plugin::signed_in_badge() {
+                        self.push_log(true, format!("Synced editor setup for signed-in account ({badge})."));
+                    }
+                }
+                Err(e) => self.push_log(false, format!("Plugin setup failed: {e}")),
+            }
+        }
         self.snap = LiveSnap::poll(&self.cwd);
         self.last_poll = Instant::now();
     }
@@ -1465,6 +1493,24 @@ impl App {
             "help" => {
                 self.view = View::Help;
                 self.selected = 0;
+            }
+            "login" => {
+                let beta_enabled = std::env::var("SEAMLOCK_TEAMS_BETA")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+                if crate::plugin::is_teams_active() || beta_enabled {
+                    let mut fwd = vec!["login".to_owned()];
+                    fwd.extend(parts.into_iter().skip(1).map(str::to_owned));
+                    self.pending_external = Some(ExternalAction::Teams {
+                        args: fwd,
+                        dir: self.cwd.clone(),
+                    });
+                } else {
+                    self.push_log(
+                        false,
+                        "Sign-in is currently in private beta (invite-only). Early access: https://seamlock.io",
+                    );
+                }
             }
             "team" | "teams" | "init" | "join" | "invite" | "members" | "who" | "teammates" | "say" | "kick"
             | "spawn" | "swarm" | "agents" | "prune" | "handoff" | "takeover" | "integrate" | "sync" | "negotiate"

@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.30] - 2026-12-09
+- **Stable Live Watch Focus (`hub.rs`):** stopped `/watch` from flipping between an active `seamlock_run` swarm and an idle ambient daemon by giving active runs (fresh heartbeat + no `report.md`) strict priority and sorting by `events.jsonl` mtime rather than ambient heartbeat mtime.
+
 ## [0.4.29] - 2026-12-09
 - **Auto-Follow Active MCP & CLI Runs in `/watch` (`hub.rs`):** `resolve_watch_dir` and `refresh_watch` now scan `.seamlock/mcp/<run_id>/<inner>`, `.seamlock/runs/<run_id>`, and the ambient daemon directory, automatically locking onto the newest active run (such as a `seamlock_run` swarm launched from OpenCode or Claude Code) instead of staying stuck on an empty ambient daemon log.
 

@@ -1362,17 +1362,21 @@ impl App {
             candidates.push(ad.clone());
         }
 
-        let score = |dir: &Path| -> (bool, SystemTime) {
+        let ambient_ref = ambient_dir.clone();
+        let score = |dir: &Path| -> (bool, bool, SystemTime) {
             let ev = dir.join("events.jsonl");
             let meta = std::fs::metadata(&ev).ok();
             let non_empty = meta.as_ref().is_some_and(|m| m.len() > 0);
             let ev_t = meta.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
-            let hb_t = std::fs::metadata(dir.join("heartbeat"))
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(UNIX_EPOCH);
-            let latest = if non_empty { ev_t.max(hb_t) } else { ev_t };
-            (non_empty, latest)
+            let is_ambient = ambient_ref.as_deref() == Some(dir);
+            let is_active_run = !is_ambient
+                && !dir.join("report.md").exists()
+                && std::fs::metadata(dir.join("heartbeat"))
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age.as_secs() <= 30);
+            (is_active_run, non_empty, ev_t)
         };
 
         candidates

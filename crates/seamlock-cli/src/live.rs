@@ -1542,6 +1542,10 @@ fn user_prompt_submit(shared: &Shared, agent: &str, input: &Value) -> (String, i
     };
     ensure_revision_unlocked(shared, &base);
     let mut st = shared.lock().expect("state");
+    if st.ambient && !prompt.is_empty() {
+        let short: String = prompt.lines().next().unwrap_or("").trim().chars().take(64).collect();
+        log_ambient_action(&mut st, agent, "say", format!("Prompt: {short}"));
+    }
     let mut parts: Vec<String> = Vec::new();
     if !prompt.is_empty() {
         let brief = st
@@ -1841,12 +1845,80 @@ fn live_status(shared: &Shared) -> (String, i32) {
     )
 }
 
+fn log_ambient_action(st: &mut State, agent: &str, kind: &str, what: String) {
+    if !st.ambient || what.is_empty() {
+        return;
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    st.log(
+        "action",
+        json!({ "agent": agent, "kind": kind, "what": what, "ms": ms }),
+    );
+}
+
+fn summarize_tool_action(worktree: &Path, tool: &str, input: &Value) -> Option<(&'static str, String)> {
+    let rel_file = |ptr: &str| {
+        input.pointer(ptr).and_then(Value::as_str).map(|p| {
+            relative(worktree, Path::new(p)).unwrap_or_else(|| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(p)
+                    .to_owned()
+            })
+        })
+    };
+    let file = rel_file("/tool_input/file_path").or_else(|| rel_file("/tool_input/path"));
+    match tool {
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            Some(("edit", format!("{tool} {}", file.unwrap_or_default()).trim().to_owned()))
+        }
+        "Read" => Some(("read", format!("Read {}", file.unwrap_or_default()).trim().to_owned())),
+        "Bash" => {
+            let cmd = input
+                .pointer("/tool_input/command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim();
+            let short: String = cmd.chars().take(60).collect();
+            Some(("shell", format!("$ {short}")))
+        }
+        "Grep" | "Glob" => {
+            let pat = input
+                .pointer("/tool_input/pattern")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some(("search", format!("{tool} {pat}").trim().to_owned()))
+        }
+        other if !other.is_empty() => Some((
+            "other",
+            match file {
+                Some(f) => format!("{other} {f}"),
+                None => other.to_owned(),
+            },
+        )),
+        _ => None,
+    }
+}
+
 fn post_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
     let tool = input.get("tool_name").and_then(Value::as_str).unwrap_or("");
     let (run_regions, warm_base) = {
         let mut st = shared.lock().expect("state");
         if !st.agents.contains_key(agent) {
             return (String::new(), 0);
+        }
+        if st.ambient {
+            let wt = st.agents[agent].worktree.clone();
+            if let Some((kind, what)) = summarize_tool_action(&wt, tool, input) {
+                log_ambient_action(&mut st, agent, kind, what);
+            }
         }
         if let Some(sid) = input.get("session_id").and_then(Value::as_str)
             && let Some(a) = st.agents.get_mut(agent)

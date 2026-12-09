@@ -175,6 +175,36 @@ impl WatchState {
                 self.ambient_sessions.remove(&who);
                 self.say(t, format!("left      {who} disconnected"));
             }
+            "action" => {
+                let who = s(&d, "agent");
+                let what = d.get("what").and_then(Value::as_str).unwrap_or("").to_owned();
+                if !what.is_empty() {
+                    let ms = d.get("ms").and_then(Value::as_i64).unwrap_or_else(now_ms);
+                    let kind = match d.get("kind").and_then(Value::as_str).unwrap_or("other") {
+                        "shell" => crate::activity::Kind::Shell,
+                        "read" => crate::activity::Kind::Read,
+                        "edit" => crate::activity::Kind::Edit,
+                        "search" => crate::activity::Kind::Search,
+                        "web" => crate::activity::Kind::Web,
+                        "plan" => crate::activity::Kind::Plan,
+                        "say" => crate::activity::Kind::Say,
+                        _ => crate::activity::Kind::Other,
+                    };
+                    let a = self.agent(&who, t);
+                    if matches!(a.state, AgentState::Blocked(_) | AgentState::Waiting { .. }) {
+                        a.state = AgentState::Working;
+                    }
+                    let act = self.activity.entry(who).or_default();
+                    act.tools += 1;
+                    if kind == crate::activity::Kind::Edit {
+                        act.edits += 1;
+                    }
+                    act.actions.push_back(crate::activity::Action { ms, kind, what });
+                    while act.actions.len() > 40 {
+                        act.actions.pop_front();
+                    }
+                }
+            }
             "footprint" => {
                 let a = self.agent(&s(&d, "agent"), t);
                 a.edits += 1;

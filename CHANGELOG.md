@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.28] - 2026-12-09
+- **Full-Screen `v0.3.2`-Style Live Watch Inside the New TUI (`hub.rs`, `live.rs`, `watch.rs`, `ambient.rs`):** Ambient Mode now logs live tool & prompt actions (`Edit`, `Write`, `Read`, `Bash`, `Grep`, `Prompt`) so Live Watch renders the exact `⎿  4s ago  Edit src/...` detail lines and edit counters under every active session, uses compact readable session names (`<repo>-<4chars>` instead of full UUIDs), and hides the hub activity log while on `/watch` so Live Watch uses the full terminal height while keeping `Esc` back and the bottom `/` slash prompt.
+
 ## [0.4.27] - 2026-12-09
 - **Fix Stale Zombie Sessions in Ambient Live Watch (`setup.rs`, `live.rs`, `watch.rs`, `web.rs`, `ambient.rs`):** wired Claude Code's `SessionEnd` hook (`session_end` event) so closed sessions disconnect immediately, added automatic 15-minute idle eviction for crashed/force-killed ambient sessions in both the daemon and Live Watch (TUI + Web), reset `events.jsonl` on fresh daemon startup so historical sessions from previous days are never replayed, and rendered quiet ambient sessions as muted `○ idle` instead of spinning `✳ working`.
 

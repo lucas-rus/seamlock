@@ -2046,7 +2046,7 @@ impl App {
                     SetForegroundColor(C_MUTE),
                     crossterm::style::Print("(press Esc to go back · /watch web for browser view)\r\n\r\n"),
                 )?;
-                let watch_h = (rows as usize).saturating_sub(17).max(6);
+                let watch_h = (rows as usize).saturating_sub(11).max(8);
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
@@ -2125,30 +2125,32 @@ impl App {
             }
         }
 
-        // Recent activity log (scales up on taller terminals)
-        let log_cap = if rows >= 34 {
-            6
-        } else if rows >= 26 {
-            4
-        } else {
-            2
-        };
-        queue!(
-            out,
-            crossterm::style::Print("\r\n"),
-            SetForegroundColor(C_BORDER),
-            crossterm::style::Print(format!("  {rule}\r\n")),
-        )?;
-        for log in self.logs.iter().rev().take(log_cap).rev() {
-            let (mark, col) = if log.ok { ("✓", C_GREEN) } else { ("✗", C_RED) };
-            let txt = fit_str(&log.text, width.saturating_sub(4));
+        // Recent activity log (hidden in Live Watch so the watch dashboard gets full terminal height)
+        if self.view != View::Watch {
+            let log_cap = if rows >= 34 {
+                6
+            } else if rows >= 26 {
+                4
+            } else {
+                2
+            };
             queue!(
                 out,
-                SetForegroundColor(col),
-                crossterm::style::Print(format!("  {mark} ")),
-                SetForegroundColor(C_MUTE),
-                crossterm::style::Print(format!("{txt}\r\n")),
+                crossterm::style::Print("\r\n"),
+                SetForegroundColor(C_BORDER),
+                crossterm::style::Print(format!("  {rule}\r\n")),
             )?;
+            for log in self.logs.iter().rev().take(log_cap).rev() {
+                let (mark, col) = if log.ok { ("✓", C_GREEN) } else { ("✗", C_RED) };
+                let txt = fit_str(&log.text, width.saturating_sub(4));
+                queue!(
+                    out,
+                    SetForegroundColor(col),
+                    crossterm::style::Print(format!("  {mark} ")),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print(format!("{txt}\r\n")),
+                )?;
+            }
         }
 
         // Claude Code-style interactive command prompt bar at bottom

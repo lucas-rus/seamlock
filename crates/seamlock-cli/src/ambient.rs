@@ -341,6 +341,7 @@ pub fn auto_hook_client(event: &str, explicit_agent: Option<&str>) -> i32 {
         }
     };
 
+    let wt_name = worktree_root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
     let agent = explicit_agent
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -350,18 +351,11 @@ pub fn auto_hook_client(event: &str, explicit_agent: Option<&str>) -> i32 {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(|s| {
-                    let short: String = s
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                        .take(16)
-                        .collect();
-                    format!("session-{short}")
+                    let short: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).take(4).collect();
+                    format!("{wt_name}-{short}")
                 })
         })
-        .unwrap_or_else(|| {
-            let wt_name = worktree_root.file_name().and_then(|s| s.to_str()).unwrap_or("ambient");
-            format!("ambient-{wt_name}")
-        });
+        .unwrap_or_else(|| format!("{wt_name}-session"));
 
     let Ok(mut stream) = TcpStream::connect(&info.addr) else {
         return 0;

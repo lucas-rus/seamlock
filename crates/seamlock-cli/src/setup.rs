@@ -283,6 +283,7 @@ pub fn write_claude_ambient_hooks(path: &Path, exe: &str) -> Result<String> {
         }
     };
     upsert(hooks, "SessionStart", "*", 10);
+    upsert(hooks, "SessionEnd", "*", 10);
     upsert(hooks, "UserPromptSubmit", "*", 10);
     upsert(hooks, "PreToolUse", "Edit|Write|MultiEdit|NotebookEdit", 10);
     upsert(hooks, "PostToolUse", "*", 30);

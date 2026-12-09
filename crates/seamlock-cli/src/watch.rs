@@ -67,10 +67,16 @@ pub struct AgentView {
     pub last: f64,
 }
 
+/// Ambient sessions idle longer than this (15 minutes) are hidden from Live Watch
+/// so closed/crashed terminals from hours ago never clutter the active dashboard.
+pub const AMBIENT_IDLE_HIDE_SECS: f64 = 15.0 * 60.0;
+
 /// Everything the dashboard shows, folded from the event log.
 #[derive(Debug, Default)]
 pub struct WatchState {
     pub agents: BTreeMap<String, AgentView>,
+    /// Agents introduced dynamically via `session_join` (ambient mode).
+    pub ambient_sessions: std::collections::BTreeSet<String>,
     pub feed: VecDeque<(f64, String)>,
     pub elapsed: f64,
     pub done: bool,
@@ -155,12 +161,19 @@ impl WatchState {
             "session_join" => {
                 let who = s(&d, "agent");
                 let branch = d.get("branch").and_then(Value::as_str).unwrap_or("");
+                self.ambient_sessions.insert(who.clone());
                 self.agent(&who, t).state = AgentState::Working;
                 if branch.is_empty() {
                     self.say(t, format!("joined    {who} connected"));
                 } else {
                     self.say(t, format!("joined    {who} connected ({branch})"));
                 }
+            }
+            "session_end" => {
+                let who = s(&d, "agent");
+                self.agents.remove(&who);
+                self.ambient_sessions.remove(&who);
+                self.say(t, format!("left      {who} disconnected"));
             }
             "footprint" => {
                 let a = self.agent(&s(&d, "agent"), t);
@@ -525,7 +538,6 @@ pub fn render_view(st: &WatchState, title: &str, view: &View) -> String {
         }
     };
     let width = view.width.max(40);
-    let finished = st.agents.values().filter(|a| a.state == AgentState::Finished).count();
     let dead = st.heartbeat.is_some_and(|hb| hb > HEARTBEAT_STALE);
     let (status, status_code) = match (st.done, st.heartbeat, st.idle) {
         (true, _, _) => ("complete".to_owned(), "32"),
@@ -589,8 +601,23 @@ pub fn render_view(st: &WatchState, title: &str, view: &View) -> String {
         };
         head.push((plain, painted));
     }
-    let count = |f: &dyn Fn(&AgentState) -> bool| st.agents.values().filter(|a| f(&a.state)).count();
-    let mut tally = vec![format!("{finished}/{} finished", st.agents.len())];
+    let visible_agents: Vec<(&String, &AgentView)> = st
+        .agents
+        .iter()
+        .filter(|(name, a)| {
+            !(st.ambient_sessions.contains(*name) && !st.done && (now - a.last) > AMBIENT_IDLE_HIDE_SECS)
+        })
+        .collect();
+    let visible_finished = visible_agents
+        .iter()
+        .filter(|(_, a)| a.state == AgentState::Finished)
+        .count();
+    let count = |f: &dyn Fn(&AgentState) -> bool| visible_agents.iter().filter(|(_, a)| f(&a.state)).count();
+    let mut tally = if !st.ambient_sessions.is_empty() && visible_finished == 0 {
+        vec![format!("{} active session(s)", visible_agents.len())]
+    } else {
+        vec![format!("{visible_finished}/{} finished", visible_agents.len())]
+    };
     for (n, label) in [
         (
             count(&|s| matches!(s, AgentState::Working | AgentState::Checking)),
@@ -624,12 +651,23 @@ pub fn render_view(st: &WatchState, title: &str, view: &View) -> String {
     out_lines.push(paint("2", &format!("╰{bar}╯")));
 
     // Agents: one row each, and what the agent last did under it.
-    let name_w = st.agents.keys().map(|n| n.chars().count()).max().unwrap_or(5).max(5);
+    let name_w = visible_agents
+        .iter()
+        .map(|(n, _)| n.chars().count())
+        .max()
+        .unwrap_or(5)
+        .max(5);
     let mut gone: Vec<String> = Vec::new();
     let mut stalled: Vec<(String, u64)> = Vec::new();
     let mut rows: Vec<(String, Option<String>, bool)> = Vec::new(); // (row, detail, finished)
-    for (name, a) in &st.agents {
-        let (state, code, alarm) = agent_status(st, name, a, now);
+    for (name, a) in visible_agents {
+        let is_idle_ambient =
+            st.ambient_sessions.contains(name) && a.state == AgentState::Working && (now - a.last) > QUIET_SECS;
+        let (state, code, alarm) = if is_idle_ambient {
+            (format!("idle ({})", mmss(now - a.last)), "2", None)
+        } else {
+            agent_status(st, name, a, now)
+        };
         match alarm {
             Some(Alarm::Gone) => gone.push(name.clone()),
             Some(Alarm::Stalled(secs)) => stalled.push((name.clone(), secs)),
@@ -640,6 +678,7 @@ pub fn render_view(st: &WatchState, title: &str, view: &View) -> String {
             AgentState::Waiting { .. } => "◷",
             AgentState::Blocked(_) => "‖",
             AgentState::Failed(_) | AgentState::Exited => "✗",
+            AgentState::Working if is_idle_ambient => "○",
             AgentState::Working if code == "31;1" => "✗",
             AgentState::Working | AgentState::Checking if color && !st.done => {
                 SPINNER[(view.tick + name.len()) % SPINNER.len()]

@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.27] - 2026-12-09
+- **Fix Stale Zombie Sessions in Ambient Live Watch (`setup.rs`, `live.rs`, `watch.rs`, `web.rs`, `ambient.rs`):** wired Claude Code's `SessionEnd` hook (`session_end` event) so closed sessions disconnect immediately, added automatic 15-minute idle eviction for crashed/force-killed ambient sessions in both the daemon and Live Watch (TUI + Web), reset `events.jsonl` on fresh daemon startup so historical sessions from previous days are never replayed, and rendered quiet ambient sessions as muted `○ idle` instead of spinning `✳ working`.
+
 ## [0.4.26] - 2026-12-09
 - **Auto-Open Browser for Live Watch (`web.rs`):** `seamlock watch --web` (and `/watch web` in the TUI) now automatically opens the Live Watch web dashboard in your default browser on macOS, Linux, and Windows (unless `CI` or `SEAMLOCK_NO_BROWSER=1` is set).
 - **Fix OpenCode 2.x Ambient Plugin Repo Resolution (`opencode_ambient_plugin.js`):** resolve the active repository from `event.directory`/`ctx.directory`/`dirname(filePath)` instead of relying solely on the OpenCode background server's `process.cwd()`, plus case-insensitive tool matching and `apply_patch` support so OpenCode edits always appear in local Live Watch.

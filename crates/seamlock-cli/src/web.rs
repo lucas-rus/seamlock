@@ -46,6 +46,9 @@ pub fn snapshot(st: &WatchState, title: &str, run: &Path) -> Value {
     let agents: Vec<Value> = st
         .agents
         .iter()
+        .filter(|(name, a)| {
+            !(st.ambient_sessions.contains(*name) && !st.done && (now - a.last) > watch::AMBIENT_IDLE_HIDE_SECS)
+        })
         .map(|(name, a)| {
             let (text, code, alarm) = watch::agent_status(st, name, a, now);
             if let AgentState::Waiting { on, why } = &a.state {

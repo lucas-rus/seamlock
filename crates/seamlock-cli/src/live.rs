@@ -411,6 +411,8 @@ pub struct State {
     /// from hook payloads (`cwd` / `file_path`) so standalone terminals & IDE
     /// agents coordinate without `seamlock run`.
     pub ambient: bool,
+    /// Last hook timestamp for each dynamically registered ambient session (used for idle eviction).
+    ambient_last_seen: BTreeMap<String, Instant>,
     /// Last fails-together verdict per agent, keyed by (snapshot, peers).
     together_cache: HashMap<String, (String, crate::together::Verdict)>,
     revisions: HashMap<String, Arc<Snapshot>>,
@@ -464,6 +466,7 @@ impl State {
             type_check: false,
             lean: false,
             ambient: false,
+            ambient_last_seen: BTreeMap::new(),
             together_cache: HashMap::new(),
             revisions: HashMap::new(),
             log,
@@ -1402,12 +1405,56 @@ pub fn snooped_outside_worktree(st: &State, agent: &str, cmd: &str) -> Option<&'
     None
 }
 
+/// Ambient sessions with no hook activity for this long are automatically evicted
+/// from daemon status and Live Watch (handles force-killed terminals or crashed sessions).
+const AMBIENT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+
+fn remove_ambient_agent(st: &mut State, agent: &str, reason: Option<&str>) {
+    if st.agents.remove(agent).is_none() {
+        st.ambient_last_seen.remove(agent);
+        return;
+    }
+    st.ambient_last_seen.remove(agent);
+    st.waiting.remove(agent);
+    st.file_owners.retain(|_, owner| owner != agent);
+    st.file_added_by.retain(|_, owner| owner != agent);
+    st.file_deleted_by.retain(|_, owner| owner != agent);
+    st.pre_warned.retain(|(a, _, _)| a != agent);
+    let mut payload = json!({ "agent": agent });
+    if let Some(r) = reason {
+        payload["reason"] = json!(r);
+    }
+    st.log("session_end", payload);
+}
+
+fn prune_stale_ambient(st: &mut State) {
+    if !st.ambient {
+        return;
+    }
+    let now = Instant::now();
+    let stale: Vec<String> = st
+        .ambient_last_seen
+        .iter()
+        .filter(|(_, ts)| now.duration_since(**ts) >= AMBIENT_IDLE_TTL)
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in stale {
+        remove_ambient_agent(st, &name, Some("idle_timeout"));
+    }
+}
+
 fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {
     if agent.is_empty() || agent == "status" {
         return;
     }
     let need_register = {
-        let st = shared.lock().expect("state");
+        let mut st = shared.lock().expect("state");
+        if st.ambient {
+            prune_stale_ambient(&mut st);
+            if st.agents.contains_key(agent) {
+                st.ambient_last_seen.insert(agent.to_owned(), Instant::now());
+            }
+        }
         st.ambient && !st.agents.contains_key(agent)
     };
     if !need_register {
@@ -1439,6 +1486,7 @@ fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {
     let mut st = shared.lock().expect("state");
     if st.ambient && !st.agents.contains_key(agent) {
         st.add_agent(agent, worktree.clone(), branch.clone(), "ambient interactive session");
+        st.ambient_last_seen.insert(agent.to_owned(), Instant::now());
         st.log(
             "session_join",
             json!({
@@ -1451,6 +1499,13 @@ fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {
 }
 
 pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (String, i32) {
+    if event == "SessionEnd" {
+        let mut st = shared.lock().expect("state");
+        if st.ambient {
+            remove_ambient_agent(&mut st, agent, Some("session_end"));
+        }
+        return (String::new(), 0);
+    }
     if matches!(
         event,
         "SessionStart" | "PreToolUse" | "PostToolUse" | "UserPromptSubmit" | "Stop" | "Negotiate" | "Ack"
@@ -1754,7 +1809,8 @@ enum FileExistenceGate {
 }
 
 fn live_status(shared: &Shared) -> (String, i32) {
-    let st = shared.lock().expect("state");
+    let mut st = shared.lock().expect("state");
+    prune_stale_ambient(&mut st);
     let agents: Vec<Value> = st
         .agents
         .values()

@@ -121,11 +121,16 @@ pub fn serve_daemon(repo_path: &Path) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?.to_string();
 
+    let events_path = dir.join("events.jsonl");
+    // Start each daemon lifecycle with a fresh event stream so previous days'
+    // sessions are never replayed as active in Live Watch.
+    let _ = std::fs::write(&events_path, "");
+
     let mut state = State::new(
         repo,
         base.clone(),
         Mode::Enforce,
-        Some(&dir.join("events.jsonl")),
+        Some(&events_path),
         Duration::from_secs(30),
     )?;
     state.ambient = true;

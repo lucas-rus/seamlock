@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.24] - 2026-12-09
+- **Cleaner TUI Slash Menu (`hub.rs`, `plugin.rs`):** deduplicated plugin slash autocomplete entries and passed `SEAMLOCK_TUI=1` so plugin output hints match the TUI slash syntax.
+
 ## [0.4.23] - 2026-12-09
 - **Simultaneous Signed-In Setup & `/login` Command (`hub.rs`):** `/setup` (and the interactive editor picker) now automatically runs external plugin editor setup alongside local Seamlock setup when signed in (while non-signed-in users stay strictly on local Seamlock), and `/login` is surfaced in the `/` menu (private-beta gated).
 

@@ -114,10 +114,6 @@ const PLUGIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/teams leave", "Leave the team in this repo"),
     ("/teams delete", "Delete a team from the coordinator"),
     ("/teams whoami", "Show your signed-in account and plan"),
-    ("/members", "Shortcut for `/teams members`"),
-    ("/invite", "Shortcut for `/teams invite`"),
-    ("/say", "Shortcut for `/teams say <name|team> <message>`"),
-    ("/kick", "Shortcut for `/teams kick <name>`"),
 ];
 
 fn matching_slash_commands(input: &str) -> Vec<(&'static str, &'static str)> {

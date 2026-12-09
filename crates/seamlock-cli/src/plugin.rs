@@ -88,6 +88,7 @@ pub fn run_teams_capture(cwd: &Path, args: &[String]) -> Result<(bool, String)> 
         .args(args)
         .current_dir(cwd)
         .env("NO_COLOR", "1")
+        .env("SEAMLOCK_TUI", "1")
         .output()
         .with_context(|| format!("running plugin {}", bin.display()))?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();

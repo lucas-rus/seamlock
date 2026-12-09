@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.20] - 2026-12-09
+- **Signed-In Header Indicator (`hub.rs`, `plugin.rs`):** when an external plugin is active and signed in, the `seamlock` TUI header displays a live `● <username> (<plan>)` status pill next to the version string.
+
 ## [0.4.19] - 2026-12-09
 - **Interactive TUI Plugin Slash Commands (`hub.rs`, `plugin.rs`):** when an external plugin is installed and signed in, the `seamlock` TUI automatically surfaces its slash commands in the `/` autocomplete menu and routes output directly into the live activity log.
 

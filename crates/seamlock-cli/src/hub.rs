@@ -1587,6 +1587,15 @@ impl App {
             SetForegroundColor(C_MUTE),
             crossterm::style::Print(format!("  v{CURRENT_VERSION}  ·  https://seamlock.io")),
         )?;
+        if let Some(badge) = crate::plugin::signed_in_badge() {
+            queue!(
+                out,
+                SetForegroundColor(C_GREEN),
+                SetAttribute(Attribute::Bold),
+                crossterm::style::Print(format!("   ● {badge}")),
+                SetAttribute(Attribute::Reset),
+            )?;
+        }
         if let Some(ref latest) = self.snap.newer {
             queue!(
                 out,

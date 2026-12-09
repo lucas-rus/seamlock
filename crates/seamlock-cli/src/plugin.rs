@@ -64,6 +64,27 @@ pub fn is_teams_active() -> bool {
         .is_file()
 }
 
+/// Compact signed-in badge for the interactive TUI header (e.g. `"lucas-rus (pro)"`),
+/// returning `None` when not signed in so regular users see zero plugin chrome.
+pub fn signed_in_badge() -> Option<String> {
+    if !is_teams_active() {
+        return None;
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let prof = PathBuf::from(home)
+        .join(".config")
+        .join("seamlock-team")
+        .join("profile.json");
+    if let Ok(raw) = std::fs::read_to_string(&prof)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && let Some(u) = v["username"].as_str().filter(|s| !s.is_empty())
+    {
+        let plan = v["plan"].as_str().unwrap_or("free");
+        return Some(format!("{u} ({plan})"));
+    }
+    Some("signed in".into())
+}
+
 /// Run the installed plugin binary inside `cwd` and capture combined output for TUI display.
 pub fn run_teams_capture(cwd: &Path, args: &[String]) -> Result<(bool, String)> {
     let bin = find_existing_teams_bin().context("plugin binary not installed")?;

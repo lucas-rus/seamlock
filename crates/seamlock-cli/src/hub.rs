@@ -89,12 +89,28 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
 ];
 
 const PLUGIN_SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/team", "Show live team status, members, and active seams"),
-    ("/members", "List teammates and spawned agents in this team"),
-    ("/invite", "Mint a fresh 6-character expiring invite code"),
-    ("/join", "Join a team using a 6-character invite code (`/join <CODE>`)"),
-    ("/say", "Send a message to a teammate (`/say <name|team> <message>`)"),
-    ("/kick", "Remove a teammate from this team (`/kick <name>`, creator only)"),
+    ("/teams init", "Start a new multiplayer team in this repo"),
+    ("/teams join", "Join a team with a 6-character code (`/teams join <CODE>`)"),
+    ("/teams up", "Connect this clone live to the team (interactive)"),
+    ("/teams invite", "Mint a fresh 6-character expiring invite code"),
+    ("/teams members", "List teammates and spawned agents in this team"),
+    ("/teams say", "Message a teammate (`/teams say <name|team> <message>`)"),
+    ("/teams kick", "Remove a teammate from this team (creator only)"),
+    ("/teams spawn", "Spawn a concurrent local agent in its own worktree"),
+    ("/teams swarm", "Spawn multiple concurrent agents from a JSON file"),
+    ("/teams agents", "List local spawned agent worktrees"),
+    ("/teams watch --web", "Open hosted Live Watch graph in your browser"),
+    ("/teams integrate", "Integrate all teammates + print Merge-Readiness Pack"),
+    ("/teams list", "List all your hosted teams"),
+    ("/teams status", "Show live team status, members, and active seams"),
+    ("/teams setup auto", "Configure IDE hooks & MCP for this team"),
+    ("/teams leave", "Leave the team in this repo"),
+    ("/teams delete", "Delete a team from the coordinator"),
+    ("/teams whoami", "Show your signed-in account and plan"),
+    ("/members", "Shortcut for `/teams members`"),
+    ("/invite", "Shortcut for `/teams invite`"),
+    ("/say", "Shortcut for `/teams say <name|team> <message>`"),
+    ("/kick", "Shortcut for `/teams kick <name>`"),
 ];
 
 fn matching_slash_commands(input: &str) -> Vec<(&'static str, &'static str)> {
@@ -103,16 +119,26 @@ fn matching_slash_commands(input: &str) -> Vec<(&'static str, &'static str)> {
         return Vec::new();
     }
     let plugin_on = crate::plugin::is_teams_active();
-    SLASH_COMMANDS
-        .iter()
-        .chain(if plugin_on { PLUGIN_SLASH_COMMANDS.iter() } else { [].iter() })
-        .copied()
+    let iter = if plugin_on && q.starts_with("/team") {
+        PLUGIN_SLASH_COMMANDS.iter().chain(SLASH_COMMANDS.iter())
+    } else if plugin_on {
+        SLASH_COMMANDS.iter().chain(PLUGIN_SLASH_COMMANDS.iter())
+    } else {
+        SLASH_COMMANDS.iter().chain([].iter())
+    };
+    if plugin_on && q == "/" {
+        // Show top core commands + top teams commands immediately on bare `/`.
+        let mut out: Vec<(&'static str, &'static str)> = SLASH_COMMANDS.iter().take(5).copied().collect();
+        out.extend(PLUGIN_SLASH_COMMANDS.iter().take(5).copied());
+        return out;
+    }
+    iter.copied()
         .filter(|(cmd, desc)| {
             cmd.to_ascii_lowercase().starts_with(&q)
                 || cmd.to_ascii_lowercase().contains(&q[1..])
                 || desc.to_ascii_lowercase().contains(&q[1..])
         })
-        .take(7)
+        .take(10)
         .collect()
 }
 
@@ -999,6 +1025,7 @@ enum ExternalAction {
     Update,
     WatchWeb(PathBuf),
     LaunchCli { target: setup::ClientTarget, dir: PathBuf },
+    Teams { args: Vec<String>, dir: PathBuf },
 }
 
 impl App {
@@ -1432,28 +1459,71 @@ impl App {
                 self.view = View::Help;
                 self.selected = 0;
             }
-            "team" | "teams" | "members" | "who" | "teammates" | "invite" | "join" | "say" | "kick"
+            "team"
+            | "teams"
+            | "init"
+            | "join"
+            | "invite"
+            | "members"
+            | "who"
+            | "teammates"
+            | "say"
+            | "kick"
+            | "spawn"
+            | "swarm"
+            | "agents"
+            | "prune"
+            | "handoff"
+            | "takeover"
+            | "integrate"
+            | "sync"
+            | "negotiate"
+            | "ack"
+            | "work"
+            | "leave"
+            | "delete"
+            | "list"
+            | "whoami"
+            | "logout"
+            | "doctor"
                 if crate::plugin::is_teams_active() =>
             {
-                let sub = match cmd {
-                    "team" | "teams" => "status",
-                    other => other,
+                let rest: Vec<String> = parts.into_iter().skip(1).map(str::to_owned).collect();
+                let fwd: Vec<String> = if matches!(cmd, "team" | "teams") {
+                    if rest.is_empty() {
+                        vec!["status".into()]
+                    } else {
+                        rest
+                    }
+                } else {
+                    let mut v = vec![cmd.to_owned()];
+                    v.extend(rest);
+                    v
                 };
-                let mut fwd: Vec<String> = vec![sub.to_owned()];
-                fwd.extend(parts.into_iter().skip(1).map(str::to_owned));
-                match crate::plugin::run_teams_capture(&self.cwd, &fwd) {
-                    Ok((ok, out)) => {
-                        if out.is_empty() {
-                            self.push_log(ok, format!("/{cmd} completed."));
-                        } else {
-                            for line in out.lines().take(12) {
-                                if !line.trim().is_empty() {
-                                    self.push_log(ok, line.to_owned());
+                let first = fwd.first().map(String::as_str).unwrap_or("");
+                let interactive = matches!(first, "up" | "login")
+                    || (first == "watch" && !fwd.iter().any(|a| a == "--web" || a == "--once"))
+                    || (first == "delete" && !fwd.iter().any(|a| a == "--yes" || a == "-y"));
+                if interactive {
+                    self.pending_external = Some(ExternalAction::Teams {
+                        args: fwd,
+                        dir: self.cwd.clone(),
+                    });
+                } else {
+                    match crate::plugin::run_teams_capture(&self.cwd, &fwd) {
+                        Ok((ok, out)) => {
+                            if out.is_empty() {
+                                self.push_log(ok, format!("/{cmd} completed."));
+                            } else {
+                                for line in out.lines().take(16) {
+                                    if !line.trim().is_empty() {
+                                        self.push_log(ok, line.to_owned());
+                                    }
                                 }
                             }
                         }
+                        Err(e) => self.push_log(false, format!("/{cmd} failed: {e}")),
                     }
-                    Err(e) => self.push_log(false, format!("/{cmd} failed: {e}")),
                 }
             }
             other => {
@@ -2224,6 +2294,26 @@ pub fn run_hub(help_text: &str) -> Result<()> {
                 } else {
                     app.push_log(true, format!("Returned from {target:?} in {}.", shorten_home(&dir)));
                 }
+            }
+            ExternalAction::Teams { args, dir } => {
+                let prev = std::env::current_dir().ok();
+                let _ = std::env::set_current_dir(&dir);
+                let res = crate::plugin::run_teams(&args);
+                if let Some(p) = prev {
+                    let _ = std::env::set_current_dir(p);
+                }
+                match res {
+                    Ok(code) => {
+                        app.push_log(
+                            code == 0,
+                            format!("Finished `/teams {}` (exit {code}).", args.join(" ")),
+                        );
+                    }
+                    Err(e) => app.push_log(false, format!("Teams command failed: {e}")),
+                }
+                println!("\nPress Enter to return to Seamlock...");
+                let mut tmp = String::new();
+                let _ = io::stdin().read_line(&mut tmp);
             }
         }
         app.snap = LiveSnap::poll(&app.cwd);

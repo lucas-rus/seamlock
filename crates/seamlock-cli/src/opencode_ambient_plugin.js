@@ -6,7 +6,7 @@
 // zero files written inside the repository. Fails open if Seamlock is absent.
 
 import { spawnSync } from "node:child_process";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 const EXE = process.env.SEAMLOCK_EXE || "__SEAMLOCK_EXE__";
 
@@ -16,14 +16,29 @@ const TOOLS = {
   edit: "Edit",
   write: "Write",
   patch: "Edit",
+  apply_patch: "Edit",
   multiedit: "MultiEdit",
   bash: "Bash",
   shell: "Bash",
   execute: "Bash",
 };
 
-const WRITE_TOOLS = new Set(["edit", "write", "patch", "multiedit"]);
+const WRITE_TOOLS = new Set(["edit", "write", "patch", "apply_patch", "multiedit"]);
 const warnedBeforeWrite = new Set();
+
+function resolveCwd(ctx, event) {
+  const direct =
+    event?.directory ??
+    event?.cwd ??
+    event?.worktree ??
+    ctx?.directory ??
+    ctx?.worktree ??
+    ctx?.project?.worktree;
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  const raw = event?.input?.filePath ?? event?.input?.file_path ?? event?.input?.path;
+  if (typeof raw === "string" && isAbsolute(raw)) return dirname(raw);
+  return process.cwd();
+}
 
 function toolInput(cwd, input) {
   const raw = input?.filePath ?? input?.file_path ?? input?.path;
@@ -39,10 +54,11 @@ function toolInput(cwd, input) {
   return out;
 }
 
-function sendHook(event, hookEvent, timeout) {
-  const tool = TOOLS[event.tool];
+function sendHook(ctx, event, hookEvent, timeout) {
+  const toolKey = typeof event?.tool === "string" ? event.tool.toLowerCase() : "";
+  const tool = TOOLS[toolKey];
   if (!tool) return null;
-  const cwd = process.cwd();
+  const cwd = resolveCwd(ctx, event);
   const payload = {
     session_id: event.sessionID,
     cwd,
@@ -62,9 +78,9 @@ function sendHook(event, hookEvent, timeout) {
   }
 }
 
-function sendPromptBrief(sessionID, prompt) {
-  const cwd = process.cwd();
-  const payload = { session_id: sessionID, cwd, prompt };
+function sendPromptBrief(ctx, event, prompt) {
+  const cwd = resolveCwd(ctx, event);
+  const payload = { session_id: event?.sessionID, cwd, prompt };
   const r = spawnSync(EXE, ["hook", "--auto", "--event", "UserPromptSubmit"], {
     input: JSON.stringify(payload),
     encoding: "utf8",
@@ -88,7 +104,7 @@ export default {
         hookFn("message.before", async (event) => {
           const text = typeof event?.text === "string" ? event.text : event?.prompt;
           if (!text) return;
-          const brief = sendPromptBrief(event.sessionID, text);
+          const brief = sendPromptBrief(ctx, event, text);
           if (brief) {
             if (typeof event.text === "string") event.text = `${brief}\n\n${event.text}`;
             else if (typeof event.prompt === "string") event.prompt = `${brief}\n\n${event.prompt}`;
@@ -100,15 +116,17 @@ export default {
     }
 
     ctx.tool.hook("execute.before", async (event) => {
-      if (!WRITE_TOOLS.has(event.tool)) return;
+      const toolKey = typeof event?.tool === "string" ? event.tool.toLowerCase() : "";
+      if (!WRITE_TOOLS.has(toolKey)) return;
       let notice = null;
       try {
-        notice = sendHook(event, "PreToolUse", 5000);
+        notice = sendHook(ctx, event, "PreToolUse", 5000);
       } catch {
         return;
       }
       if (!notice) return;
-      const path = toolInput(process.cwd(), event.input).file_path ?? "";
+      const cwd = resolveCwd(ctx, event);
+      const path = toolInput(cwd, event.input).file_path ?? "";
       if (!warnedBeforeWrite.has(path)) {
         warnedBeforeWrite.add(path);
         throw new Error(
@@ -119,7 +137,7 @@ export default {
 
     ctx.tool.hook("execute.after", async (event) => {
       try {
-        const notice = sendHook(event, "PostToolUse", 15000);
+        const notice = sendHook(ctx, event, "PostToolUse", 15000);
         if (notice && event.status === "completed" && Array.isArray(event.result?.content)) {
           event.result = { ...event.result, content: [...event.result.content, { type: "text", text: notice }] };
         }

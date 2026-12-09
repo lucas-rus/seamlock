@@ -168,12 +168,42 @@ fn bind_port(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", 0)).map_err(|_| last_err.unwrap())
 }
 
+/// Open `url` in the user's default browser unless suppressed (CI / `SEAMLOCK_NO_BROWSER=1`).
+fn open_browser(url: &str) {
+    if std::env::var_os("SEAMLOCK_NO_BROWSER").is_some() || std::env::var_os("CI").is_some() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 /// Serve the live view of `dir` (a run, or a parent to follow) on `port` (or next free port).
 pub fn serve(dir: &Path, port: u16, interval: Duration) -> Result<()> {
     let follow = !dir.join("events.jsonl").exists();
     let listener = bind_port(port)?;
     let addr = listener.local_addr()?;
-    eprintln!("seamlock watch: live view at http://{addr}  (Ctrl+C to stop)");
+    let url = format!("http://{addr}");
+    eprintln!("seamlock watch: live view at {url}  (Ctrl+C to stop)");
+    open_browser(&url);
     let latest = Arc::new(Mutex::new(String::from("{}")));
     {
         let latest = latest.clone();

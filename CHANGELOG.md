@@ -2,6 +2,10 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.26] - 2026-12-09
+- **Auto-Open Browser for Live Watch (`web.rs`):** `seamlock watch --web` (and `/watch web` in the TUI) now automatically opens the Live Watch web dashboard in your default browser on macOS, Linux, and Windows (unless `CI` or `SEAMLOCK_NO_BROWSER=1` is set).
+- **Fix OpenCode 2.x Ambient Plugin Repo Resolution (`opencode_ambient_plugin.js`):** resolve the active repository from `event.directory`/`ctx.directory`/`dirname(filePath)` instead of relying solely on the OpenCode background server's `process.cwd()`, plus case-insensitive tool matching and `apply_patch` support so OpenCode edits always appear in local Live Watch.
+
 ## [0.4.25] - 2026-12-09
 - **Unified `/update` for Core + External Plugin (`hub.rs`, `plugin.rs`):** running `/update` (or `seamlock update`) now also checks and updates the installed external plugin binary by SHA-256 checksum whenever signed in, with zero extra network calls for non-signed-in users.
 

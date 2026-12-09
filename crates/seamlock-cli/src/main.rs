@@ -420,7 +420,11 @@ fn main() -> Result<()> {
     };
     if !matches!(
         cmd,
-        Command::Hook { .. } | Command::Mcp { .. } | Command::Update { .. } | Command::Statusline | Command::Teams { .. }
+        Command::Hook { .. }
+            | Command::Mcp { .. }
+            | Command::Update { .. }
+            | Command::Statusline
+            | Command::Teams { .. }
     ) {
         seamlock_cli::hub::maybe_print_update_notice();
     }

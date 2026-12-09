@@ -90,7 +90,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
 
 const PLUGIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/teams init", "Start a new multiplayer team in this repo"),
-    ("/teams join", "Join a team with a 6-character code (`/teams join <CODE>`)"),
+    (
+        "/teams join",
+        "Join a team with a 6-character code (`/teams join <CODE>`)",
+    ),
     ("/teams up", "Connect this clone live to the team (interactive)"),
     ("/teams invite", "Mint a fresh 6-character expiring invite code"),
     ("/teams members", "List teammates and spawned agents in this team"),
@@ -100,7 +103,10 @@ const PLUGIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/teams swarm", "Spawn multiple concurrent agents from a JSON file"),
     ("/teams agents", "List local spawned agent worktrees"),
     ("/teams watch --web", "Open hosted Live Watch graph in your browser"),
-    ("/teams integrate", "Integrate all teammates + print Merge-Readiness Pack"),
+    (
+        "/teams integrate",
+        "Integrate all teammates + print Merge-Readiness Pack",
+    ),
     ("/teams list", "List all your hosted teams"),
     ("/teams status", "Show live team status, members, and active seams"),
     ("/teams setup auto", "Configure IDE hooks & MCP for this team"),
@@ -1459,42 +1465,14 @@ impl App {
                 self.view = View::Help;
                 self.selected = 0;
             }
-            "team"
-            | "teams"
-            | "init"
-            | "join"
-            | "invite"
-            | "members"
-            | "who"
-            | "teammates"
-            | "say"
-            | "kick"
-            | "spawn"
-            | "swarm"
-            | "agents"
-            | "prune"
-            | "handoff"
-            | "takeover"
-            | "integrate"
-            | "sync"
-            | "negotiate"
-            | "ack"
-            | "work"
-            | "leave"
-            | "delete"
-            | "list"
-            | "whoami"
-            | "logout"
-            | "doctor"
+            "team" | "teams" | "init" | "join" | "invite" | "members" | "who" | "teammates" | "say" | "kick"
+            | "spawn" | "swarm" | "agents" | "prune" | "handoff" | "takeover" | "integrate" | "sync" | "negotiate"
+            | "ack" | "work" | "leave" | "delete" | "list" | "whoami" | "logout" | "doctor"
                 if crate::plugin::is_teams_active() =>
             {
                 let rest: Vec<String> = parts.into_iter().skip(1).map(str::to_owned).collect();
                 let fwd: Vec<String> = if matches!(cmd, "team" | "teams") {
-                    if rest.is_empty() {
-                        vec!["status".into()]
-                    } else {
-                        rest
-                    }
+                    if rest.is_empty() { vec!["status".into()] } else { rest }
                 } else {
                     let mut v = vec![cmd.to_owned()];
                     v.extend(rest);

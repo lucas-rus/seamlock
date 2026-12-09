@@ -18,11 +18,7 @@ pub fn run_teams(args: &[String]) -> Result<i32> {
     let upgrade = args.first().is_some_and(|a| a == "--upgrade-plugin");
     let forward = if upgrade { &args[1..] } else { args };
 
-    let bin = if !upgrade {
-        find_existing_teams_bin()
-    } else {
-        None
-    };
+    let bin = if !upgrade { find_existing_teams_bin() } else { None };
 
     if bin.is_none() && !beta_enabled {
         eprintln!("Seamlock Teams is currently in private beta.");
@@ -229,7 +225,15 @@ fn install_teams_plugin() -> Result<PathBuf> {
 
     eprintln!("Installing seamlock-teams plugin ({plat})...");
     let manifest_out = Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "--retry-delay", "1", "--retry-connrefused", &manifest_url])
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "1",
+            "--retry-connrefused",
+            &manifest_url,
+        ])
         .output()
         .with_context(|| format!("fetching {manifest_url} (is `curl` installed?)"))?;
     if !manifest_out.status.success() {
@@ -244,7 +248,16 @@ fn install_teams_plugin() -> Result<PathBuf> {
     let tmp = TempDirGuard::new()?;
     let archive = tmp.path().join("seamlock-teams.tar.gz");
     let dl = Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "--retry-delay", "1", "--retry-connrefused", &url, "-o"])
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "1",
+            "--retry-connrefused",
+            &url,
+            "-o",
+        ])
         .arg(&archive)
         .status()
         .with_context(|| format!("downloading {url}"))?;

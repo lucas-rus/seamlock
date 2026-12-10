@@ -1,8 +1,9 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="Seamlock — Real-time contract coherence and smart merging for parallel AI coding agents" width="100%" />
+  <a href="https://seamlock.io"><img src="docs/assets/banner.png" alt="Seamlock — Real-time contract coherence and smart merging for parallel AI coding agents" width="100%" /></a>
 </p>
 
 <p align="center">
+  <a href="https://seamlock.io"><img src="https://img.shields.io/badge/website-seamlock.io-2f4bff" alt="Website: seamlock.io" /></a>
   <a href="https://github.com/lucas-rus/seamlock/actions/workflows/ci.yml"><img src="https://github.com/lucas-rus/seamlock/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/lucas-rus/seamlock/releases/latest"><img src="https://img.shields.io/github/v/release/lucas-rus/seamlock?color=2f4bff&label=release" alt="Latest Release" /></a>
   <a href="https://www.npmjs.com/package/seamlock"><img src="https://img.shields.io/npm/v/seamlock?color=2f4bff&label=npm" alt="npm" /></a>

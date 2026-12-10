@@ -65,7 +65,7 @@ const TARGETS = [
 const commonMeta = {
   version,
   license: "MIT OR Apache-2.0",
-  homepage: "https://github.com/lucas-rus/seamlock",
+  homepage: "https://seamlock.io",
   repository: {
     type: "git",
     url: "https://github.com/lucas-rus/seamlock.git",

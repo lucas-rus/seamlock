@@ -2,6 +2,11 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.32] - 2026-12-10
+
+### Changed
+- Package metadata: the npm and PyPI homepage links now point to https://seamlock.io (repository and issue links still point to GitHub). No code changes.
+
 ## [0.4.31] - 2026-12-10
 - **Auto-Link Nested Dependencies Into Every Worktree (`scratch.rs`, `run.rs`):** `link_deps` now CoW-clones `node_modules` and symlinks `.venv`/`venv` at both the repo root and 1-level subdirectories (e.g. `web/node_modules`, `frontend/node_modules`, `backend/.venv`) into every agent worktree and `_integration` worktree—eliminating missing-dependency `npm ci` hacks during gates and typechecks.
 - **Inherit Configured Agent Model by Default (`main.rs`, `mcp.rs`, `run.rs`):** removed the stale `"opencode/qwen4-max-free"` default model in `seamlock mcp` so `seamlock_run` inherits the user's configured OpenCode/Claude model unless `--model` / `model` is explicitly passed.

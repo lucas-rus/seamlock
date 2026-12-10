@@ -656,7 +656,13 @@ impl State {
             // After a peer's finished work is merged into this worktree, its
             // symbols appear in this agent's footprint too. They are the peer's
             // definitions, not duplicates, so do not warn about them.
-            let absorbed = self.merged_closure(agent);
+            let mut absorbed = self.merged_closure(agent);
+            absorbed.extend(
+                self.agents
+                    .keys()
+                    .filter(|other| self.same_workspace(agent, other))
+                    .cloned(),
+            );
             notices.extend(
                 self.dir
                     .observe_footprint(&id, &fp.changes, fp.uses.clone())
@@ -751,6 +757,16 @@ impl State {
     fn have_merged(&self, a: &str, b: &str) -> bool {
         self.agents.get(a).is_some_and(|x| x.merged_producers.contains(b))
             || self.agents.get(b).is_some_and(|x| x.merged_producers.contains(a))
+            || self.same_workspace(a, b)
+    }
+
+    /// Two sessions working in the same directory (e.g. two interactive
+    /// sessions on the same checkout) edit the very same files: one's files and
+    /// symbols are the other's, never a separate copy that could conflict.
+    fn same_workspace(&self, a: &str, b: &str) -> bool {
+        a != b
+            && matches!((self.agents.get(a), self.agents.get(b)),
+                (Some(x), Some(y)) if x.worktree == y.worktree)
     }
 
     /// Structural file-existence leases (modify/delete & add/add across code
@@ -3892,6 +3908,38 @@ mod tests {
         assert_eq!(snooped_outside_worktree(&st, "alpha", "pytest -q"), None);
         assert_eq!(snooped_outside_worktree(&st, "alpha", "git diff --stat"), None);
         assert_eq!(snooped_outside_worktree(&st, "alpha", "git -C ../alpha diff"), None);
+    }
+
+    #[test]
+    fn sessions_in_the_same_directory_share_one_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let sh = |args: &[&str]| {
+            let s = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(s.success());
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+        sh(&["add", "."]);
+        sh(&["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_secs(1)).unwrap();
+        st.add_agent("session-1", root.clone(), "main".into(), "ambient interactive session");
+        st.add_agent("session-2", root.clone(), "main".into(), "ambient interactive session");
+        st.add_agent("worker", tmp.path().join("wt/worker"), "b/worker".into(), "task");
+
+        assert!(st.same_workspace("session-1", "session-2"));
+        assert!(st.have_merged("session-1", "session-2"));
+        assert!(!st.same_workspace("session-1", "session-1"));
+        assert!(!st.same_workspace("session-1", "worker"));
+        assert!(!st.have_merged("session-1", "worker"));
     }
 
     #[test]

@@ -476,11 +476,14 @@ impl<'a> Extractor<'a> {
                 bs.named_children(&mut c).map(|n| self.canon(n)).collect()
             })
             .unwrap_or_default();
+        // With a base class and no own __init__, the constructor also takes
+        // inherited fields (dataclass) or is the base's __init__: not known
+        // from this class alone, so no signature rather than a wrong one.
         let ctor_params: Option<Vec<Param>> = match init_sig {
             Some(sig) => Some(sig.params.into_iter().skip(1).collect()),
+            None if !bases_canon.is_empty() => None,
             None if !field_params.is_empty() => Some(field_params),
-            None if bases_canon.is_empty() => Some(Vec::new()),
-            None => None,
+            None => Some(Vec::new()),
         };
         let signature = ctor_params.map(|params| Signature {
             params,
@@ -1066,6 +1069,27 @@ class Cart(Base):
             ]
         );
         assert_eq!(sig.returns.as_deref(), Some("bool"));
+    }
+
+    #[test]
+    fn subclass_without_own_init_has_no_guessed_constructor() {
+        let src = "from dataclasses import dataclass\n\n@dataclass\nclass Item:\n    name: str\n    qty: float\n\n\
+                   @dataclass\nclass Perishable(Item):\n    expires: str | None = None\n";
+        let f = index_file("m.py", src).unwrap();
+        let sig = |n: &str| {
+            f.symbols
+                .iter()
+                .find(|s| s.id.0 == format!("m.{n}"))
+                .unwrap()
+                .contract
+                .signature
+                .clone()
+        };
+        // The base's fields are its constructor.
+        let base: Vec<String> = sig("Item").unwrap().params.into_iter().map(|p| p.name).collect();
+        assert_eq!(base, ["name", "qty"]);
+        // The subclass also takes Item's fields first: not known from itself.
+        assert!(sig("Perishable").is_none());
     }
 
     #[test]

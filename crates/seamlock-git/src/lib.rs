@@ -118,6 +118,15 @@ pub fn parse_hunks(diff: &str) -> Vec<Hunk> {
 /// blocks are kept whole, ours first (theirs first with `theirs_first`), and
 /// identical blocks once. Returns None if any block changes base lines.
 pub fn resolve_insertion_conflicts(text: &str, theirs_first: bool) -> Option<String> {
+    resolve_insertion_conflicts_slid(text, theirs_first, 0)
+}
+
+/// Like [`resolve_insertion_conflicts`], but also repeats the `slide` lines
+/// that follow each block between the two insertions. Two appends that end
+/// the same way (a closing `}` or tag) are aligned by diff on that shared
+/// ending, which then sits after the conflict and each side's block lacks it;
+/// repeating it restores both blocks whole. Callers verify every candidate.
+pub fn resolve_insertion_conflicts_slid(text: &str, theirs_first: bool, slide: usize) -> Option<String> {
     #[derive(PartialEq)]
     enum At {
         Out,
@@ -125,10 +134,16 @@ pub fn resolve_insertion_conflicts(text: &str, theirs_first: bool) -> Option<Str
         Base,
         Theirs,
     }
+    let is_marker = |bare: &str| {
+        ["<<<<<<<", "|||||||", "=======", ">>>>>>>"]
+            .iter()
+            .any(|m| bare == *m || bare.starts_with(&format!("{m} ")))
+    };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut out = String::new();
     let (mut ours, mut base, mut theirs) = (String::new(), String::new(), String::new());
     let mut at = At::Out;
-    for line in text.split_inclusive('\n') {
+    for (i, line) in lines.iter().enumerate() {
         let bare = line.trim_end_matches(['\n', '\r']);
         match at {
             At::Out if bare.starts_with("<<<<<<< ") || bare == "<<<<<<<" => at = At::Ours,
@@ -142,6 +157,22 @@ pub fn resolve_insertion_conflicts(text: &str, theirs_first: bool) -> Option<Str
                 if !base.trim().is_empty() {
                     return None;
                 }
+                // Whole leading blocks (ending at a blank line) that both
+                // sides inserted identically are kept once, like identical
+                // insertions: both sides absorbed the same earlier work.
+                let (ol, tl): (Vec<&str>, Vec<&str>) = (
+                    ours.split_inclusive('\n').collect(),
+                    theirs.split_inclusive('\n').collect(),
+                );
+                let mut shared = ol.iter().zip(&tl).take_while(|(a, b)| a == b).count();
+                while shared > 0 && !ol[shared - 1].trim().is_empty() {
+                    shared -= 1;
+                }
+                if shared < ol.len().min(tl.len()) {
+                    out.push_str(&ol[..shared].concat());
+                    ours = ol[shared..].concat();
+                    theirs = tl[shared..].concat();
+                }
                 let (first, second) = if theirs_first {
                     (&theirs, &ours)
                 } else {
@@ -149,6 +180,22 @@ pub fn resolve_insertion_conflicts(text: &str, theirs_first: bool) -> Option<Str
                 };
                 out.push_str(first);
                 if theirs != ours {
+                    if slide > 0 {
+                        let after = &lines[i + 1..];
+                        if after.len() < slide
+                            || after[..slide]
+                                .iter()
+                                .any(|l| is_marker(l.trim_end_matches(['\n', '\r'])))
+                        {
+                            return None;
+                        }
+                        for l in &after[..slide] {
+                            out.push_str(l);
+                            if !l.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        }
+                    }
                     out.push_str(second);
                 }
                 ours.clear();
@@ -160,6 +207,13 @@ pub fn resolve_insertion_conflicts(text: &str, theirs_first: bool) -> Option<Str
         }
     }
     (at == At::Out).then_some(out)
+}
+
+/// The first union of a diff3-merged file that `accept` takes: the plain
+/// union, then with 1 to 3 shared trailing lines repeated (see
+/// [`resolve_insertion_conflicts_slid`]).
+pub fn first_accepted_union(text: &str, theirs_first: bool, accept: &dyn Fn(&str) -> bool) -> Option<String> {
+    (0..=3).find_map(|k| resolve_insertion_conflicts_slid(text, theirs_first, k).filter(|m| accept(m)))
 }
 
 /// Whether this git's `merge-file` takes `--diff-algorithm` (git 2.44 and later), checked once. Union merges use
@@ -183,6 +237,53 @@ pub fn merge_file_patience() -> bool {
 /// inside two insertions are not interleaved) and diff3 markers, then
 /// [`resolve_insertion_conflicts`]. `Ok(None)`: not a union of insertions.
 pub fn union_text(base: &str, ours: &str, theirs: &str) -> Result<Option<String>> {
+    Ok(merge_file_diff3(base, ours, theirs)?.and_then(|t| resolve_insertion_conflicts(&t, false)))
+}
+
+/// [`union_text`], trying the aligned variants of
+/// [`first_accepted_union`] until `accept` takes one.
+pub fn union_text_accepted(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    accept: &dyn Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    Ok(merge_file_diff3(base, ours, theirs)?.and_then(|t| first_accepted_union(&t, false, accept)))
+}
+
+/// Union of a file whose merge has several merge bases (criss-cross: both
+/// sides absorbed the same earlier branches, in different orders). Git then
+/// merges the bases into a virtual one, which can itself hold conflict markers
+/// and makes every union fail. Merging against the bases' common ancestor
+/// instead leaves the shared absorbed work identical on both sides, so only
+/// the two sides' own insertions remain to unite.
+fn criss_cross_union(
+    worktree: &Path,
+    rev: &str,
+    path: &str,
+    ours: &str,
+    theirs: &str,
+    theirs_first: bool,
+    accept: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let bases = run(worktree, &["merge-base", "--all", "HEAD", rev], None).ok()?;
+    let bases: Vec<&str> = bases.split_whitespace().collect();
+    if bases.len() < 2 {
+        return None;
+    }
+    let mut args = vec!["merge-base", "--octopus"];
+    args.extend(bases.iter().copied());
+    let common = run(worktree, &args, None).ok()?;
+    let common = common.split_whitespace().next()?;
+    let base = run(worktree, &["show", &format!("{common}:{path}")], None).unwrap_or_default();
+    let (first, second) = if theirs_first { (theirs, ours) } else { (ours, theirs) };
+    let text = merge_file_diff3(&base, first, second).ok()??;
+    first_accepted_union(&text, false, accept)
+}
+
+/// `git merge-file` of three versions with diff3 markers and patience
+/// alignment (when this git supports it).
+fn merge_file_diff3(base: &str, ours: &str, theirs: &str) -> Result<Option<String>> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "seamlock-union-{}-{}",
@@ -209,10 +310,7 @@ pub fn union_text(base: &str, ours: &str, theirs: &str) -> Result<Option<String>
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         });
     }
-    Ok(resolve_insertion_conflicts(
-        &String::from_utf8_lossy(&out.stdout),
-        false,
-    ))
+    Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
 #[derive(Clone, Debug)]
@@ -577,8 +675,9 @@ impl Repo {
                 let stage = |n: u8| run(worktree, &["show", &format!(":{n}:{f}")], None).unwrap_or_default();
                 let (ours, theirs) = (stage(2), stage(3));
                 let text = std::fs::read_to_string(worktree.join(f))?;
-                let merged = resolve_insertion_conflicts(&text, theirs_first)
-                    .filter(|m| verify(f, m, &ours, &theirs))
+                let accept = |m: &str| verify(f, m, &ours, &theirs);
+                let merged = first_accepted_union(&text, theirs_first, &accept)
+                    .or_else(|| criss_cross_union(worktree, rev, f, &ours, &theirs, theirs_first, &accept))
                     .ok_or_else(|| GitError::Parse(format!("{f}: not a clean union of insertions")))?;
                 std::fs::write(worktree.join(f), merged)?;
                 run(worktree, &["add", "--", f], None)?;
@@ -698,12 +797,9 @@ impl Repo {
                 return Ok(None);
             };
             let base = base_files.get(f).map(String::as_str).unwrap_or("");
-            let Some(merged) = union_text(base, ours, theirs)? else {
+            let Some(merged) = union_text_accepted(base, ours, theirs, &|m| verify(f, m, ours, theirs))? else {
                 return Ok(None);
             };
-            if !verify(f, &merged, ours, theirs) {
-                return Ok(None);
-            }
             let oid = run(&self.root, &["hash-object", "-w", "--stdin"], Some(&merged))?
                 .trim()
                 .to_owned();
@@ -1028,6 +1124,87 @@ mod tests {
         assert_eq!(paths, vec!["a.py", "new.py"]);
         // The real index is untouched.
         assert_eq!(sh(d, &["diff", "--cached", "--name-only"]).trim(), "");
+    }
+
+    #[test]
+    fn slid_union_restores_a_shared_closing_line() {
+        // Two appends that both end in `}`: diff aligns the shared `}` after
+        // the conflict, so each block lacks its closing line.
+        let text = "a {\n  x;\n}\n<<<<<<< o\nb {\n  y;\n||||||| b\n=======\nc {\n  z;\n>>>>>>> t\n}\n";
+        let plain = resolve_insertion_conflicts(text, false).unwrap();
+        assert_eq!(plain, "a {\n  x;\n}\nb {\n  y;\nc {\n  z;\n}\n");
+        let balanced = |m: &str| m.matches('{').count() == m.matches('}').count();
+        assert_eq!(
+            first_accepted_union(text, false, &balanced).unwrap(),
+            "a {\n  x;\n}\nb {\n  y;\n}\nc {\n  z;\n}\n"
+        );
+        // A plain union that is accepted is preferred: k = 0 comes first.
+        assert_eq!(first_accepted_union(text, false, &|_| true).unwrap(), plain);
+    }
+
+    #[test]
+    fn identical_leading_blocks_are_kept_once() {
+        let text = "x\n<<<<<<< o\nF1\nF2\n\nQ\n||||||| b\n=======\nF1\nF2\n\nH\n>>>>>>> t\ny\n";
+        assert_eq!(
+            resolve_insertion_conflicts(text, false).unwrap(),
+            "x\nF1\nF2\n\nQ\nH\ny\n"
+        );
+        // A shared first line that is not a whole block is not merged.
+        let text =
+            "<<<<<<< o\nexport interface A {\n  a: 1;\n||||||| b\n=======\nexport interface A {\n  b: 2;\n>>>>>>> t\n";
+        assert_eq!(
+            resolve_insertion_conflicts(text, false).unwrap(),
+            "export interface A {\n  a: 1;\nexport interface A {\n  b: 2;\n"
+        );
+    }
+
+    #[test]
+    fn criss_cross_appends_merge_against_the_common_ancestor() {
+        // Integration and a later branch both absorbed peers F and S (each
+        // appending to the same file), then each appended its own block. The
+        // two merge bases make git's virtual base hold conflict markers.
+        let (tmp, _repo) = init_repo();
+        let d = tmp.path();
+        let file = "s.css";
+        let block = |n: &str| format!("\n/* {n} */\n.{n} {{\n  color: red;\n}}\n");
+        let append = |rev: &str, n: &str, branch: &str| {
+            sh(d, &["checkout", "-q", "-B", branch, rev]);
+            let cur = fs::read_to_string(d.join(file)).unwrap();
+            fs::write(d.join(file), format!("{cur}{}", block(n))).unwrap();
+            sh(d, &["commit", "-qam", n]);
+        };
+        fs::write(d.join(file), "/* base */\n.base {\n  color: blue;\n}\n").unwrap();
+        sh(d, &["add", file]);
+        sh(d, &["commit", "-qm", "css base"]);
+        let base = sh(d, &["rev-parse", "HEAD"]).trim().to_owned();
+        append(&base, "f", "F");
+        append(&base, "s", "S");
+        let ok = |_: &str, _: &str, _: &str, _: &str| true;
+        // Integration: F, then S (union), then its own block Q.
+        sh(d, &["checkout", "-q", "-B", "I", "F"]);
+        assert!(
+            Repo::merge_into_union(d, "S", "S into I", &[file.into()], false, &ok)
+                .unwrap()
+                .clean
+        );
+        append("I", "q", "I");
+        // Branch H: F, then S, then its own block.
+        sh(d, &["checkout", "-q", "-B", "H", "F"]);
+        assert!(
+            Repo::merge_into_union(d, "S", "S into H", &[file.into()], false, &ok)
+                .unwrap()
+                .clean
+        );
+        append("H", "h", "H");
+
+        sh(d, &["checkout", "-q", "I"]);
+        let out = Repo::merge_into_union(d, "H", "H into I", &[file.into()], false, &ok).unwrap();
+        assert!(out.clean, "{:?}", out.conflicted_files);
+        let merged = fs::read_to_string(d.join(file)).unwrap();
+        for n in ["base", "f", "s", "q", "h"] {
+            assert_eq!(merged.matches(&format!("/* {n} */")).count(), 1, "{n} once:\n{merged}");
+        }
+        assert_eq!(merged.matches('{').count(), merged.matches('}').count(), "{merged}");
     }
 
     #[test]

@@ -897,6 +897,7 @@ fn reconstruct_report(v: &serde_json::Value, dir: &Path) -> RunReport {
                 .pointer("/integration/tests_passed")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
+            suite_passed: None,
             tests_output_tail: v
                 .pointer("/integration/tests_output_tail")
                 .and_then(|x| x.as_str())

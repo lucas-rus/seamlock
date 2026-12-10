@@ -172,6 +172,71 @@ fn ended_on_transport_error(log: &Path) -> bool {
             .any(|m| last.to_string().to_lowercase().contains(m))
 }
 
+/// Provider errors that neither waiting a few minutes nor another prompt can
+/// fix: the account is out of quota or credits, or not logged in.
+const PROVIDER_STOP_MARKERS: &[(&str, &str)] = &[
+    ("free-limit", "provider quota reached"),
+    ("freeusagelimit", "provider quota reached"),
+    ("free usage limit", "provider quota reached"),
+    ("usage limit", "provider quota reached"),
+    ("hour limit", "provider quota reached"),
+    ("weekly limit", "provider quota reached"),
+    ("quota", "provider quota reached"),
+    ("insufficient credits", "provider out of credits"),
+    ("requires more credits", "provider out of credits"),
+    ("credit balance", "provider out of credits"),
+    ("insufficient_quota", "provider out of credits"),
+    ("invalid api key", "provider login failed"),
+    ("invalid_api_key", "provider login failed"),
+    ("unauthorized", "provider login failed"),
+    ("not logged in", "provider login failed"),
+    ("provider.no-route", "model unavailable"),
+    ("model unavailable", "model unavailable"),
+    ("model not found", "model unavailable"),
+    ("unknown model", "model unavailable"),
+];
+
+/// The kind of unrecoverable provider error `text` describes, if any.
+fn provider_stop_kind(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    PROVIDER_STOP_MARKERS
+        .iter()
+        .find(|(m, _)| lower.contains(m))
+        .map(|(_, reason)| *reason)
+}
+
+/// Why an agent's turn ended on a provider error it cannot recover from (see
+/// [`PROVIDER_STOP_MARKERS`]), with the provider's own message.
+fn provider_stop_reason(log: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(log).ok()?;
+    let err = text
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v.get("type").and_then(Value::as_str) == Some("error"))?;
+    let reason = provider_stop_kind(&err.to_string())?;
+    let message: String = err
+        .pointer("/error/message")
+        .or_else(|| err.pointer("/error/data/message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect();
+    Some(reason_with_message(reason, &message))
+}
+
+/// `reason: message`, without repeating a reason the message already states.
+fn reason_with_message(reason: &str, message: &str) -> String {
+    if message.is_empty() {
+        reason.to_owned()
+    } else if message.to_lowercase().starts_with(reason) {
+        message.to_owned()
+    } else {
+        format!("{reason}: {message}")
+    }
+}
+
 /// The host a transport error could not reach, when its message names one
 /// (`getaddrinfo ENOTFOUND opencode.ai`).
 fn unreachable_host(log: &Path) -> Option<String> {
@@ -218,6 +283,10 @@ pub struct AgentResult {
     pub merges: Vec<String>,
     pub merge_conflicts: Vec<String>,
     pub tests_alone_passed: Option<bool>,
+    /// Why the agent stopped before finishing, when its model provider
+    /// refused to continue (out of quota or credits, not logged in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -233,6 +302,10 @@ pub struct Integration {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adopted: BTreeMap<String, Vec<String>>,
     pub tests_passed: bool,
+    /// Whether the test suite passed on the branches that did merge (it can
+    /// pass while `tests_passed` is false because some branches conflicted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_passed: Option<bool>,
     pub tests_output_tail: String,
     /// When `tests_passed` is false despite clean git merges, binary bisection
     /// identifies the first branch whose integration broke `test_cmd`.
@@ -542,6 +615,7 @@ impl OpencodeJob {
         let mut cost = 0.0f64;
         let mut last_text = String::new();
         let mut error = false;
+        let mut stop_reason: Option<String> = None;
         let mut transport_retries = 0u32;
         let mut network_waited = Duration::ZERO;
         while turns < self.max_turns.max(OPENCODE_MAX_TURNS) + transport_retries {
@@ -554,6 +628,21 @@ impl OpencodeJob {
             }
             if !text.is_empty() {
                 last_text = text;
+            }
+            // Out of quota or credits, or not logged in: another prompt would
+            // hit the same error. Stop and say why.
+            if !ok
+                && let Some(reason) = provider_stop_reason(&PathBuf::from(format!(
+                    "{}.turn{turns}.jsonl",
+                    self.log_prefix.display()
+                )))
+            {
+                if let Ok(mut st) = self.shared.lock() {
+                    st.log("provider_stop", json!({ "agent": self.name, "reason": reason }));
+                }
+                error = true;
+                stop_reason = Some(reason);
+                break;
             }
             // A dropped connection to the model provider (DNS, reset,
             // timeout) is not the agent's doing: wait and resume the same
@@ -644,6 +733,7 @@ impl OpencodeJob {
             "num_turns": turns,
             "result": last_text,
             "is_error": error,
+            "stop_reason": stop_reason,
         });
         let _ = std::fs::write(&self.out, summary.to_string());
     }
@@ -811,7 +901,8 @@ fn wait_all(running: Vec<Running>, results: &mut BTreeMap<String, AgentResult>, 
                     }
                     st.log(
                         "agent_exit",
-                        json!({ "agent": r.name, "error": error, "seconds": secs.round(), "result": result }),
+                        json!({ "agent": r.name, "error": error, "seconds": secs.round(), "result": result,
+                                "stop_reason": v.get("stop_reason") }),
                     );
                 }
                 done.push((r, secs));
@@ -838,6 +929,16 @@ fn wait_all(running: Vec<Running>, results: &mut BTreeMap<String, AgentResult>, 
         }
         if let Some(s) = v.get("result").and_then(Value::as_str) {
             e.result = s.chars().take(600).collect();
+        }
+        if let Some(s) = v.get("stop_reason").and_then(Value::as_str) {
+            e.stop_reason = Some(s.to_owned());
+        } else if e.is_error
+            && let Some(text) = v.get("result").and_then(Value::as_str)
+            && let Some(kind) = provider_stop_kind(text)
+        {
+            // Claude Code reports these as the final result text.
+            let msg: String = text.chars().take(160).collect();
+            e.stop_reason = Some(reason_with_message(kind, &msg));
         }
     }
     Ok(())
@@ -1544,6 +1645,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     }
     let (ok, tail) = run_tests(&cfg.test_cmd, &iwt);
     integration.tests_passed = ok && integration.conflicts.is_empty();
+    integration.suite_passed = Some(ok);
     integration.tests_output_tail = tail;
     if !ok && integration.conflicts.is_empty() && prefix_commits.len() > 1 {
         integration.bisected_culprit = crate::mrp::bisect_prefix_failure(&repo, &prefix_commits, &cfg.test_cmd);
@@ -1584,11 +1686,71 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     Ok(report)
 }
 
+/// The run's model, or a plain statement that none was pinned.
+pub fn model_label(model: &str) -> &str {
+    if model.is_empty() {
+        "agent CLI default (not pinned: pass a model to know and control which one runs)"
+    } else {
+        model
+    }
+}
+
+/// A warning block listing agents whose provider stopped them, so a partial
+/// result is never mistaken for a finished one. Empty when none stopped.
+pub fn stopped_early_section(agents: &[AgentResult]) -> String {
+    let stopped: Vec<&AgentResult> = agents.iter().filter(|a| a.stop_reason.is_some()).collect();
+    if stopped.is_empty() {
+        return String::new();
+    }
+    let mut s = format!(
+        "> **{} of {} agents stopped before finishing: their model provider refused to continue. \
+         Their work is incomplete.** Fix the provider (log in, add credits, or pass another `model`), \
+         then resume or re-run them.\n>\n",
+        stopped.len(),
+        agents.len()
+    );
+    for a in stopped {
+        s.push_str(&format!(
+            "> - `{}`: {}\n",
+            a.name,
+            a.stop_reason.as_deref().unwrap_or_default()
+        ));
+    }
+    s.push('\n');
+    s
+}
+
+/// One line on the integration result that says why it failed.
+pub fn integration_verdict(i: &Integration) -> String {
+    if i.tests_passed {
+        return "all tests PASS".into();
+    }
+    if !i.conflicts.is_empty() {
+        let names: Vec<&str> = i.conflicts.keys().map(String::as_str).collect();
+        let suite = match i.suite_passed {
+            Some(true) => "the tests PASS on the branches that did merge",
+            Some(false) => "the tests also FAIL on the branches that did merge",
+            None => "the tests ran only on the branches that did merge",
+        };
+        return format!(
+            "FAIL: {} branch(es) could not be merged ({}); {suite}",
+            names.len(),
+            names.join(", ")
+        );
+    }
+    "FAIL: the tests fail on the merged code".into()
+}
+
 pub fn render(r: &RunReport) -> String {
     let mut s = format!(
         "# Seamlock run {}\n\nmode **{:?}**, model `{}`, wall time {:.0}s, total cost ${:.4}\n\n",
-        r.run_id, r.mode, r.model, r.wall_seconds, r.total_cost_usd
+        r.run_id,
+        r.mode,
+        model_label(&r.model),
+        r.wall_seconds,
+        r.total_cost_usd
     );
+    s.push_str(&stopped_early_section(&r.agents));
     s.push_str("| agent | turns | time | cost | notices | gate blocks | merged | resumed | tests alone |\n|---|---|---|---|---|---|---|---|---|\n");
     for a in &r.agents {
         s.push_str(&format!(
@@ -1615,11 +1777,7 @@ pub fn render(r: &RunReport) -> String {
     s.push_str(&format!(
         "\n**Integration** (order: {}): {}\n",
         r.integration.order.join(" -> "),
-        if r.integration.tests_passed {
-            "all tests PASS"
-        } else {
-            "FAIL"
-        }
+        integration_verdict(&r.integration)
     ));
     for (a, files) in &r.integration.conflicts {
         s.push_str(&format!("- merge conflict integrating {a}: {}\n", files.join(", ")));
@@ -1705,5 +1863,61 @@ mod transport_tests {
         )
         .unwrap();
         assert!(!ended_on_transport_error(&p));
+    }
+}
+
+#[cfg(test)]
+mod provider_stop_tests {
+    use super::*;
+
+    #[test]
+    fn quota_and_login_errors_are_recognised_with_the_provider_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a.turn1.jsonl");
+        std::fs::write(
+            &log,
+            concat!(
+                r#"{"type":"text","part":{"text":"Now let's run the typecheck:"}}"#,
+                "\n",
+                r#"{"type":"error","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.","status":429}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let r = provider_stop_reason(&log).unwrap();
+        assert!(
+            r.starts_with("provider quota reached: Free usage limit reached."),
+            "{r}"
+        );
+
+        assert_eq!(
+            provider_stop_kind("Invalid API key · Please run /login"),
+            Some("provider login failed")
+        );
+        assert_eq!(
+            provider_stop_kind("Credit balance is too low"),
+            Some("provider out of credits")
+        );
+    }
+
+    #[test]
+    fn unavailable_models_are_provider_stops() {
+        assert_eq!(
+            provider_stop_kind(r#"{"type":"provider.no-route","message":"Model unavailable: opencode-go/x"}"#),
+            Some("model unavailable")
+        );
+    }
+
+    #[test]
+    fn transport_and_ordinary_errors_are_not_provider_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a.turn1.jsonl");
+        std::fs::write(
+            &log,
+            r#"{"type":"error","error":{"type":"provider.transport","message":"getaddrinfo ENOTFOUND opencode.ai"}}"#,
+        )
+        .unwrap();
+        assert_eq!(provider_stop_reason(&log), None);
+        assert_eq!(provider_stop_kind("tests failed: 3 errors"), None);
     }
 }

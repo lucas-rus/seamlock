@@ -910,8 +910,15 @@ fn start_run(cfg: &McpConfig, repo: &Repo, root: &Path, args: &Value) -> Result<
             "agents": names, "started_ms": crate::live::now_millis()
         }))?,
     )?;
+    let model_note = if model.is_empty() {
+        "the agent CLI's default model (not pinned). Note: an unpinned OpenCode default can be a free model with a \
+         usage limit that stops agents mid-task; pass `model` to choose a model you have quota for"
+            .to_owned()
+    } else {
+        format!("model {model}")
+    };
     Ok(format!(
-        "Started Seamlock run `{id}`: {} agents in parallel ({}), model {model}, coordination {coordination}, from {}.\n\
+        "Started Seamlock run `{id}`: {} agents in parallel ({}), {model_note}, coordination {coordination}, from {}.\n\
          Agents usually need a few minutes. Call seamlock_status with run_id `{id}` to follow progress, and \
          seamlock_result when it has finished.",
         names.len(),
@@ -974,6 +981,7 @@ fn status(root: &Path, id: &str) -> Result<String> {
     let alive = !cancelled && is_alive(&dir);
     let events = std::fs::read_to_string(inner.join("events.jsonl")).unwrap_or_default();
     let mut per: std::collections::BTreeMap<String, [u32; 5]> = Default::default();
+    let mut stopped: std::collections::BTreeMap<String, String> = Default::default();
     let mut started_s = 0.0f64;
     let mut last_t = 0.0f64;
     for line in events.lines() {
@@ -997,6 +1005,13 @@ fn status(root: &Path, id: &str) -> Result<String> {
             "stop" if d.get("decision").and_then(Value::as_str) == Some("block") => c[2] += 1,
             "merge" | "peer_merge" | "region_handoff" => c[3] += 1,
             "finished" => c[4] = 1,
+            "provider_stop" => {
+                let reason = d.get("reason").and_then(Value::as_str).unwrap_or("provider error");
+                stopped.insert(
+                    d.get("agent").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    reason.to_owned(),
+                );
+            }
             _ => {}
         }
     }
@@ -1020,6 +1035,16 @@ fn status(root: &Path, id: &str) -> Result<String> {
             c[3],
             if c[4] == 1 { "yes" } else { "no" }
         ));
+    }
+    if !stopped.is_empty() {
+        s.push_str(&format!(
+            "\n**{} agent(s) stopped before finishing: their model provider refused to continue (work incomplete).**\n",
+            stopped.len()
+        ));
+        for (a, why) in &stopped {
+            s.push_str(&format!("- `{a}`: {why}\n"));
+        }
+        s.push_str("Fix the provider (log in, add credits, or pass another `model`) before relying on this run.\n");
     }
     if !alive {
         let log = std::fs::read_to_string(dir.join("seamlock.log")).unwrap_or_default();

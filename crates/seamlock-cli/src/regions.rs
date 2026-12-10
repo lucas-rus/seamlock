@@ -135,7 +135,34 @@ pub fn duplicate_definitions(path: &str, merged: &str, ours: &str, theirs: &str)
 /// does not define anything twice that neither side defined twice (two
 /// agents implementing the same method at different places).
 pub fn verify_union(path: &str, merged: &str, ours: &str, theirs: &str) -> bool {
-    parses(path, merged) && duplicate_definitions(path, merged, ours, theirs).is_empty()
+    parses(path, merged)
+        && keeps_brackets_balanced(merged, ours, theirs)
+        && duplicate_definitions(path, merged, ours, theirs).is_empty()
+}
+
+/// Net depth of `{}`, `()` and `[]` over a text.
+fn bracket_depths(text: &str) -> [i64; 3] {
+    let mut d = [0i64; 3];
+    for c in text.chars() {
+        match c {
+            '{' => d[0] += 1,
+            '}' => d[0] -= 1,
+            '(' => d[1] += 1,
+            ')' => d[1] -= 1,
+            '[' => d[2] += 1,
+            ']' => d[2] -= 1,
+            _ => {}
+        }
+    }
+    d
+}
+
+/// A union of two versions whose brackets balance must balance too. This
+/// catches a block that lost its closing brace in files Seamlock does not
+/// parse (CSS, JSON, templates), where [`parses`] accepts anything.
+fn keeps_brackets_balanced(merged: &str, ours: &str, theirs: &str) -> bool {
+    let (m, o, t) = (bracket_depths(merged), bracket_depths(ours), bracket_depths(theirs));
+    (0..3).all(|i| o[i] != 0 || t[i] != 0 || m[i] == 0)
 }
 
 /// Whether a file's content still parses (Python, TypeScript/JavaScript, Rust, Go, C/C++);
@@ -688,6 +715,16 @@ mod tests {
         let theirs = "def beta():\n    def helper():\n        return 2\n    return helper()\n";
         let merged = format!("{ours}\n{theirs}");
         assert!(verify_union("m.py", &merged, ours, theirs));
+    }
+
+    #[test]
+    fn unions_of_unparsed_files_must_keep_brackets_balanced() {
+        let ours = ".a {\n  x: 1;\n}\n.q {\n  y: 1;\n}\n";
+        let theirs = ".a {\n  x: 1;\n}\n.h {\n  y: 2;\n}\n";
+        let lost_brace = ".a {\n  x: 1;\n}\n.q {\n  y: 1;\n.h {\n  y: 2;\n}\n";
+        let whole = ".a {\n  x: 1;\n}\n.q {\n  y: 1;\n}\n.h {\n  y: 2;\n}\n";
+        assert!(!verify_union("web/styles.css", lost_brace, ours, theirs));
+        assert!(verify_union("web/styles.css", whole, ours, theirs));
     }
 
     #[test]

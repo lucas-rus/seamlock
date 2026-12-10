@@ -825,7 +825,7 @@ impl State {
             let mut cur_deleted = BTreeSet::new();
             let mut cur_added = BTreeSet::new();
             let mut cur_modified = BTreeSet::new();
-            for cf in statuses {
+            for cf in statuses.iter().filter(|cf| !is_os_metadata(&cf.path)) {
                 match cf.status {
                     FileStatus::Deleted => {
                         cur_deleted.insert(cf.path.clone());
@@ -1476,6 +1476,13 @@ fn remove_ambient_agent(st: &mut State, agent: &str, reason: Option<&str>) {
         payload["reason"] = json!(r);
     }
     st.log("session_end", payload);
+}
+
+/// Files the operating system writes into folders on its own (Finder,
+/// Explorer): nobody's work, so never a file-existence conflict.
+fn is_os_metadata(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini" | "Icon\r") || name.starts_with("._")
 }
 
 fn prune_stale_ambient(st: &mut State) {

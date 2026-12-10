@@ -575,6 +575,12 @@ pub struct BranchSummary {
     pub contracts_changed: usize,
     pub bodies_changed: usize,
     pub tests_alone_passed: Option<bool>,
+    /// Why the agent stopped before finishing (its provider refused to continue).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    /// Files on the branch that still contain committed conflict markers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_markers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -587,6 +593,9 @@ pub struct SoundVerification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_check: Option<crate::typecheck::TypeCheckResult>,
     pub tests_passed: bool,
+    /// Whether the suite passed on the branches that did merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_passed: Option<bool>,
     pub bisected_culprit: Option<String>,
     pub tests_output_tail: String,
 }
@@ -616,6 +625,16 @@ pub struct AuditabilitySection {
     pub total_cost_usd: f64,
     pub total_notices_delivered: u32,
     pub total_gate_blocks: u32,
+}
+
+/// Files at `rev` that contain committed conflict markers (a conflict that was
+/// handed to the agent and never resolved).
+fn files_with_conflict_markers(repo: &Repo, rev: &str) -> Vec<String> {
+    repo.git(&["grep", "-l", "-E", "^(<<<<<<<|>>>>>>>)( |$)", rev])
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.split_once(':').map_or(l, |(_, p)| p).to_owned())
+        .collect()
 }
 
 /// For every agent, the peers whose finished work it merged during the run,
@@ -802,6 +821,8 @@ pub fn build_mrp_for_run(
             contracts_changed,
             bodies_changed,
             tests_alone_passed: a.tests_alone_passed,
+            stop_reason: a.stop_reason.clone(),
+            conflict_markers: files_with_conflict_markers(repo, &br_ref),
         });
     }
 
@@ -864,7 +885,8 @@ pub fn build_mrp_for_run(
         && agents_succeeded == report.agents.len()
         && parse_errors.is_empty()
         && duplicate_definitions.is_empty()
-        && post_merge_contract_violations.is_empty();
+        && post_merge_contract_violations.is_empty()
+        && branches.iter().all(|b: &BranchSummary| b.conflict_markers.is_empty());
 
     MergeReadinessPack {
         schema_version: "1.0".into(),
@@ -883,6 +905,7 @@ pub fn build_mrp_for_run(
             post_merge_contract_violations,
             type_check,
             tests_passed: report.integration.tests_passed,
+            suite_passed: report.integration.suite_passed,
             bisected_culprit,
             tests_output_tail: report.integration.tests_output_tail.clone(),
         },
@@ -921,9 +944,37 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
     s.push_str("## 1. Functional Completeness\n\n");
     let _ = writeln!(
         s,
-        "- Agents completed without terminal error: **{}/{}**\n",
+        "- Agents completed without terminal error: **{}/{}**",
         mrp.functional_completeness.agents_succeeded, mrp.functional_completeness.agents_total
     );
+    for b in mrp
+        .functional_completeness
+        .branches
+        .iter()
+        .filter(|b| b.stop_reason.is_some())
+    {
+        let _ = writeln!(
+            s,
+            "  - `{}` **stopped before finishing, work incomplete**: {}",
+            b.name,
+            b.stop_reason.as_deref().unwrap_or_default()
+        );
+    }
+    for b in mrp
+        .functional_completeness
+        .branches
+        .iter()
+        .filter(|b| !b.conflict_markers.is_empty())
+    {
+        let _ = writeln!(
+            s,
+            "  - `{}` **still contains unresolved conflict markers** in {}: a merge conflict was handed to the \
+             agent and never resolved",
+            b.name,
+            b.conflict_markers.join(", ")
+        );
+    }
+    s.push('\n');
     s.push_str(
         "| Branch / Agent | Files | +Symbols | Contract Δ | Body Δ | Tests Alone |\n|---|---|---|---|---|---|\n",
     );
@@ -978,15 +1029,24 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
             }
         }
     }
-    let _ = writeln!(
-        s,
-        "- **Integrated test suite**: **{}**",
-        if mrp.sound_verification.tests_passed {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
+    let sv = &mrp.sound_verification;
+    let suite = if sv.tests_passed {
+        "PASS".to_owned()
+    } else if !sv.conflicted_branches.is_empty() {
+        let names: Vec<&str> = sv.conflicted_branches.keys().map(String::as_str).collect();
+        format!(
+            "FAIL (not merged: {}; {})",
+            names.join(", "),
+            match sv.suite_passed {
+                Some(true) => "the suite PASSES on the branches that merged",
+                Some(false) => "the suite also FAILS on the branches that merged",
+                None => "the suite ran on the branches that merged",
+            }
+        )
+    } else {
+        "FAIL".to_owned()
+    };
+    let _ = writeln!(s, "- **Integrated test suite**: **{suite}**");
     if let Some(c) = &mrp.sound_verification.bisected_culprit {
         let _ = writeln!(s, "- **Bisected culprit branch**: `{c}`");
     }
@@ -1042,7 +1102,8 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
     let _ = writeln!(
         s,
         "- **Mode / Model**: `{}` / `{}`",
-        mrp.auditability.mode, mrp.auditability.model
+        mrp.auditability.mode,
+        crate::run::model_label(&mrp.auditability.model)
     );
     let _ = writeln!(
         s,

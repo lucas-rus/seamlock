@@ -2,6 +2,13 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.34] - 2026-12-10
+
+### Fixed
+- **Merge-Readiness Pack after peer hand-offs (`mrp.rs`):** when an agent merged a finished peer's work during the run, the report counted that work as the agent's own. Per-branch file and symbol counts are now the branch's own changes, contract dependencies between branches that already merged each other are no longer listed (they are reconciled), the rationale states dependencies instead of claiming an order (lean integration follows finish order), and the breaking count says when all breaks were reconciled.
+- **No false duplicate-symbol notices after a hand-off (`live.rs`):** an agent no longer gets a duplicate-symbol warning for every symbol it received by merging a peer's finished work, directly or through another peer (one run sent 115 such notices in one batch). The finish gate is unchanged.
+- **Ambient sessions in the same directory (`live.rs`):** two interactive sessions on the same checkout no longer warn each other about duplicate symbols or files "already created" by the other; they share one workspace. Contract-change notices between them still flow.
+
 ## [0.4.33] - 2026-12-10
 - **Automatic Swarm Pickup & Confirmation Rule (`setup.rs`, `mcp.rs`):** `seamlock setup` now idempotently installs a 3-line marker-fenced instruction block into global agent config files (`~/.claude/CLAUDE.md`, `~/.config/opencode/AGENTS.md`, `~/.cursor/rules/seamlock.mdc`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`) and MCP `initialize` `instructions`—guiding agents to automatically prefer `seamlock_run` for parallel swarms and explicitly confirm in their reply whenever Seamlock is active.
 

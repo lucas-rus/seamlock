@@ -104,24 +104,32 @@ fn dep_sources(repo: &Repo) -> Vec<PathBuf> {
     out
 }
 
-fn link_deps(repo: &Repo, checkout: &Path) -> Vec<PathBuf> {
+/// Copy-on-write clone (`node_modules`) or symlink (`.venv`, `venv`) existing
+/// dependency folders from the repository (at the root and 1-level subdirs like
+/// `web/node_modules`) into `checkout` so agents and gates never need `npm ci`.
+pub fn link_deps(repo: &Repo, checkout: &Path) -> Vec<PathBuf> {
     let mut made = Vec::new();
     let sources = dep_sources(repo);
-    for dir in DEP_DIRS {
-        let target = checkout.join(dir);
+    let mut link_one = |rel: &Path, is_node_modules: bool| {
+        let target = checkout.join(rel);
         if target.symlink_metadata().is_ok() {
-            continue; // tracked, or already there
+            return; // tracked, or already there
         }
-        let Some(src) = sources.iter().map(|s| s.join(dir)).find(|p| p.is_dir()) else {
-            continue;
+        let Some(src) = sources.iter().map(|s| s.join(rel)).find(|p| p.is_dir()) else {
+            return;
         };
+        if let Some(parent) = target.parent()
+            && !parent.is_dir()
+        {
+            return; // parent subdir not present in this checkout
+        }
         let src = std::fs::canonicalize(&src).unwrap_or(src);
         // `node_modules` must be a real folder inside the checkout: bundlers resolve a symlinked one to outside the
         // project and refuse it (Turbopack) or hang (`next typegen`). A copy-on-write clone (macOS) or a tree of hard
         // links (Linux) takes no space and a moment. Virtual environments work as links.
-        if *dir == "node_modules" && copy_tree(&src, &target) {
+        if is_node_modules && copy_tree(&src, &target) {
             made.push(target);
-            continue;
+            return;
         }
         #[cfg(unix)]
         if std::os::unix::fs::symlink(&src, &target).is_ok() {
@@ -146,6 +154,30 @@ fn link_deps(repo: &Repo, checkout: &Path) -> Vec<PathBuf> {
         }
         #[cfg(not(any(unix, windows)))]
         let _ = src;
+    };
+
+    for dir in DEP_DIRS {
+        link_one(Path::new(dir), *dir == "node_modules");
+    }
+    // Also link 1-level nested dependency folders (e.g. `web/node_modules`, `frontend/node_modules`, `backend/.venv`).
+    if let Ok(rd) = std::fs::read_dir(repo.root()) {
+        for entry in rd.flatten() {
+            let sub = entry.path();
+            let Some(name) = sub.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || matches!(name, "node_modules" | "target" | "vendor" | "dist" | "build") {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            for dir in DEP_DIRS {
+                if sub.join(dir).is_dir() {
+                    link_one(&Path::new(name).join(dir), *dir == "node_modules");
+                }
+            }
+        }
     }
     made
 }

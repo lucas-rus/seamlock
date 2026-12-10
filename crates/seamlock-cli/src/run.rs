@@ -379,10 +379,11 @@ fn spawn_agent(
         SessionArg::New(id) => args.extend(["--session-id".into(), id.into()]),
         SessionArg::Resume(id) => args.extend(["--resume".into(), id.into()]),
     }
+    if !cfg.model.trim().is_empty() {
+        args.extend(["--model".into(), cfg.model.clone()]);
+    }
     args.extend(
         [
-            "--model",
-            &cfg.model,
             "--settings",
             &settings_s,
             "--setting-sources",
@@ -687,7 +688,10 @@ impl OpencodeJob {
             .env("SEAMLOCK_DAEMON_ADDR", &self.addr)
             .env("SEAMLOCK_AGENT", &self.name)
             .env("PYTHONDONTWRITEBYTECODE", "1")
-            .args(["run", "--standalone", "--auto", "--format", "json", "-m", model]);
+            .args(["run", "--standalone", "--auto", "--format", "json"]);
+        if !model.trim().is_empty() {
+            cmd.args(["-m", model]);
+        }
         if let Some(s) = session {
             cmd.args(["--session", s]);
         }
@@ -1049,6 +1053,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         let branch = format!("seamlock/{run_id}/{}", t.name);
         let wt = run_dir.join("wt").join(&t.name);
         repo.worktree_add(&wt, &branch, &base)?;
+        let _ = crate::scratch::link_deps(&repo, &wt);
         state.add_agent(&t.name, wt.clone(), branch, &t.prompt);
         if let Some(a) = state.agents.get_mut(&t.name) {
             a.check = t.check.clone().or_else(|| fallback_check.clone());
@@ -1301,6 +1306,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     };
     let iwt = run_dir.join("wt").join("_integration");
     repo.worktree_add(&iwt, &format!("seamlock/{run_id}/integration"), &base)?;
+    let _ = crate::scratch::link_deps(&repo, &iwt);
     let allow_union = cfg.regions || (cfg.mode == Mode::Enforce && cfg.contracts);
     let mut prefix_commits = integrate_branches(&repo, &run_id, &iwt, &mut integration, allow_union)?;
 

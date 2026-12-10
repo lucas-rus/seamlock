@@ -186,7 +186,8 @@ enum Command {
         repo: PathBuf,
         #[arg(long, default_value = "HEAD")]
         base: String,
-        #[arg(long, default_value = "claude-haiku-5-5")]
+        /// Model override (empty = inherit the agent CLI's configured default model).
+        #[arg(long, default_value = "")]
         model: String,
         /// off (no hooks) | observe (log only) | enforce (notices + finish gate).
         #[arg(long, default_value = "enforce")]
@@ -300,8 +301,8 @@ enum Command {
         /// Coding agent for the team: opencode or claude.
         #[arg(long, default_value = "opencode")]
         agent_cli: String,
-        /// Default model for the team's agents.
-        #[arg(long, default_value = "opencode/qwen4-max-free")]
+        /// Default model for the team's agents (empty = inherit the agent CLI's configured default model).
+        #[arg(long, default_value = "")]
         model: String,
     },
     /// Live view of a coordinated run: each agent's state and latest action,

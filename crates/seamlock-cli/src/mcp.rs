@@ -159,9 +159,10 @@ fn tools() -> Value {
                             "required": ["name", "prompt"]
                         }
                     },
+                    "name": { "type": "string", "description": "Optional custom run name (letters, digits, '-', '_'; e.g. 'verdant-v2')." },
                     "test_cmd": { "type": "string", "description": "Shell command testing integrated output (e.g. 'pytest -q' or 'cargo test')." },
                     "base": { "type": "string", "description": "Starting git revision (default: HEAD)." },
-                    "model": { "type": "string", "description": "Override agent model." },
+                    "model": { "type": "string", "description": "Optional agent model override (omitting uses the agent CLI's configured default model)." },
                     "coordination": {
                         "type": "string",
                         "enum": ["regions", "full", "contracts", "peer-merge", "file-leases", "overlap-warnings", "off"],
@@ -811,15 +812,37 @@ fn start_run(cfg: &McpConfig, repo: &Repo, root: &Path, args: &Value) -> Result<
         .with_context(|| format!("cannot resolve base {base:?}"))?;
     exclude_seamlock_dir(root);
 
-    let id = format!("run-{}", crate::live::now_millis() / 1000);
+    let ts = crate::live::now_millis() / 1000;
+    let id = match args.get("name").and_then(Value::as_str).map(str::trim) {
+        Some(custom) if !custom.is_empty() => {
+            if !custom
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                bail!("run name {custom:?} must use letters, digits, '-' or '_'");
+            }
+            if mcp_dir(root).join(custom).exists() {
+                format!("{custom}-{ts}")
+            } else {
+                custom.to_owned()
+            }
+        }
+        _ => format!("run-{ts}"),
+    };
     let dir = mcp_dir(root).join(&id);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("tasks.json"), serde_json::to_string_pretty(tasks)?)?;
     let model = args
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or(&cfg.model)
-        .to_owned();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let m = cfg.model.trim();
+            (!m.is_empty()).then(|| m.to_owned())
+        })
+        .unwrap_or_default();
     let coordination = args.get("coordination").and_then(Value::as_str).unwrap_or("regions");
     let mut cmd_args: Vec<String> = vec![
         "run".into(),
@@ -833,9 +856,10 @@ fn start_run(cfg: &McpConfig, repo: &Repo, root: &Path, args: &Value) -> Result<
         dir.to_string_lossy().into_owned(),
         "--agent-cli".into(),
         cfg.agent_cli.clone(),
-        "--model".into(),
-        model.clone(),
     ];
+    if !model.is_empty() {
+        cmd_args.extend(["--model".into(), model.clone()]);
+    }
     match coordination {
         "regions" => cmd_args.extend(["--mode", "enforce", "--regions"].map(String::from)),
         "full" => cmd_args.extend(["--mode", "enforce", "--peer-merge"].map(String::from)),
@@ -946,7 +970,8 @@ fn status(root: &Path, id: &str) -> Result<String> {
     if inner.join("report.md").exists() {
         return result(root, id);
     }
-    let alive = is_alive(&dir);
+    let cancelled = dir.join("cancelled").exists();
+    let alive = !cancelled && is_alive(&dir);
     let events = std::fs::read_to_string(inner.join("events.jsonl")).unwrap_or_default();
     let mut per: std::collections::BTreeMap<String, [u32; 5]> = Default::default();
     let mut started_s = 0.0f64;
@@ -977,7 +1002,9 @@ fn status(root: &Path, id: &str) -> Result<String> {
     }
     let mut s = format!(
         "Run `{id}`: {} ({:.0}s of activity).\n\n| agent | edits seen | notices | gate blocks | merges | finished |\n|---|---|---|---|---|---|\n",
-        if alive {
+        if cancelled {
+            "cancelled"
+        } else if alive {
             "running"
         } else {
             "not running (no report: it may have failed; see seamlock.log)"
@@ -1062,6 +1089,7 @@ fn list_runs(root: &Path) -> Result<String> {
                 .unwrap_or(Value::Null);
             let state = match inner_run_dir(&p) {
                 Some(i) if i.join("report.md").exists() => "finished",
+                _ if p.join("cancelled").exists() => "cancelled",
                 _ if is_alive(&p) => "running",
                 _ => "stopped",
             };
@@ -1088,10 +1116,14 @@ fn list_runs(root: &Path) -> Result<String> {
 
 fn cancel(root: &Path, id: &str) -> Result<String> {
     let dir = run_dir(root, id)?;
-    if let Ok(pid) = std::fs::read_to_string(dir.join("pid"))?.trim().parse::<u32>() {
+    if let Ok(raw) = std::fs::read_to_string(dir.join("pid"))
+        && let Ok(pid) = raw.trim().parse::<u32>()
+    {
         crate::shell::kill_process_group(pid);
     }
-    Ok(format!("Sent stop signal to run `{id}`."))
+    let _ = std::fs::remove_file(dir.join("pid"));
+    let _ = std::fs::write(dir.join("cancelled"), "cancelled\n");
+    Ok(format!("Cancelled run `{id}`."))
 }
 
 fn tail(s: &str, n: usize) -> String {

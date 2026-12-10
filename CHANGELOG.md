@@ -2,6 +2,12 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.31] - 2026-12-10
+- **Auto-Link Nested Dependencies Into Every Worktree (`scratch.rs`, `run.rs`):** `link_deps` now CoW-clones `node_modules` and symlinks `.venv`/`venv` at both the repo root and 1-level subdirectories (e.g. `web/node_modules`, `frontend/node_modules`, `backend/.venv`) into every agent worktree and `_integration` worktree—eliminating missing-dependency `npm ci` hacks during gates and typechecks.
+- **Inherit Configured Agent Model by Default (`main.rs`, `mcp.rs`, `run.rs`):** removed the stale `"opencode/qwen4-max-free"` default model in `seamlock mcp` so `seamlock_run` inherits the user's configured OpenCode/Claude model unless `--model` / `model` is explicitly passed.
+- **Release Stale Region & Symbol Leases on Ambient Session Exit (`live.rs`):** `remove_ambient_agent` now releases `dir` symbol leases and clears `region_alerted` / `region_yields` so finished or timed-out sessions never emit stale region-conflict warnings on the main working tree.
+- **Custom Run Names & Clean Cancellation (`mcp.rs`):** added optional `name` parameter to `seamlock_run` (e.g. `"verdant-v2"`), and updated `seamlock_cancel` to remove `pid` and write a `cancelled` marker so `seamlock_status` reports `cancelled` cleanly instead of wedging as `running`.
+
 ## [0.4.30] - 2026-12-09
 - **Stable Live Watch Focus (`hub.rs`):** stopped `/watch` from flipping between an active `seamlock_run` swarm and an idle ambient daemon by giving active runs (fresh heartbeat + no `report.md`) strict priority and sorting by `events.jsonl` mtime rather than ambient heartbeat mtime.
 

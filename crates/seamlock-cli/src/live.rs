@@ -653,7 +653,19 @@ impl State {
         let id = AgentId::new(agent);
         let mut notices = Vec::new();
         if self.contracts {
-            notices.extend(self.dir.observe_footprint(&id, &fp.changes, fp.uses.clone()));
+            // After a peer's finished work is merged into this worktree, its
+            // symbols appear in this agent's footprint too. They are the peer's
+            // definitions, not duplicates, so do not warn about them.
+            let absorbed = self.merged_closure(agent);
+            notices.extend(
+                self.dir
+                    .observe_footprint(&id, &fp.changes, fp.uses.clone())
+                    .into_iter()
+                    .filter(|n| {
+                        !matches!(&n.kind, NoticeKind::DuplicateSymbol { owner, .. }
+                            if n.to == id && absorbed.contains(&owner.0))
+                    }),
+            );
             let has_contract_edit = fp.changes.iter().any(|ch| ch.is_contract_change());
             if self.publish_debounce.is_zero() || force_publish {
                 notices.extend(self.dir.publish_all(&id));
@@ -714,6 +726,26 @@ impl State {
         let computed = compute_refresh(inputs)?;
         self.apply_computed_refresh(agent, force_publish, computed);
         Ok(())
+    }
+
+    /// Peers whose finished work `agent` has merged, directly or through a
+    /// peer that had merged them first.
+    fn merged_closure(&self, agent: &str) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<String> = self
+            .agents
+            .get(agent)
+            .map(|a| a.merged_producers.iter().cloned().collect())
+            .unwrap_or_default();
+        while let Some(p) = stack.pop() {
+            if p != agent
+                && seen.insert(p.clone())
+                && let Some(x) = self.agents.get(&p)
+            {
+                stack.extend(x.merged_producers.iter().cloned());
+            }
+        }
+        seen
     }
 
     fn have_merged(&self, a: &str, b: &str) -> bool {

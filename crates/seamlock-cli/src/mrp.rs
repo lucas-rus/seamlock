@@ -618,6 +618,126 @@ pub struct AuditabilitySection {
     pub total_gate_blocks: u32,
 }
 
+/// For every agent, the peers whose finished work it merged during the run,
+/// directly or through a peer that had merged them first.
+fn absorbed_peers<'a>(agents: impl IntoIterator<Item = (&'a str, &'a [String])>) -> BTreeMap<String, BTreeSet<String>> {
+    let direct: BTreeMap<&str, &[String]> = agents.into_iter().collect();
+    direct
+        .keys()
+        .map(|&agent| {
+            let mut seen = BTreeSet::new();
+            let mut stack: Vec<&str> = direct[agent].iter().map(String::as_str).collect();
+            while let Some(p) = stack.pop() {
+                if p != agent
+                    && seen.insert(p.to_owned())
+                    && let Some(next) = direct.get(p)
+                {
+                    stack.extend(next.iter().map(String::as_str));
+                }
+            }
+            (agent.to_owned(), seen)
+        })
+        .collect()
+}
+
+fn agent_of<'a>(branch: &'a str, prefix: &str) -> &'a str {
+    branch.strip_prefix(prefix).unwrap_or(branch)
+}
+
+/// Path -> blob id of every file at `rev`.
+fn tree_blobs(repo: &Repo, rev: &str) -> BTreeMap<String, String> {
+    repo.git(&["ls-tree", "-r", "-z", "--full-tree", rev])
+        .unwrap_or_default()
+        .split('\0')
+        .filter_map(|e| {
+            let (meta, path) = e.split_once('\t')?;
+            Some((path.to_owned(), meta.split_whitespace().nth(2)?.to_owned()))
+        })
+        .collect()
+}
+
+/// Each branch's footprint without the work it merged from finished peers: a
+/// symbol change is the peer's if the peer made the same change, and a file is
+/// the peer's if the branch holds exactly the peer's version of it.
+fn own_footprints(
+    repo: &Repo,
+    fps: &[seamlock_core::BranchFootprint],
+    absorbed: &BTreeMap<String, BTreeSet<String>>,
+    prefix: &str,
+) -> Vec<seamlock_core::BranchFootprint> {
+    if absorbed.values().all(BTreeSet::is_empty) {
+        return fps.to_vec();
+    }
+    let blobs: BTreeMap<&str, BTreeMap<String, String>> = fps
+        .iter()
+        .map(|f| (f.name.as_str(), tree_blobs(repo, &f.name)))
+        .collect();
+    fps.iter()
+        .map(|fp| {
+            let peers: Vec<&seamlock_core::BranchFootprint> = match absorbed.get(agent_of(&fp.name, prefix)) {
+                Some(set) if !set.is_empty() => {
+                    fps.iter().filter(|p| set.contains(agent_of(&p.name, prefix))).collect()
+                }
+                _ => return fp.clone(),
+            };
+            let mut own = fp.clone();
+            own.changes.retain(|c| {
+                !peers.iter().any(|p| {
+                    p.changes
+                        .iter()
+                        .any(|pc| pc.symbol == c.symbol && pc.kind == c.kind && pc.after == c.after)
+                })
+            });
+            let mine = &blobs[fp.name.as_str()];
+            own.changed_files.retain(|f| {
+                !peers
+                    .iter()
+                    .any(|p| p.changed_files.contains(f) && blobs[p.name.as_str()].get(f) == mine.get(f))
+            });
+            own
+        })
+        .collect()
+}
+
+/// Whether a finding relates two branches where one merged the other's
+/// finished work during the run (already reconciled in the merging branch).
+fn between_absorbed(f: &Finding, absorbed: &BTreeMap<String, BTreeSet<String>>, prefix: &str) -> bool {
+    let (a, b) = match f {
+        Finding::FileOverlap { a, b, .. }
+        | Finding::SameSymbol { a, b, .. }
+        | Finding::DuplicateDefinition { a, b, .. } => (a, b),
+        Finding::ContractDependency { producer, consumer, .. } => (producer, consumer),
+    };
+    let (a, b) = (agent_of(a, prefix), agent_of(b, prefix));
+    absorbed.get(a).is_some_and(|s| s.contains(b)) || absorbed.get(b).is_some_and(|s| s.contains(a))
+}
+
+/// One line per cross-branch contract dependency that remained after hand-offs.
+fn dependency_notes(findings: &[Finding], prefix: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for f in findings {
+        if let Finding::ContractDependency {
+            producer,
+            consumer,
+            symbol,
+            breaking,
+            ..
+        } = f
+        {
+            let (p, c) = (agent_of(producer, prefix), agent_of(consumer, prefix));
+            if p != c && seen.insert((p.to_owned(), c.to_owned(), symbol.0.clone())) {
+                out.push(format!(
+                    "`{p}` changed the contract of `{}`, which `{c}` uses ({})",
+                    symbol.0,
+                    if *breaking { "breaking" } else { "compatible" }
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Build a complete SASE Merge-Readiness Pack at the end of `seamlock run`.
 pub fn build_mrp_for_run(
     repo: &Repo,
@@ -640,17 +760,29 @@ pub fn build_mrp_for_run(
     }
 
     let analysis = analyze_branches(repo, &report.base, &branch_names, false).ok();
-    let (_, ordering_edges) = match &analysis {
-        Some(an) => contract_merge_order(&branch_names, &an.findings),
-        None => (Vec::new(), Vec::new()),
-    };
+    // A branch that merged a finished peer during the run contains the peer's
+    // work too. Attribute each change to the branch that made it, and drop
+    // findings between branches that already merged each other.
+    let prefix = format!("seamlock/{}/", report.run_id);
+    let absorbed = absorbed_peers(report.agents.iter().map(|a| (a.name.as_str(), a.merges.as_slice())));
+    let own = analysis
+        .as_ref()
+        .map(|an| own_footprints(repo, &an.branches, &absorbed, &prefix));
+    let own_findings: Vec<Finding> = own
+        .as_ref()
+        .map(|fps| {
+            seamlock_core::analyze(fps)
+                .into_iter()
+                .filter(|f| !between_absorbed(f, &absorbed, &prefix))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ordering_edges = dependency_notes(&own_findings, &prefix);
 
     let mut branches = Vec::new();
     for a in &report.agents {
         let br_ref = format!("seamlock/{}/{}", report.run_id, a.name);
-        let fp = analysis
-            .as_ref()
-            .and_then(|an| an.branches.iter().find(|b| b.name == br_ref));
+        let fp = own.as_ref().and_then(|fps| fps.iter().find(|b| b.name == br_ref));
         let (changed_files, symbols_added, contracts_changed, bodies_changed) = match fp {
             Some(f) => (
                 f.changed_files.iter().cloned().collect(),
@@ -706,14 +838,14 @@ pub fn build_mrp_for_run(
         None => Vec::new(),
     };
 
-    let (breaking_deps, compat_deps) = match &analysis {
-        Some(an) => (
-            an.summary.breaking_contract_dependencies,
-            an.summary
-                .contract_dependencies
-                .saturating_sub(an.summary.breaking_contract_dependencies),
-        ),
-        None => (0, 0),
+    let (breaking_deps, compat_deps) = if analysis.is_some() {
+        let s = seamlock_core::summarize(&own_findings);
+        (
+            s.breaking_contract_dependencies,
+            s.contract_dependencies.saturating_sub(s.breaking_contract_dependencies),
+        )
+    } else {
+        (0, 0)
     };
 
     let handoffs_performed: BTreeMap<String, Vec<String>> = report
@@ -873,15 +1005,22 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
         "- Unresolved duplicate symbol definitions: **{}**",
         mrp.se_hygiene.duplicate_definitions.len()
     );
+    let reconciled = if mrp.se_hygiene.breaking_contract_dependencies > 0
+        && mrp.sound_verification.post_merge_contract_violations.is_empty()
+    {
+        " (all reconciled: 0 post-merge violations)"
+    } else {
+        ""
+    };
     let _ = writeln!(
         s,
-        "- Cross-branch contract dependencies: **{} breaking**, **{} compatible**",
+        "- Cross-branch contract dependencies: **{} breaking**, **{} compatible**{reconciled}",
         mrp.se_hygiene.breaking_contract_dependencies, mrp.se_hygiene.compatible_contract_dependencies
     );
 
     s.push_str("\n## 4. Integration Rationale\n\n");
     if mrp.rationale.ordering_edges.is_empty() && mrp.rationale.handoffs_performed.is_empty() {
-        s.push_str("- All branches had independent contracts; topological order followed task rank.\n");
+        s.push_str("- No contract dependencies between branches; each branch changed only its own contracts.\n");
     } else {
         for e in &mrp.rationale.ordering_edges {
             let _ = writeln!(s, "- {e}");
@@ -914,4 +1053,66 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
         mrp.auditability.total_gate_blocks
     );
     s
+}
+
+#[cfg(test)]
+mod absorbed_tests {
+    use super::*;
+    use seamlock_core::SymbolId;
+
+    fn absorbed() -> BTreeMap<String, BTreeSet<String>> {
+        let none: Vec<String> = vec![];
+        let review = vec!["postcode".to_owned(), "harvest".to_owned()];
+        let news = vec!["review".to_owned()];
+        absorbed_peers([
+            ("cli", none.as_slice()),
+            ("harvest", none.as_slice()),
+            ("postcode", none.as_slice()),
+            ("review", review.as_slice()),
+            ("news", news.as_slice()),
+        ])
+    }
+
+    #[test]
+    fn peers_merged_through_another_peer_count_as_absorbed() {
+        let a = absorbed();
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(a["news"], names(&["review", "postcode", "harvest"]));
+        assert_eq!(a["review"], names(&["postcode", "harvest"]));
+        assert!(a["cli"].is_empty());
+    }
+
+    fn dep(producer: &str, consumer: &str) -> Finding {
+        Finding::ContractDependency {
+            producer: format!("seamlock/r/{producer}"),
+            consumer: format!("seamlock/r/{consumer}"),
+            symbol: SymbolId("shop.orders.checkout".into()),
+            before: None,
+            after: None,
+            sites: vec![],
+            breaking: false,
+            violations: vec![],
+            reasons: vec![],
+            file_disjoint: false,
+        }
+    }
+
+    #[test]
+    fn findings_between_merged_branches_are_dropped_and_others_kept() {
+        let a = absorbed();
+        // `news` already holds postcode's change: reconciled, not a dependency.
+        assert!(between_absorbed(&dep("postcode", "news"), &a, "seamlock/r/"));
+        assert!(between_absorbed(&dep("news", "postcode"), &a, "seamlock/r/"));
+        // `cli` never merged postcode: a real dependency.
+        assert!(!between_absorbed(&dep("postcode", "cli"), &a, "seamlock/r/"));
+    }
+
+    #[test]
+    fn dependency_notes_state_the_dependency_once_without_claiming_an_order() {
+        let notes = dependency_notes(&[dep("postcode", "cli"), dep("postcode", "cli")], "seamlock/r/");
+        assert_eq!(
+            notes,
+            vec!["`postcode` changed the contract of `shop.orders.checkout`, which `cli` uses (compatible)".to_owned()]
+        );
+    }
 }

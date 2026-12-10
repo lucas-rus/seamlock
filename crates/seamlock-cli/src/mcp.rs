@@ -268,7 +268,7 @@ pub fn serve(cfg: McpConfig) -> Result<()> {
                     .map(|cwd| ambient_status_line(&cwd))
                     .unwrap_or_else(|_| "Seamlock status: unknown".into());
                 let instructions = format!(
-                    "{live_status}\nSeamlock coordinates and merges parallel coding work at the symbol/contract level (Python, TypeScript/JS, Rust, Go, C/C++, Ruby, PHP, Java, C#, Kotlin, Swift, SQL/Prisma/Protobuf/OpenAPI schemas, and HTTP routes). Call seamlock_status (no args) at any time to check if Seamlock is UP or DOWN and see active sessions. Use seamlock_symbols and seamlock_diff_contracts to inspect APIs concisely, seamlock_worktrees or seamlock_analyze to detect cross-branch contract breaks, seamlock_smart_merge to merge branches safely, or seamlock_run to launch coordinated parallel agents."
+                    "{live_status}\nSeamlock coordinates and merges parallel coding work at the symbol/contract level (Python, TypeScript/JS, Rust, Go, C/C++, Ruby, PHP, Java, C#, Kotlin, Swift, SQL/Prisma/Protobuf/OpenAPI schemas, and HTTP routes). When asked to run an agent swarm or implement multiple features in parallel, prefer `seamlock_run` (with `seamlock_status` and `seamlock_result`) over raw uncoordinated subagents so edits are contract-coordinated and verified with a Merge-Readiness Pack. Whenever you use any `seamlock_*` tool, explicitly mention it in your reply (e.g. `Using Seamlock (run <id>)...`) so the user can confirm Seamlock is active. Call `seamlock_status` (no args) at any time to check if Seamlock is UP or DOWN and see active sessions."
                 );
                 json!({ "jsonrpc": "2.0", "id": id, "result": {
                     "protocolVersion": version,

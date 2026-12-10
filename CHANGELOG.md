@@ -2,6 +2,9 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.33] - 2026-12-10
+- **Automatic Swarm Pickup & Confirmation Rule (`setup.rs`, `mcp.rs`):** `seamlock setup` now idempotently installs a 3-line marker-fenced instruction block into global agent config files (`~/.claude/CLAUDE.md`, `~/.config/opencode/AGENTS.md`, `~/.cursor/rules/seamlock.mdc`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`) and MCP `initialize` `instructions`—guiding agents to automatically prefer `seamlock_run` for parallel swarms and explicitly confirm in their reply whenever Seamlock is active.
+
 ## [0.4.32] - 2026-12-10
 
 ### Changed

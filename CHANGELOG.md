@@ -2,6 +2,19 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.35] - 2026-12-10
+
+### Fixed
+- **Provider stops are reported, not retried (`run.rs`, `mcp.rs`, `mrp.rs`):** an agent whose model provider refuses to continue (usage quota or credits exhausted, not logged in, model unavailable) now stops immediately instead of being re-prompted turn after turn, and the run report, the Merge-Readiness Pack and `seamlock_status` state which agents stopped and why, marking their work incomplete.
+- **Appends to the same file merge after hand-offs (`seamlock-git`):** the verified insertion union now (a) also tries aligning a shared closing line (`}`, closing tag) into both inserted blocks, (b) keeps identical leading blocks once, and (c) merges criss-cross histories, where both sides absorbed the same finished peers, against the merge bases' common ancestor instead of git's virtual base (which can itself contain conflict markers). Replayed on a real failing integration, the hot `types.ts`/`styles.css` files now merge with every block exactly once.
+- **CSS and other unparsed files (`regions.rs`):** a union must keep `{}`/`()`/`[]` balanced, so a block that lost its closing brace is never accepted.
+- **No false constructor violations for dataclass subclasses (`seamlock-lang`):** a Python class with a base class and no own `__init__` no longer gets a constructor signature built from its own fields only.
+- **Clearer results (`run.rs`, `mrp.rs`):** "Integration FAIL" now says which branches could not be merged and whether the suite passed on the rest; branches that still contain committed conflict markers are flagged and block READY TO MERGE.
+- **No `.DS_Store` file-existence conflicts (`live.rs`):** OS metadata files are ignored.
+
+### Changed
+- **Model shown and pinned (`mcp.rs`):** `seamlock_run` warns when no model is pinned (an unpinned OpenCode default can be a free model with a usage limit), and reports say so instead of showing a blank model.
+
 ## [0.4.34] - 2026-12-10
 
 ### Fixed

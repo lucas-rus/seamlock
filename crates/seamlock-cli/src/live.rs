@@ -1418,7 +1418,7 @@ fn remove_ambient_agent(st: &mut State, agent: &str, reason: Option<&str>) {
     st.dir.release(&AgentId::new(agent));
     st.waiting.remove(agent);
     st.region_alerted.retain(|(y, o, _)| y != agent && o != agent);
-    st.region_yields.retain(|(y, o, _)| y != agent && o != agent);
+    st.region_yields.retain(|(y, o)| y != agent && o != agent);
     st.file_owners.retain(|_, owner| owner != agent);
     st.file_added_by.retain(|_, owner| owner != agent);
     st.file_deleted_by.retain(|_, owner| owner != agent);

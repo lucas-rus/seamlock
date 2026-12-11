@@ -237,6 +237,15 @@ fn tools() -> Value {
             "name": "seamlock_cancel",
             "description": "Stop a running Seamlock team.",
             "inputSchema": { "type": "object", "properties": { "run_id": { "type": "string" } }, "required": ["run_id"] }
+        },
+        {
+            "name": "seamlock_clean",
+            "description": "Free disk space after runs have been reviewed and merged: removes the agent worktrees of finished runs (all but the most recent `keep`). Reports and branches are kept, so no work is lost; with branches=true the per-agent branches of those runs are deleted too (integration branches are always kept). Use dry_run to see what would be removed.",
+            "inputSchema": { "type": "object", "properties": {
+                "keep": { "type": "integer", "description": "Most recent runs to leave untouched (default 1)." },
+                "branches": { "type": "boolean", "description": "Also delete the cleaned runs' per-agent branches (default false)." },
+                "dry_run": { "type": "boolean", "description": "Only report what would be removed (default false)." }
+            } }
         }
     ])
 }
@@ -347,6 +356,12 @@ pub fn dispatch(cfg: &McpConfig, cwd: &Path, name: &str, args: &Value) -> Result
         },
         "seamlock_result" => result(&root, arg(args, "run_id")?),
         "seamlock_cancel" => cancel(&root, arg(args, "run_id")?),
+        "seamlock_clean" => clean(
+            &root,
+            args.get("keep").and_then(Value::as_u64).unwrap_or(1) as usize,
+            args.get("branches").and_then(Value::as_bool).unwrap_or(false),
+            args.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+        ),
         _ => bail!("unknown tool {name}"),
     }
 }
@@ -927,6 +942,132 @@ fn start_run(cfg: &McpConfig, repo: &Repo, root: &Path, args: &Value) -> Result<
     ))
 }
 
+fn dir_size(p: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return 0;
+    };
+    if meta.is_dir() {
+        std::fs::read_dir(p)
+            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| dir_size(&e.path())).sum())
+            .unwrap_or(0)
+    } else {
+        meta.len()
+    }
+}
+
+/// Remove the agent worktrees of finished runs except the `keep` most recent
+/// (reports and branches stay; `branches` also deletes their per-agent
+/// branches, never an integration branch).
+pub fn clean(root: &Path, keep: usize, branches: bool, dry_run: bool) -> Result<String> {
+    let mut runs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(mcp_dir(root))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .map(|p| {
+                    (
+                        std::fs::metadata(&p)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH),
+                        p,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    runs.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let (mut worktrees, mut bytes, mut deleted_branches, mut skipped_running) = (0usize, 0u64, 0usize, 0usize);
+    let mut cleaned = Vec::new();
+    for (_, dir) in runs.into_iter().skip(keep) {
+        let Some(inner) = inner_run_dir(&dir) else { continue };
+        if !inner.join("report.md").exists() && is_alive(&dir) {
+            skipped_running += 1;
+            continue;
+        }
+        let wt = inner.join("wt");
+        let mut touched = false;
+        if wt.is_dir() {
+            bytes += dir_size(&wt);
+            for e in std::fs::read_dir(&wt).into_iter().flatten().filter_map(|e| e.ok()) {
+                let p = e.path();
+                if p.is_dir() {
+                    worktrees += 1;
+                    if !dry_run {
+                        let _ = Command::new("git")
+                            .current_dir(root)
+                            .args(["worktree", "remove", "--force"])
+                            .arg(&p)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+            if !dry_run {
+                let _ = std::fs::remove_dir_all(&wt);
+            }
+            touched = true;
+        }
+        if branches && let Some(run_id) = inner.file_name().and_then(|n| n.to_str()) {
+            let refs = Command::new("git")
+                .current_dir(root)
+                .args([
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    &format!("refs/heads/seamlock/{run_id}/"),
+                ])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            for b in refs.lines().filter(|b| !b.ends_with("/integration")) {
+                deleted_branches += 1;
+                touched = true;
+                if !dry_run {
+                    let _ = Command::new("git")
+                        .current_dir(root)
+                        .args(["branch", "-D", b])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+        if touched {
+            cleaned.push(
+                dir.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    if !dry_run {
+        let _ = Command::new("git")
+            .current_dir(root)
+            .args(["worktree", "prune"])
+            .status();
+    }
+    let verb = if dry_run { "Would remove" } else { "Removed" };
+    let mut s = format!(
+        "{verb} {worktrees} worktree(s) from {} finished run(s), {:.1} MB",
+        cleaned.len(),
+        bytes as f64 / 1_048_576.0
+    );
+    if branches {
+        s.push_str(&format!(", and {deleted_branches} per-agent branch(es)"));
+    }
+    s.push_str(&format!(
+        ". Kept the {keep} most recent run(s), every report and every integration branch{}.",
+        if branches { "" } else { " and per-agent branch" }
+    ));
+    if skipped_running > 0 {
+        s.push_str(&format!(" Skipped {skipped_running} run(s) still running."));
+    }
+    if !cleaned.is_empty() {
+        s.push_str(&format!("\nRuns: {}", cleaned.join(", ")));
+    }
+    Ok(s)
+}
+
 fn inner_run_dir(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
@@ -944,11 +1085,16 @@ fn is_alive(dir: &Path) -> bool {
     };
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
+        // A finished run whose process was never reaped is a zombie: it still
+        // answers `kill -0`, but it is not running.
+        Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
             .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
+            .output()
+            .map(|o| {
+                let stat = String::from_utf8_lossy(&o.stdout);
+                o.status.success() && !stat.trim().is_empty() && !stat.trim_start().starts_with('Z')
+            })
             .unwrap_or(false)
     }
     #[cfg(windows)]
@@ -1069,7 +1215,8 @@ fn result(root: &Path, id: &str) -> Result<String> {
         .unwrap_or_default();
     Ok(format!(
         "{report}{mrp_section}\n\nAll agents' merged work is on branch `{branch}` (per-agent branches: `seamlock/{run_id}/<agent>`). \
-         Review it, then merge it into your branch with `git merge {branch}`."
+         Review it, then merge it into your branch with `git merge {branch}`. Afterwards, seamlock_clean frees the \
+         disk space of finished runs' worktrees (reports and branches are kept)."
     ))
 }
 
@@ -1154,4 +1301,71 @@ fn cancel(root: &Path, id: &str) -> Result<String> {
 fn tail(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::*;
+
+    #[test]
+    fn clean_removes_finished_worktrees_and_keeps_reports_and_integration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "x\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let inner = mcp_dir(root).join("wave-1").join("100-enforce-ab");
+        std::fs::create_dir_all(inner.join("wt")).unwrap();
+        std::fs::write(inner.join("report.md"), "# done\n").unwrap();
+        std::fs::write(inner.join("events.jsonl"), "").unwrap();
+        for b in ["agent", "integration"] {
+            git(&["branch", &format!("seamlock/100-enforce-ab/{b}")]);
+        }
+        let wt = inner.join("wt").join("agent");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            wt.to_str().unwrap(),
+            "seamlock/100-enforce-ab/agent",
+        ]);
+
+        let dry = clean(root, 0, true, true).unwrap();
+        assert!(
+            dry.starts_with("Would remove 1 worktree(s) from 1 finished run(s)"),
+            "{dry}"
+        );
+        assert!(wt.exists());
+
+        let out = clean(root, 0, true, false).unwrap();
+        assert!(out.contains("and 1 per-agent branch(es)"), "{out}");
+        assert!(!wt.exists() && inner.join("report.md").exists());
+        let branches = Command::new("git")
+            .args(["branch", "--list", "seamlock/*"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let branches = String::from_utf8_lossy(&branches.stdout);
+        assert!(
+            branches.contains("integration") && !branches.contains("/agent"),
+            "{branches}"
+        );
+        // `keep` leaves the most recent runs alone.
+        assert!(
+            clean(root, 1, true, true)
+                .unwrap()
+                .starts_with("Would remove 0 worktree(s) from 0")
+        );
+    }
 }

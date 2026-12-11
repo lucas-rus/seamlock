@@ -1116,6 +1116,13 @@ impl State {
 
     fn route(&mut self, notices: Vec<Notice>) {
         for n in notices {
+            // Sessions in the same directory edit the same files: what one
+            // changes is already in the other's files, and neither can be told
+            // apart from the other. Notices between them are never about the
+            // recipient's own work.
+            if self.same_workspace(&n.to.0, &n.source().0) {
+                continue;
+            }
             self.log(
                 "notice",
                 json!({ "to": n.to, "symbol": n.symbol, "kind": notice_kind(&n), "sites": n.sites.len() }),
@@ -1350,9 +1357,10 @@ impl State {
             a.stats.notices_delivered += notices.len() as u32;
         }
         let mut text = String::new();
+        let gated = !self.ambient;
         for n in &notices {
-            text.push_str(&n.render());
-            if matches!(n.kind, NoticeKind::ContractChanged { breaking: true, .. }) {
+            text.push_str(&n.render_with(gated));
+            if gated && matches!(n.kind, NoticeKind::ContractChanged { breaking: true, .. }) {
                 text.push_str(
                     "  note  : this change is in the other agent's branch, not yet in your worktree. Seamlock merges it \
                      into your worktree before you finish, so you can then verify it in the code.\n  \
@@ -3947,6 +3955,20 @@ mod tests {
         assert!(!st.same_workspace("session-1", "session-1"));
         assert!(!st.same_workspace("session-1", "worker"));
         assert!(!st.have_merged("session-1", "worker"));
+
+        // Notices between same-directory sessions are dropped; others delivered.
+        let lease = |to: &str, owner: &str| Notice {
+            to: AgentId::new(to),
+            symbol: SymbolId::new("web.StatCard"),
+            kind: NoticeKind::LeaseHeld {
+                owner: AgentId::new(owner),
+            },
+            sites: vec![],
+        };
+        st.route(vec![lease("session-1", "session-2"), lease("session-1", "worker")]);
+        let out = st.take_outbox("session-1");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].source().0, "worker");
     }
 
     #[test]

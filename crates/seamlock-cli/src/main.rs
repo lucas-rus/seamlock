@@ -121,6 +121,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Remove the agent worktrees of finished Seamlock runs to free disk space (reports and branches are kept).
+    Clean {
+        /// Repository whose `.seamlock` runs to clean.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Most recent runs to leave untouched.
+        #[arg(long, default_value_t = 1)]
+        keep: usize,
+        /// Also delete the cleaned runs' per-agent branches (integration branches are kept).
+        #[arg(long)]
+        branches: bool,
+        /// Only report what would be removed.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Partition a repository into conflict-aware parallel ticket clusters and shared hubs.
     Plan {
         /// Git revision to analyse (default: HEAD).
@@ -567,6 +582,15 @@ fn main() -> Result<()> {
             if !clean {
                 std::process::exit(1);
             }
+        }
+        Command::Clean {
+            repo,
+            keep,
+            branches,
+            dry_run,
+        } => {
+            let root = seamlock_git::Repo::open(&repo)?.root().to_path_buf();
+            println!("{}", seamlock_cli::mcp::clean(&root, keep, branches, dry_run)?);
         }
         Command::Mrp { dir, repo, json } => {
             let mrp_path = dir.join("mrp.json");

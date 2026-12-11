@@ -102,6 +102,23 @@ impl Notice {
     /// Render the notice as short, factual text suitable for injection into an
     /// agent's context (e.g. Claude Code hook `additionalContext`).
     pub fn render(&self) -> String {
+        self.render_with(true)
+    }
+
+    /// The agent or session a notice is about (who changed, holds or defined
+    /// the symbol, or proposes a change).
+    pub fn source(&self) -> &AgentId {
+        match &self.kind {
+            NoticeKind::HeadsUp { by, .. } | NoticeKind::ContractChanged { by, .. } => by,
+            NoticeKind::LeaseHeld { owner } | NoticeKind::DuplicateSymbol { owner, .. } => owner,
+            NoticeKind::Negotiation { from, .. } => from,
+        }
+    }
+
+    /// [`render`](Self::render), for a recipient whose completion is gated
+    /// (`gated`) or not: interactive sessions have no finish gate, so their
+    /// notices say plainly that nothing is blocked.
+    pub fn render_with(&self, gated: bool) -> String {
         let contract = |c: &Option<Contract>| {
             c.as_ref()
                 .map(|c| c.display.clone())
@@ -140,10 +157,15 @@ impl Notice {
                     out.push_str(&format!("  reason: {by}'s task is \"{r}\"\n"));
                 }
                 self.push_sites(&mut out);
-                if *breaking {
+                if *breaking && gated {
                     out.push_str(&format!(
                         "  status: completion of your task is gated until your uses conform to v{version} \
                          or the change is negotiated with {by}.\n"
+                    ));
+                } else if *breaking {
+                    out.push_str(&format!(
+                        "  status: informational, nothing is blocked. If your own code calls it, make those calls \
+                         conform to v{version}; leave other code alone.\n"
                     ));
                 } else {
                     out.push_str("  status: existing call sites remain valid; informational only.\n");
@@ -166,10 +188,17 @@ impl Notice {
                     "[seamlock] lease conflict: the contract of {} is currently being changed by {}.\n",
                     self.symbol, owner
                 ));
-                out.push_str(&format!(
-                    "  status: two agents are changing the same contract; completion is gated until \
-                     this is reconciled with {owner}.\n"
-                ));
+                if gated {
+                    out.push_str(&format!(
+                        "  status: two agents are changing the same contract; completion is gated until \
+                         this is reconciled with {owner}.\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  status: informational, nothing is blocked. If you are changing it too, coordinate \
+                         with {owner} first.\n"
+                    ));
+                }
             }
             NoticeKind::DuplicateSymbol { owner, existing } => {
                 out.push_str(&format!(
@@ -179,11 +208,18 @@ impl Notice {
                 if let Some(c) = existing {
                     out.push_str(&format!("  existing: {}\n", c.display));
                 }
-                out.push_str(&format!(
-                    "  status: defining the same symbol in two branches causes a merge/semantic conflict; \
-                     completion is gated until you rename your private helper or remove the duplicate \
-                     definition and use {owner}'s symbol.\n"
-                ));
+                if gated {
+                    out.push_str(&format!(
+                        "  status: defining the same symbol in two branches causes a merge/semantic conflict; \
+                         completion is gated until you rename your private helper or remove the duplicate \
+                         definition and use {owner}'s symbol.\n"
+                    ));
+                } else {
+                    out.push_str(
+                        "  status: informational, nothing is blocked. Two definitions with the same name will \
+                         conflict when merged; rename yours if it is a private helper.\n",
+                    );
+                }
             }
             NoticeKind::Negotiation { from, proposal } => {
                 out.push_str(&format!(
@@ -1064,6 +1100,22 @@ mod tests {
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].to, r);
         assert!(d.finish_gate(&r).is_open());
+    }
+
+    #[test]
+    fn ungated_rendering_never_claims_a_block() {
+        let n = Notice {
+            to: AgentId::new("a"),
+            symbol: SymbolId::new("m.f"),
+            kind: NoticeKind::LeaseHeld {
+                owner: AgentId::new("b"),
+            },
+            sites: vec![],
+        };
+        assert!(n.render().contains("gated"));
+        let free = n.render_with(false);
+        assert!(!free.contains("gated") && free.contains("nothing is blocked"), "{free}");
+        assert_eq!(n.source().0, "b");
     }
 
     #[test]

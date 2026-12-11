@@ -287,6 +287,9 @@ pub struct AgentResult {
     /// refused to continue (out of quota or credits, not logged in).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// Tokens the agent's model processed (OpenCode agents; 0 if unknown).
+    #[serde(default)]
+    pub tokens: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -734,6 +737,7 @@ impl OpencodeJob {
             "result": last_text,
             "is_error": error,
             "stop_reason": stop_reason,
+            "tokens": stream_tokens(&self.log_prefix),
         });
         let _ = std::fs::write(&self.out, summary.to_string());
     }
@@ -832,6 +836,36 @@ impl OpencodeJob {
 }
 
 /// Extract the session id, the agent's last text and the total cost from
+/// Tokens an agent's model processed, summed over the `step_finish` events of
+/// all its turn logs (`<prefix>.turnN.jsonl`): input, output, reasoning and
+/// cache reads and writes. Subscription plans report a cost of 0, so this is
+/// the measure of an agent's effort.
+fn stream_tokens(prefix: &Path) -> u64 {
+    let (Some(dir), Some(stem)) = (prefix.parent(), prefix.file_name().and_then(|n| n.to_str())) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for e in std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with(&format!("{stem}.turn")) && name.ends_with(".jsonl")) {
+            continue;
+        }
+        for line in std::fs::read_to_string(e.path()).unwrap_or_default().lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if v.get("type").and_then(Value::as_str) != Some("step_finish") {
+                continue;
+            }
+            if let Some(t) = v.pointer("/part/tokens") {
+                let n = |p: &str| t.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+                total += n("/input") + n("/output") + n("/reasoning") + n("/cache/read") + n("/cache/write");
+            }
+        }
+    }
+    total
+}
+
 /// `opencode run --format json` output (one JSON event per line).
 fn parse_opencode_events(jsonl: &str) -> (Option<String>, String, f64) {
     let mut sid = None;
@@ -924,6 +958,7 @@ fn wait_all(running: Vec<Running>, results: &mut BTreeMap<String, AgentResult>, 
         e.turns += v.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
         e.seconds += secs;
         e.is_error |= v.get("is_error").and_then(Value::as_bool).unwrap_or(v.is_null());
+        e.tokens += v.get("tokens").and_then(Value::as_u64).unwrap_or(0);
         if let Some(s) = v.get("session_id").and_then(Value::as_str) {
             e.session_id = s.to_owned();
         }
@@ -1741,24 +1776,48 @@ pub fn integration_verdict(i: &Integration) -> String {
     "FAIL: the tests fail on the merged code".into()
 }
 
+/// Token counts in a short human form (`12.3k`, `4.56M`).
+fn fmt_tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
 pub fn render(r: &RunReport) -> String {
+    let tokens: u64 = r.agents.iter().map(|a| a.tokens).sum();
     let mut s = format!(
-        "# Seamlock run {}\n\nmode **{:?}**, model `{}`, wall time {:.0}s, total cost ${:.4}\n\n",
+        "# Seamlock run {}\n\nmode **{:?}**, model `{}`, wall time {:.0}s, total cost ${:.4}{}\n\n",
         r.run_id,
         r.mode,
         model_label(&r.model),
         r.wall_seconds,
-        r.total_cost_usd
+        r.total_cost_usd,
+        if tokens > 0 {
+            format!(
+                ", {} tokens{}",
+                fmt_tokens(tokens),
+                if r.total_cost_usd == 0.0 {
+                    " (cost $0: the provider reported no per-token cost, e.g. a subscription or free plan)"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            String::new()
+        }
     );
     s.push_str(&stopped_early_section(&r.agents));
-    s.push_str("| agent | turns | time | cost | notices | gate blocks | merged | resumed | tests alone |\n|---|---|---|---|---|---|---|---|---|\n");
+    s.push_str("| agent | turns | time | cost | tokens | notices | gate blocks | merged | resumed | tests alone |\n|---|---|---|---|---|---|---|---|---|---|\n");
     for a in &r.agents {
         s.push_str(&format!(
-            "| {} | {} | {:.0}s | ${:.4} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {:.0}s | ${:.4} | {} | {} | {} | {} | {} | {} |\n",
             a.name,
             a.turns,
             a.seconds,
             a.cost_usd,
+            if a.tokens > 0 { fmt_tokens(a.tokens) } else { "-".into() },
             a.notices_delivered,
             a.gate_blocks,
             if a.merges.is_empty() {
@@ -1898,6 +1957,28 @@ mod provider_stop_tests {
             provider_stop_kind("Credit balance is too low"),
             Some("provider out of credits")
         );
+    }
+
+    #[test]
+    fn tokens_are_summed_over_all_turn_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = |i, o, r, cr| {
+            format!(
+                r#"{{"type":"step_finish","part":{{"cost":0,"tokens":{{"input":{i},"output":{o},"reasoning":{r},"cache":{{"read":{cr},"write":0}}}}}}}}"#
+            )
+        };
+        std::fs::write(
+            dir.path().join("a.0.turn1.jsonl"),
+            format!("{}\n{}\n", step(100, 10, 5, 1000), step(50, 5, 0, 0)),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("a.0.turn2.jsonl"), step(7, 3, 0, 0)).unwrap();
+        std::fs::write(dir.path().join("b.0.turn1.jsonl"), step(999, 0, 0, 0)).unwrap();
+        assert_eq!(
+            stream_tokens(&dir.path().join("a.0")),
+            100 + 10 + 5 + 1000 + 50 + 5 + 7 + 3
+        );
+        assert_eq!(fmt_tokens(1180), "1.2k");
     }
 
     #[test]

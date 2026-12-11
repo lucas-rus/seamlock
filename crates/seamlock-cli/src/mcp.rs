@@ -942,6 +942,20 @@ fn start_run(cfg: &McpConfig, repo: &Repo, root: &Path, args: &Value) -> Result<
     ))
 }
 
+/// Whether a git worktree has uncommitted changes (modified, staged or new
+/// files). A directory git cannot read counts as changed, to be safe.
+fn has_uncommitted_changes(worktree: &Path) -> bool {
+    if !worktree.join(".git").exists() {
+        return false;
+    }
+    Command::new("git")
+        .current_dir(worktree)
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .output()
+        .map(|o| !o.status.success() || !o.stdout.is_empty())
+        .unwrap_or(true)
+}
+
 fn dir_size(p: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(p) else {
         return 0;
@@ -977,6 +991,7 @@ pub fn clean(root: &Path, keep: usize, branches: bool, dry_run: bool) -> Result<
         .unwrap_or_default();
     runs.sort_by_key(|a| std::cmp::Reverse(a.0));
     let (mut worktrees, mut bytes, mut deleted_branches, mut skipped_running) = (0usize, 0u64, 0usize, 0usize);
+    let mut kept_dirty: Vec<PathBuf> = Vec::new();
     let mut cleaned = Vec::new();
     for (_, dir) in runs.into_iter().skip(keep) {
         let Some(inner) = inner_run_dir(&dir) else { continue };
@@ -987,10 +1002,18 @@ pub fn clean(root: &Path, keep: usize, branches: bool, dry_run: bool) -> Result<
         let wt = inner.join("wt");
         let mut touched = false;
         if wt.is_dir() {
-            bytes += dir_size(&wt);
+            let mut run_dirty = false;
             for e in std::fs::read_dir(&wt).into_iter().flatten().filter_map(|e| e.ok()) {
                 let p = e.path();
                 if p.is_dir() {
+                    // Never throw away work someone left uncommitted in a run's
+                    // worktree (e.g. a conflict being resolved by hand).
+                    if has_uncommitted_changes(&p) {
+                        kept_dirty.push(p);
+                        run_dirty = true;
+                        continue;
+                    }
+                    bytes += dir_size(&p);
                     worktrees += 1;
                     if !dry_run {
                         let _ = Command::new("git")
@@ -1003,7 +1026,7 @@ pub fn clean(root: &Path, keep: usize, branches: bool, dry_run: bool) -> Result<
                     }
                 }
             }
-            if !dry_run {
+            if !dry_run && !run_dirty {
                 let _ = std::fs::remove_dir_all(&wt);
             }
             touched = true;
@@ -1059,6 +1082,17 @@ pub fn clean(root: &Path, keep: usize, branches: bool, dry_run: bool) -> Result<
         ". Kept the {keep} most recent run(s), every report and every integration branch{}.",
         if branches { "" } else { " and per-agent branch" }
     ));
+    if !kept_dirty.is_empty() {
+        s.push_str(&format!(
+            " Kept {} worktree(s) with uncommitted changes (commit or discard them, then clean again): {}.",
+            kept_dirty.len(),
+            kept_dirty
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if skipped_running > 0 {
         s.push_str(&format!(" Skipped {skipped_running} run(s) still running."));
     }
@@ -1361,6 +1395,27 @@ mod clean_tests {
             branches.contains("integration") && !branches.contains("/agent"),
             "{branches}"
         );
+        // A worktree with uncommitted work is never removed.
+        let inner2 = mcp_dir(root).join("wave-2").join("200-enforce-cd");
+        std::fs::create_dir_all(inner2.join("wt")).unwrap();
+        std::fs::write(inner2.join("report.md"), "# done\n").unwrap();
+        std::fs::write(inner2.join("events.jsonl"), "").unwrap();
+        git(&["branch", "seamlock/200-enforce-cd/agent"]);
+        let wt2 = inner2.join("wt").join("agent");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            wt2.to_str().unwrap(),
+            "seamlock/200-enforce-cd/agent",
+        ]);
+        std::fs::write(wt2.join("a.txt"), "hand-resolved\n").unwrap();
+        let out = clean(root, 0, false, false).unwrap();
+        assert!(out.contains("Kept 1 worktree(s) with uncommitted changes"), "{out}");
+        assert_eq!(std::fs::read_to_string(wt2.join("a.txt")).unwrap(), "hand-resolved\n");
+        std::fs::remove_dir_all(mcp_dir(root).join("wave-2")).unwrap_or_default();
+        git(&["worktree", "prune"]);
+
         // `keep` leaves the most recent runs alone.
         assert!(
             clean(root, 1, true, true)

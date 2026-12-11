@@ -309,6 +309,10 @@ pub struct Integration {
     /// pass while `tests_passed` is false because some branches conflicted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suite_passed: Option<bool>,
+    /// Each ticket's own acceptance check (`check`), run on the final merged
+    /// code: whether it passes there, not only on the agent's branch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ticket_checks: BTreeMap<String, bool>,
     pub tests_output_tail: String,
     /// When `tests_passed` is false despite clean git merges, binary bisection
     /// identifies the first branch whose integration broke `test_cmd`.
@@ -1681,6 +1685,15 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     let (ok, tail) = run_tests(&cfg.test_cmd, &iwt);
     integration.tests_passed = ok && integration.conflicts.is_empty();
     integration.suite_passed = Some(ok);
+    // Every ticket's acceptance check must also hold on the merged code.
+    let explicit: Vec<Task> = cfg.tasks.iter().filter(|t| t.check.is_some()).cloned().collect();
+    if !explicit.is_empty() && integration.conflicts.is_empty() {
+        let (_, failing) = evaluate_task_checks(&explicit, &iwt);
+        integration.ticket_checks = explicit
+            .iter()
+            .map(|t| (t.name.clone(), !failing.iter().any(|f| f.name == t.name)))
+            .collect();
+    }
     integration.tests_output_tail = tail;
     if !ok && integration.conflicts.is_empty() && prefix_commits.len() > 1 {
         integration.bisected_culprit = crate::mrp::bisect_prefix_failure(&repo, &prefix_commits, &cfg.test_cmd);

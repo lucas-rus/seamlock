@@ -596,6 +596,24 @@ pub struct SoundVerification {
     /// Whether the suite passed on the branches that did merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suite_passed: Option<bool>,
+    /// Each ticket's acceptance check on the merged code.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ticket_checks: BTreeMap<String, bool>,
+    /// How many tests the integrated run reported (None: not recognisable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_ran: Option<u64>,
+    /// How many of them the run skipped (they verified nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_skipped: Option<u64>,
+    /// Tests the merged code removed compared with the base (`file: test`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests_removed: Vec<String>,
+    /// Lines the merged code added that skip or disable tests (`file: line`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests_disabled: Vec<String>,
+    /// Files of the merged code that contain conflict markers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_markers: Vec<String>,
     pub bisected_culprit: Option<String>,
     pub tests_output_tail: String,
 }
@@ -625,6 +643,186 @@ pub struct AuditabilitySection {
     pub total_cost_usd: f64,
     pub total_notices_delivered: u32,
     pub total_gate_blocks: u32,
+}
+
+/// Whether `path` holds tests (by the usual naming of Python, JS/TS, Go and
+/// Rust projects).
+fn is_test_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.split('/')
+        .any(|d| matches!(d, "tests" | "test" | "__tests__" | "spec"))
+        || name.starts_with("test_")
+        || name.ends_with("_test.py")
+        || name.ends_with("_test.go")
+        || [".test.", ".spec."].iter().any(|m| name.contains(m))
+}
+
+/// A line that declares a test (Python, JS/TS, Go, Rust).
+fn declares_test(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    let name = |s: &str| {
+        s.chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<String>()
+    };
+    if let Some(r) = t.strip_prefix("def test").or_else(|| t.strip_prefix("async def test")) {
+        return Some(format!("test{}", name(r)));
+    }
+    if let Some(r) = t.strip_prefix("func Test") {
+        return Some(format!("Test{}", name(r)));
+    }
+    if t.starts_with("#[test]") || t.starts_with("#[tokio::test]") {
+        return Some("#[test]".into());
+    }
+    for p in ["it(", "test(", "it.only(", "test.only("] {
+        if let Some(r) = t.strip_prefix(p) {
+            return Some(r.chars().take(60).collect());
+        }
+    }
+    None
+}
+
+/// A line that skips or disables tests unconditionally. Conditional skips
+/// (on a missing dependency or platform) are not: whether they skipped shows in
+/// the run's skipped count.
+fn disables_test(line: &str) -> bool {
+    let t = line.trim_start();
+    if ["skipIf", "skipUnless", "skipif", "importorskip"]
+        .iter()
+        .any(|c| t.contains(c))
+    {
+        return false;
+    }
+    [
+        "@unittest.skip",
+        "@pytest.mark.skip",
+        "pytest.skip(",
+        "@pytest.mark.xfail",
+        "self.skipTest(",
+        "it.skip(",
+        "test.skip(",
+        "describe.skip(",
+        "xit(",
+        "xdescribe(",
+        "it.todo(",
+        "#[ignore",
+        "t.Skip(",
+    ]
+    .iter()
+    .any(|m| t.starts_with(m) || t.contains(&format!(" {m}")))
+}
+
+/// Tests the merged code removed and lines it added that disable tests,
+/// compared with `base`: the suite passing then says less than it seems.
+fn test_integrity(repo: &Repo, base: &str, merged: &str) -> (Vec<String>, Vec<String>) {
+    let diff = repo
+        .git(&["diff", "-U0", "--no-color", "--no-renames", base, merged])
+        .unwrap_or_default();
+    let (mut removed, mut added): (BTreeMap<String, i64>, BTreeMap<String, i64>) = Default::default();
+    let mut removed_in: BTreeMap<String, String> = BTreeMap::new();
+    let mut disabled = Vec::new();
+    let mut file = String::new();
+    for line in diff.lines() {
+        if let Some(p) = line.strip_prefix("+++ ") {
+            file = p.trim_start_matches("b/").to_owned();
+            continue;
+        }
+        if line.starts_with("--- ") {
+            if let Some(p) = line.strip_prefix("--- a/") {
+                file = p.to_owned();
+            }
+            continue;
+        }
+        if !is_test_path(&file) {
+            continue;
+        }
+        // Counted by test name across files, so a test moved to another
+        // file is not reported as removed.
+        if let Some(l) = line.strip_prefix('-') {
+            if let Some(t) = declares_test(l) {
+                *removed.entry(t.clone()).or_default() += 1;
+                removed_in.entry(t).or_insert_with(|| file.clone());
+            }
+        } else if let Some(l) = line.strip_prefix('+') {
+            if let Some(t) = declares_test(l) {
+                *added.entry(t).or_default() += 1;
+            }
+            if disables_test(l) {
+                disabled.push(format!("{file}: {}", l.trim()));
+            }
+        }
+    }
+    let removed = removed
+        .into_iter()
+        .filter(|(k, n)| added.get(k).copied().unwrap_or(0) < *n)
+        .map(|(k, _)| format!("{}: {k}", removed_in.get(&k).map_or("", String::as_str)))
+        .collect();
+    (removed, disabled)
+}
+
+/// How many tests a run reported as skipped (unittest, pytest, Jest/Vitest).
+pub fn tests_skipped_count(output: &str) -> Option<u64> {
+    for line in output.lines().rev() {
+        let l = line.to_lowercase();
+        if let Some(i) = l.find("skipped=") {
+            return l[i + "skipped=".len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .ok();
+        }
+        if let Some(i) = l.find(" skipped") {
+            let n = l[..i].split(|c: char| !c.is_ascii_digit()).rfind(|s| !s.is_empty())?;
+            return n.parse().ok();
+        }
+    }
+    None
+}
+
+/// How many tests a test run reported, when its output says so (unittest,
+/// pytest, Jest/Vitest, Mocha, Go, cargo).
+pub fn tests_ran_count(output: &str) -> Option<u64> {
+    let num_before = |s: &str, word: &str| -> Option<u64> {
+        let i = s.find(word)?;
+        s[..i]
+            .split_whitespace()
+            .last()?
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .ok()
+    };
+    let mut found = None;
+    for line in output.lines().rev() {
+        let l = line.trim();
+        let lower = l.to_lowercase();
+        if lower.contains("no tests ran") || lower.contains("collected 0 items") || lower.contains("no tests found") {
+            return Some(0);
+        }
+        if let Some(r) = l.strip_prefix("Ran ") {
+            return r.split_whitespace().next()?.parse().ok();
+        }
+        if lower.starts_with("tests:") || lower.starts_with("test files") {
+            // Jest/Vitest: "Tests: 3 passed, 3 total"
+            if let Some(n) = num_before(&lower, " total") {
+                return Some(n);
+            }
+        }
+        if lower.starts_with("test result:") {
+            // cargo: "test result: ok. 12 passed; 0 failed; ..."
+            let p = num_before(&lower, " passed").unwrap_or(0);
+            let f = num_before(&lower, " failed").unwrap_or(0);
+            found = Some(found.unwrap_or(0) + p + f);
+            continue;
+        }
+        if found.is_none() && (lower.contains(" passed") || lower.contains(" passing")) {
+            // pytest "5 passed in 0.1s", mocha "5 passing"
+            if let Some(n) = num_before(&lower, " passed").or_else(|| num_before(&lower, " passing")) {
+                return Some(n);
+            }
+        }
+    }
+    found
 }
 
 /// Files at `rev` that contain committed conflict markers (a conflict that was
@@ -879,7 +1077,21 @@ pub fn build_mrp_for_run(
     let agents_succeeded = report.agents.iter().filter(|a| !a.is_error).count();
     let merge_clean = report.integration.conflicts.is_empty();
     let type_check_ok = type_check.as_ref().is_none_or(|t| !t.available || t.ok);
-    let ready_to_merge = merge_clean
+    let tests_ran = tests_ran_count(&report.integration.tests_output_tail);
+    let (tests_removed, tests_disabled) = match &integrated_commit {
+        Some(mc) => test_integrity(repo, &report.base, mc),
+        None => (Vec::new(), Vec::new()),
+    };
+    let merged_markers = integrated_commit
+        .as_deref()
+        .map(|mc| files_with_conflict_markers(repo, mc))
+        .unwrap_or_default();
+    let ready_to_merge = report.integration.ticket_checks.values().all(|ok| *ok)
+        && tests_ran != Some(0)
+        && tests_removed.is_empty()
+        && tests_disabled.is_empty()
+        && merged_markers.is_empty()
+        && merge_clean
         && report.integration.tests_passed
         && type_check_ok
         && agents_succeeded == report.agents.len()
@@ -906,6 +1118,12 @@ pub fn build_mrp_for_run(
             type_check,
             tests_passed: report.integration.tests_passed,
             suite_passed: report.integration.suite_passed,
+            ticket_checks: report.integration.ticket_checks.clone(),
+            tests_ran,
+            tests_skipped: tests_skipped_count(&report.integration.tests_output_tail),
+            tests_removed,
+            tests_disabled,
+            conflict_markers: merged_markers,
             bisected_culprit,
             tests_output_tail: report.integration.tests_output_tail.clone(),
         },
@@ -1047,6 +1265,78 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
         "FAIL".to_owned()
     };
     let _ = writeln!(s, "- **Integrated test suite**: **{suite}**");
+    match sv.tests_ran {
+        Some(0) => {
+            let _ = writeln!(
+                s,
+                "- **Tests that ran**: **0**: the suite passed without testing anything"
+            );
+        }
+        Some(n) => match sv.tests_skipped.filter(|k| *k > 0) {
+            Some(k) => {
+                let _ = writeln!(
+                    s,
+                    "- **Tests that ran**: {n}, of which **{k} skipped** (a skipped test verified nothing)"
+                );
+            }
+            None => {
+                let _ = writeln!(s, "- **Tests that ran**: {n}, none skipped");
+            }
+        },
+        None => {
+            let _ = writeln!(s, "- **Tests that ran**: not recognisable from the test output");
+        }
+    }
+    if !sv.ticket_checks.is_empty() {
+        let failing: Vec<&str> = sv
+            .ticket_checks
+            .iter()
+            .filter(|(_, ok)| !**ok)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if failing.is_empty() {
+            let _ = writeln!(
+                s,
+                "- **Ticket acceptance checks on the merged code**: **PASS** ({}/{})",
+                sv.ticket_checks.len(),
+                sv.ticket_checks.len()
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "- **Ticket acceptance checks on the merged code**: **FAIL**: {} (they passed on the agent's branch \
+                 but not after merging)",
+                failing.join(", ")
+            );
+        }
+    }
+    if !sv.tests_removed.is_empty() {
+        let _ = writeln!(
+            s,
+            "- **Tests removed compared with the base**: **{}**",
+            sv.tests_removed.len()
+        );
+        for t in sv.tests_removed.iter().take(10) {
+            let _ = writeln!(s, "  - `{t}`");
+        }
+    }
+    if !sv.tests_disabled.is_empty() {
+        let _ = writeln!(
+            s,
+            "- **Tests skipped or disabled by the merged code**: **{}**",
+            sv.tests_disabled.len()
+        );
+        for t in sv.tests_disabled.iter().take(10) {
+            let _ = writeln!(s, "  - `{t}`");
+        }
+    }
+    if !sv.conflict_markers.is_empty() {
+        let _ = writeln!(
+            s,
+            "- **Conflict markers in the merged code**: **{}**",
+            sv.conflict_markers.join(", ")
+        );
+    }
     if let Some(c) = &mrp.sound_verification.bisected_culprit {
         let _ = writeln!(s, "- **Bisected culprit branch**: `{c}`");
     }
@@ -1113,6 +1403,57 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
         mrp.auditability.total_notices_delivered,
         mrp.auditability.total_gate_blocks
     );
+    s.push_str("\n## What this verdict covers\n\n");
+    let sv = &mrp.sound_verification;
+    // Only what actually ran is claimed.
+    let mut checked = vec![
+        "the branches merged without conflicts or leftover conflict markers".to_owned(),
+        "no contract between the agents' code is broken, with no duplicate definitions or parse errors".to_owned(),
+        "the test suite passes on the merged code".to_owned(),
+    ];
+    match sv.tests_ran {
+        Some(n) if n > 0 => checked.push(format!(
+            "{n} tests ran{}",
+            match sv.tests_skipped.filter(|k| *k > 0) {
+                Some(k) => format!(" ({k} skipped)"),
+                None => String::new(),
+            }
+        )),
+        _ => {}
+    }
+    checked.push("no test was removed or unconditionally disabled".to_owned());
+    if !sv.ticket_checks.is_empty() {
+        checked.push(format!(
+            "all {} tickets' own acceptance checks pass on the merged code",
+            sv.ticket_checks.len()
+        ));
+    }
+    if sv.type_check.as_ref().is_some_and(|t| t.available) {
+        checked.push("the type checker passes".to_owned());
+    }
+    if mrp.ready_to_merge {
+        let _ = writeln!(
+            s,
+            "READY TO MERGE means these checks ran and passed: {}.\n",
+            checked.join("; ")
+        );
+    } else {
+        s.push_str(
+            "NEEDS ATTENTION means at least one check above failed or could not run; the items in bold say which.\n\n",
+        );
+    }
+    let mut not_checked = vec!["behaviour no test covers (UI and browser flows, failure paths, performance, security)"];
+    if sv.ticket_checks.is_empty() {
+        not_checked.push("each ticket's own acceptance criteria (the run had no per-ticket `check`)");
+    }
+    if sv.tests_ran.is_none() {
+        not_checked.push("how many tests ran (not recognisable from the output)");
+    }
+    let _ = writeln!(
+        s,
+        "Not verified: {}. The agents wrote their own tests. Review the diff and try the product before merging.",
+        not_checked.join("; ")
+    );
     s
 }
 
@@ -1174,6 +1515,85 @@ mod absorbed_tests {
         assert_eq!(
             notes,
             vec!["`postcode` changed the contract of `shop.orders.checkout`, which `cli` uses (compatible)".to_owned()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn tests_ran_is_read_from_common_runners() {
+        assert_eq!(tests_ran_count("....\n----\nRan 22 tests in 0.01s\n\nOK\n"), Some(22));
+        assert_eq!(
+            tests_ran_count("----\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n"),
+            Some(0)
+        );
+        assert_eq!(tests_ran_count("===== 5 passed, 1 warning in 0.12s ====="), Some(5));
+        assert_eq!(
+            tests_ran_count("collected 0 items\n\n==== no tests ran in 0.01s ===="),
+            Some(0)
+        );
+        assert_eq!(
+            tests_ran_count("Test Files  2 passed (2)\n     Tests  7 passed (7)\nTests:       7 passed, 7 total"),
+            Some(7)
+        );
+        assert_eq!(
+            tests_ran_count("test result: ok. 3 passed; 0 failed; 0 ignored\ntest result: ok. 2 passed; 1 failed;"),
+            Some(6)
+        );
+        assert_eq!(tests_ran_count("ok  \texample.com/pkg\t0.01s"), None);
+        assert_eq!(tests_skipped_count("Ran 9 tests in 0.1s\n\nOK (skipped=2)"), Some(2));
+        assert_eq!(tests_skipped_count("==== 5 passed, 3 skipped in 0.2s ===="), Some(3));
+        assert_eq!(tests_skipped_count("Ran 9 tests in 0.1s\n\nOK"), None);
+        assert!(!disables_test(
+            "@unittest.skipIf(TestClient is None, \"fastapi not installed\")"
+        ));
+        assert!(disables_test("    @unittest.skip(\"later\")"));
+    }
+
+    #[test]
+    fn removed_and_disabled_tests_are_found_in_the_merged_diff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(d)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(d.join("tests")).unwrap();
+        std::fs::write(
+            d.join("tests/test_a.py"),
+            "def test_one():\n    assert 1\n\ndef test_two():\n    assert 2\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("tests/test_b.py"), "def test_moved():\n    assert 3\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        // test_two removed, test_moved moved to another file, test_one skipped.
+        std::fs::write(
+            d.join("tests/test_a.py"),
+            "import pytest\n\n@pytest.mark.skip(reason=\"flaky\")\ndef test_one():\n    assert 1\n",
+        )
+        .unwrap();
+        std::fs::remove_file(d.join("tests/test_b.py")).unwrap();
+        std::fs::write(d.join("tests/test_c.py"), "def test_moved():\n    assert 3\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "merged"]);
+        let repo = Repo::open(d).unwrap();
+        let (removed, disabled) = test_integrity(&repo, &base, "HEAD");
+        assert_eq!(removed, vec!["tests/test_a.py: test_two".to_owned()]);
+        assert_eq!(
+            disabled,
+            vec!["tests/test_a.py: @pytest.mark.skip(reason=\"flaky\")".to_owned()]
         );
     }
 }

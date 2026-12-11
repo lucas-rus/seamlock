@@ -9,8 +9,11 @@ All notable changes to **Seamlock** are documented in this file.
 - **No false "completion is gated" in interactive sessions (`coherence.rs`):** interactive (ambient) sessions have no finish gate, so their notices now say plainly that nothing is blocked, and drop the note about merging the other branch before finishing.
 - **Finished runs are recognised (`mcp.rs`):** a run whose process lingers as a zombie, or that already wrote its report, is no longer shown as running.
 
+### Changed
+- **READY TO MERGE is stricter and says exactly what it means (`run.rs`, `mrp.rs`):** it now also requires every ticket's own acceptance check (`check`) to pass on the merged code (not only on the agent's branch), at least one test to have run, no test removed compared with the base (matched by name, so moved tests do not count) or unconditionally skipped/disabled (`skip`, `xfail`, `it.skip`, `#[ignore]`, ...; conditional `skipIf`-style skips do not count), and no conflict markers in the merged code. The report shows how many tests ran and how many were skipped, and a "What this verdict covers" section lists only the checks that actually ran, plus what Seamlock does not verify (behaviour no test covers, such as UI flows; the agents wrote their own tests).
+
 ### Added
-- **`seamlock clean` / `seamlock_clean` (`mcp.rs`):** frees the disk space of finished runs by removing their agent worktrees, keeping the most recent `--keep` runs (default 1). Reports and branches are kept; `--branches` also deletes the cleaned runs' per-agent branches (integration branches are always kept); `--dry-run` shows what would go. `seamlock_result` mentions it.
+- **`seamlock clean` / `seamlock_clean` (`mcp.rs`):** frees the disk space of finished runs by removing their agent worktrees, keeping the most recent `--keep` runs (default 1). Reports and branches are kept; `--branches` also deletes the cleaned runs' per-agent branches (integration branches are always kept); `--dry-run` shows what would go. Worktrees with uncommitted changes are never removed (they are listed instead). `seamlock_result` mentions it.
 - **Tokens in run reports (`run.rs`):** each OpenCode agent's processed tokens (input, output, reasoning, cache) are summed from its turns and shown per agent and in total, with a note when the provider reports a cost of $0 (subscription or free plans).
 
 ## [0.4.35] - 2026-12-10

@@ -2,6 +2,17 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.36] - 2026-12-11
+
+### Fixed
+- **Interactive sessions in the same directory no longer warn each other (`live.rs`):** sessions sharing a checkout edit the same files, so contract and lease notices between them were never about the recipient's own work (an agent could start "fixing" unrelated call sites). They are no longer delivered; sessions in other worktrees still get them.
+- **No false "completion is gated" in interactive sessions (`coherence.rs`):** interactive (ambient) sessions have no finish gate, so their notices now say plainly that nothing is blocked, and drop the note about merging the other branch before finishing.
+- **Finished runs are recognised (`mcp.rs`):** a run whose process lingers as a zombie, or that already wrote its report, is no longer shown as running.
+
+### Added
+- **`seamlock clean` / `seamlock_clean` (`mcp.rs`):** frees the disk space of finished runs by removing their agent worktrees, keeping the most recent `--keep` runs (default 1). Reports and branches are kept; `--branches` also deletes the cleaned runs' per-agent branches (integration branches are always kept); `--dry-run` shows what would go. `seamlock_result` mentions it.
+- **Tokens in run reports (`run.rs`):** each OpenCode agent's processed tokens (input, output, reasoning, cache) are summed from its turns and shown per agent and in total, with a note when the provider reports a cost of $0 (subscription or free plans).
+
 ## [0.4.35] - 2026-12-10
 
 ### Fixed

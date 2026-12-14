@@ -58,7 +58,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/open", "Choose an agent or editor to launch in the current repo"),
     (
         "/pair",
-        "Pair two local agents in isolated worktrees (`/pair claude opencode`)",
+        "Open multi-agent pair builder or run `/pair claude opencode cursor [--shared]`",
     ),
     ("/setup", "Configure MCP + ambient hooks for all detected editors"),
     ("/editors", "Open interactive 8-editor setup picker"),
@@ -1095,45 +1095,132 @@ fn target_slug(target: setup::ClientTarget) -> &'static str {
     }
 }
 
-/// Pair one or two local agents in isolated linked worktrees sharing the same
-/// local ambient daemon (`seamlock pair <first> [second]`).
-pub fn pair_local_agents(
+/// How paired agents share or isolate their working tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairMode {
+    /// Each agent gets its own linked git worktree under `.seamlock/worktrees/<slot>`.
+    IsolatedWorktrees,
+    /// All agents open in the same repository directory, sharing one Seamlock daemon.
+    SharedDirectory,
+}
+
+impl PairMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IsolatedWorktrees => "Isolated worktrees (one linked worktree per agent)",
+            Self::SharedDirectory => "Shared repo folder (same working tree, one daemon)",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::IsolatedWorktrees => Self::SharedDirectory,
+            Self::SharedDirectory => Self::IsolatedWorktrees,
+        }
+    }
+}
+
+/// Configuration for pairing 1..N local agents.
+#[derive(Clone, Debug)]
+pub struct PairOptions {
+    pub mode: PairMode,
+    pub no_launch: bool,
+    pub prefix: Option<String>,
+}
+
+impl Default for PairOptions {
+    fn default() -> Self {
+        Self {
+            mode: PairMode::IsolatedWorktrees,
+            no_launch: false,
+            prefix: None,
+        }
+    }
+}
+
+/// Build deterministic slot names for an arbitrary list of agents (e.g.
+/// `[Claude, Claude, Opencode]` -> `["claude-1", "claude-2", "opencode"]`).
+pub fn assign_pair_slots(agents: &[setup::ClientTarget], prefix: Option<&str>) -> Vec<(setup::ClientTarget, String)> {
+    let mut totals = std::collections::HashMap::<&'static str, usize>::new();
+    for &t in agents {
+        *totals.entry(target_slug(t)).or_insert(0) += 1;
+    }
+    let mut seen = std::collections::HashMap::<&'static str, usize>::new();
+    let clean_prefix = prefix.map(ambient::sanitize_slot).filter(|p| !p.is_empty());
+    agents
+        .iter()
+        .map(|&t| {
+            let slug = target_slug(t);
+            let count = totals.get(slug).copied().unwrap_or(1);
+            let idx = seen.entry(slug).or_insert(0);
+            *idx += 1;
+            let base = if count > 1 {
+                format!("{slug}-{}", *idx)
+            } else {
+                slug.to_owned()
+            };
+            let slot = match &clean_prefix {
+                Some(p) => format!("{p}-{base}"),
+                None => base,
+            };
+            (t, slot)
+        })
+        .collect()
+}
+
+/// Pair any number of local agents (1, 2, 3, ...) with configurable workspace
+/// isolation and launch settings, all sharing one local ambient daemon.
+pub fn pair_local_agents_with_options(
     repo_dir: &Path,
     exe: &Path,
-    first: setup::ClientTarget,
-    second: Option<setup::ClientTarget>,
-    no_launch: bool,
+    agents: &[setup::ClientTarget],
+    opts: &PairOptions,
 ) -> Result<Vec<String>> {
+    if agents.is_empty() {
+        anyhow::bail!("pick at least one agent to pair (e.g. `seamlock pair claude opencode`)");
+    }
     let info = ambient::start_daemon(repo_dir, exe)?;
     let mut notes = vec![format!(
-        "Local Seamlock daemon active at {} (pid {}).",
-        info.addr, info.pid
+        "Local Seamlock daemon active at {} (pid {}) · {}.",
+        info.addr,
+        info.pid,
+        match opts.mode {
+            PairMode::IsolatedWorktrees => "isolated worktrees",
+            PairMode::SharedDirectory => "shared directory",
+        }
     )];
 
-    let pairs: Vec<(setup::ClientTarget, String)> = match second {
-        Some(sec) if sec == first => {
-            let s = target_slug(first);
-            vec![(first, format!("{s}-1")), (sec, format!("{s}-2"))]
+    let slots = assign_pair_slots(agents, opts.prefix.as_deref());
+    let mut setup_done = std::collections::HashSet::new();
+    for (target, slot) in slots {
+        if setup_done.insert(target) {
+            let _ = setup::run_setup(&setup::SetupOptions {
+                client: target,
+                model: None,
+                project_local: false,
+                install_hooks: true,
+                seamlock_exe: exe.to_path_buf(),
+            });
         }
-        Some(sec) => vec![(first, target_slug(first).into()), (sec, target_slug(sec).into())],
-        None => vec![(first, target_slug(first).into())],
-    };
-
-    for (target, slot) in pairs {
-        let _ = setup::run_setup(&setup::SetupOptions {
-            client: target,
-            model: None,
-            project_local: false,
-            install_hooks: true,
-            seamlock_exe: exe.to_path_buf(),
-        });
-        let (wt_dir, branch) = ambient::ensure_pair_worktree(repo_dir, &slot)?;
-        notes.push(format!(
-            "Worktree `{slot}` ready at {} (branch `{branch}`).",
-            shorten_home(&wt_dir)
-        ));
-        if !no_launch {
-            match launch_agent_in_dir(target, &wt_dir) {
+        let launch_dir = match opts.mode {
+            PairMode::IsolatedWorktrees => {
+                let (wt_dir, branch) = ambient::ensure_pair_worktree(repo_dir, &slot)?;
+                notes.push(format!(
+                    "Worktree `{slot}` ready at {} (branch `{branch}`).",
+                    shorten_home(&wt_dir)
+                ));
+                wt_dir
+            }
+            PairMode::SharedDirectory => {
+                notes.push(format!(
+                    "Agent `{slot}` targeting shared repo {}.",
+                    shorten_home(repo_dir)
+                ));
+                repo_dir.to_path_buf()
+            }
+        };
+        if !opts.no_launch {
+            match launch_agent_in_dir(target, &launch_dir) {
                 Ok(msg) => notes.push(msg),
                 Err(e) => notes.push(format!("Could not auto-launch {slot}: {e}")),
             }
@@ -1142,14 +1229,105 @@ pub fn pair_local_agents(
     Ok(notes)
 }
 
+/// Backwards-compatible wrapper for pairing one or two local agents.
+pub fn pair_local_agents(
+    repo_dir: &Path,
+    exe: &Path,
+    first: setup::ClientTarget,
+    second: Option<setup::ClientTarget>,
+    no_launch: bool,
+) -> Result<Vec<String>> {
+    let mut agents = vec![first];
+    if let Some(s) = second {
+        agents.push(s);
+    }
+    pair_local_agents_with_options(
+        repo_dir,
+        exe,
+        &agents,
+        &PairOptions {
+            no_launch,
+            ..PairOptions::default()
+        },
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Home,
     Repos,
     Launch,
+    Pair,
     Editors,
     Watch,
     Help,
+}
+
+#[derive(Clone, Debug)]
+struct PairBuilder {
+    /// Selected instance count per editor (can pick 1, 2, 3+ of any combination).
+    counts: Vec<(setup::ClientTarget, usize)>,
+    mode: PairMode,
+    auto_launch: bool,
+    open_watch: bool,
+}
+
+impl PairBuilder {
+    fn from_editors(editors: &[EditorInfo]) -> Self {
+        let mut counts: Vec<(setup::ClientTarget, usize)> = editors.iter().map(|e| (e.target, 0)).collect();
+        // Pre-select up to 2 configured/detected editors so the user can launch immediately or tweak.
+        let mut picked = 0usize;
+        for (i, e) in editors.iter().enumerate() {
+            if e.configured && picked < 2 {
+                counts[i].1 = 1;
+                picked += 1;
+            }
+        }
+        if picked == 0 {
+            for (i, e) in editors.iter().enumerate() {
+                if e.detected && picked < 2 {
+                    counts[i].1 = 1;
+                    picked += 1;
+                }
+            }
+        }
+        Self {
+            counts,
+            mode: PairMode::IsolatedWorktrees,
+            auto_launch: true,
+            open_watch: true,
+        }
+    }
+
+    fn selected_agents(&self) -> Vec<setup::ClientTarget> {
+        let mut out = Vec::new();
+        for &(t, n) in &self.counts {
+            for _ in 0..n {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    fn count_for(&self, target: setup::ClientTarget) -> usize {
+        self.counts
+            .iter()
+            .find(|(t, _)| *t == target)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    }
+
+    fn adjust(&mut self, target: setup::ClientTarget, delta: isize) {
+        if let Some((_, n)) = self.counts.iter_mut().find(|(t, _)| *t == target) {
+            if delta > 0 {
+                *n = (*n + delta as usize).min(8);
+            } else {
+                *n = n.saturating_sub((-delta) as usize);
+            }
+        } else if delta > 0 {
+            self.counts.push((target, (delta as usize).min(8)));
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1186,6 +1364,7 @@ struct App {
     logs: Vec<LogLine>,
     snap: LiveSnap,
     repos: Vec<RepoEntry>,
+    pair: PairBuilder,
     last_poll: Instant,
     watch_dir: Option<PathBuf>,
     watch_follower: Option<crate::watch::Follower>,
@@ -1208,6 +1387,7 @@ enum ExternalAction {
 impl App {
     fn new(exe: PathBuf, cwd: PathBuf, help_text: String) -> Self {
         let snap = LiveSnap::poll(&cwd);
+        let pair = PairBuilder::from_editors(&snap.editors);
         Self {
             exe,
             cwd,
@@ -1218,10 +1398,11 @@ impl App {
             input: String::new(),
             logs: vec![LogLine {
                 ok: true,
-                text: "Use ↑/↓ + Enter, or type / (/repos, /open, /up, /watch, /setup, /update, /help)".into(),
+                text: "Use ↑/↓ + Enter, or type / (/watch, /repos, /pair, /open, /up, /setup, /update, /help)".into(),
             }],
             snap,
             repos: Vec::new(),
+            pair,
             last_poll: Instant::now(),
             watch_dir: None,
             watch_follower: None,
@@ -1351,8 +1532,8 @@ impl App {
             ),
             ("Launch agent", launch_label),
             (
-                "Pair two agents",
-                "Launch two local agents in isolated worktrees (`/pair claude opencode`)".into(),
+                "Pair agents",
+                "Pair 2, 3, or more local agents with custom worktree & launch settings (/pair)".into(),
             ),
             (daemon_title, daemon_label),
             (
@@ -1377,6 +1558,7 @@ impl App {
             View::Home => self.home_items().len(),
             View::Repos => self.repos.len().max(1),
             View::Launch => self.snap.editors.len() + 2, // +2 for Live Watch & Switch to repo (Home)
+            View::Pair => self.snap.editors.len() + 4,   // Launch + 3 settings + editors
             View::Editors => self.snap.editors.len() + 1, // +1 for "All detected editors"
             View::Watch | View::Help => 1,
         }
@@ -1466,12 +1648,13 @@ impl App {
                     }
                 }
                 4 => {
-                    self.input = "/pair claude opencode".to_owned();
-                    self.slash_selected = 0;
-                    self.push_log(
-                        true,
-                        "Edit the two agents in the prompt bar (e.g. `/pair claude opencode`) and press Enter.",
-                    );
+                    if self.snap.repo_name.is_none() {
+                        self.push_log(false, "Pick a repository first (/repos) before pairing agents.");
+                        self.open_repos_view();
+                    } else {
+                        self.view = View::Pair;
+                        self.selected = 0;
+                    }
                 }
                 5 => self.toggle_daemon(),
                 6 => self.run_setup_client(setup::ClientTarget::All),
@@ -1519,6 +1702,7 @@ impl App {
                     }
                 }
             },
+            View::Pair => self.pair_adjust_or_activate(1),
             View::Editors => {
                 if self.selected == 0 {
                     self.run_setup_client(setup::ClientTarget::All);
@@ -1530,6 +1714,49 @@ impl App {
                 self.view = View::Home;
                 self.selected = 0;
             }
+        }
+    }
+
+    fn pair_adjust_or_activate(&mut self, delta: isize) {
+        match self.selected {
+            0 if delta > 0 => {
+                let agents = self.pair.selected_agents();
+                if agents.is_empty() {
+                    self.push_log(false, "Select at least one agent below (press Enter or → to add).");
+                    return;
+                }
+                let opts = PairOptions {
+                    mode: self.pair.mode,
+                    no_launch: !self.pair.auto_launch,
+                    prefix: None,
+                };
+                match pair_local_agents_with_options(&self.cwd, &self.exe, &agents, &opts) {
+                    Ok(lines) => {
+                        for l in lines {
+                            self.push_log(true, l);
+                        }
+                        self.snap = LiveSnap::poll(&self.cwd);
+                        self.last_poll = Instant::now();
+                        if self.pair.open_watch {
+                            self.trigger_watch();
+                        } else {
+                            self.view = View::Home;
+                            self.selected = 0;
+                        }
+                    }
+                    Err(e) => self.push_log(false, format!("Pair failed: {e}")),
+                }
+            }
+            1 => self.pair.mode = self.pair.mode.toggle(),
+            2 => self.pair.auto_launch = !self.pair.auto_launch,
+            3 => self.pair.open_watch = !self.pair.open_watch,
+            idx if idx >= 4 => {
+                let eds = self.sorted_launch_editors();
+                if let Some(ed) = eds.get(idx - 4) {
+                    self.pair.adjust(ed.target, delta);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1679,27 +1906,54 @@ impl App {
                 if self.snap.repo_name.is_none() {
                     self.push_log(false, "Pick a repository first (/repos) before pairing agents.");
                     self.open_repos_view();
+                } else if parts.len() <= 1 {
+                    self.view = View::Pair;
+                    self.selected = 0;
                 } else {
-                    let first = parts.get(1).map(|s| s.parse::<setup::ClientTarget>()).transpose();
-                    let second = parts.get(2).map(|s| s.parse::<setup::ClientTarget>()).transpose();
-                    match (first, second) {
-                        (Ok(Some(t1)), Ok(t2)) if t1 != setup::ClientTarget::All => {
-                            let t2 = t2.filter(|t| *t != setup::ClientTarget::All);
-                            match pair_local_agents(&self.cwd, &self.exe, t1, t2, false) {
-                                Ok(lines) => {
-                                    for l in lines {
-                                        self.push_log(true, l);
-                                    }
-                                    self.snap = LiveSnap::poll(&self.cwd);
-                                    self.last_poll = Instant::now();
+                    let mut mode = PairMode::IsolatedWorktrees;
+                    let mut no_launch = false;
+                    let mut agents = Vec::new();
+                    let mut bad: Option<String> = None;
+                    for arg in parts.iter().skip(1) {
+                        match *arg {
+                            "--shared" | "shared" => mode = PairMode::SharedDirectory,
+                            "--isolated" | "isolated" => mode = PairMode::IsolatedWorktrees,
+                            "--no-launch" => no_launch = true,
+                            other => match other.parse::<setup::ClientTarget>() {
+                                Ok(t) if t != setup::ClientTarget::All => agents.push(t),
+                                _ => {
+                                    bad = Some((*other).to_owned());
+                                    break;
                                 }
-                                Err(e) => self.push_log(false, format!("Pair failed: {e}")),
-                            }
+                            },
                         }
-                        _ => self.push_log(
+                    }
+                    if let Some(b) = bad {
+                        self.push_log(
                             false,
-                            "Usage: /pair <agent1> [agent2]  (e.g. `/pair claude opencode` or `/pair claude antigravity`)",
-                        ),
+                            format!(
+                                "Unknown agent/flag `{b}`. Example: `/pair claude opencode cursor [--shared] [--no-launch]`"
+                            ),
+                        );
+                    } else if agents.is_empty() {
+                        self.view = View::Pair;
+                        self.selected = 0;
+                    } else {
+                        let opts = PairOptions {
+                            mode,
+                            no_launch,
+                            prefix: None,
+                        };
+                        match pair_local_agents_with_options(&self.cwd, &self.exe, &agents, &opts) {
+                            Ok(lines) => {
+                                for l in lines {
+                                    self.push_log(true, l);
+                                }
+                                self.snap = LiveSnap::poll(&self.cwd);
+                                self.last_poll = Instant::now();
+                            }
+                            Err(e) => self.push_log(false, format!("Pair failed: {e}")),
+                        }
                     }
                 }
             }
@@ -1883,6 +2137,12 @@ impl App {
                     }
                 }
             }
+            KeyCode::Left if self.input.is_empty() && self.view == View::Pair => {
+                self.pair_adjust_or_activate(-1);
+            }
+            KeyCode::Right if self.input.is_empty() && self.view == View::Pair => {
+                self.pair_adjust_or_activate(1);
+            }
             KeyCode::Tab => {
                 if in_slash {
                     let idx = self.slash_selected.min(slash_matches.len() - 1);
@@ -1924,6 +2184,14 @@ impl App {
                     match c {
                         'q' => {
                             self.quit = true;
+                            return;
+                        }
+                        '+' | '=' if self.view == View::Pair => {
+                            self.pair_adjust_or_activate(1);
+                            return;
+                        }
+                        '-' | '_' if self.view == View::Pair => {
+                            self.pair_adjust_or_activate(-1);
                             return;
                         }
                         'j' => {
@@ -2326,6 +2594,143 @@ impl App {
                         ("·", C_MUTE, "not set up · Enter to setup".into())
                     };
                     render_launch_row(&mut out, active, badge, col, ed.name, &status_txt)?;
+                }
+            }
+            View::Pair => {
+                let repo = self.snap.repo_name.as_deref().unwrap_or("this repo");
+                let picked = self.pair.selected_agents();
+                let slots = assign_pair_slots(&picked, None);
+                let roster = if slots.is_empty() {
+                    "none yet (select agents below)".to_owned()
+                } else {
+                    slots.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(", ")
+                };
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print(format!("  PAIR AGENTS IN {repo}  ")),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("(↑/↓ move · Enter/→/+ add or toggle · ←/- remove · Esc back)\r\n"),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("  roster  "),
+                    SetForegroundColor(if slots.is_empty() { C_MUTE } else { C_GREEN }),
+                    crossterm::style::Print(format!("{}\r\n\r\n", fit_str(&roster, width.saturating_sub(12)))),
+                )?;
+
+                let mut pair_rows: Vec<(String, Color, String, String)> = Vec::new();
+                pair_rows.push((
+                    "▶".into(),
+                    if slots.is_empty() { C_MUTE } else { C_GREEN },
+                    format!(
+                        "Launch ({} agent{})",
+                        slots.len(),
+                        if slots.len() == 1 { "" } else { "s" }
+                    ),
+                    if slots.is_empty() {
+                        "add at least one agent below first".into()
+                    } else {
+                        format!(
+                            "{} · {}",
+                            match self.pair.mode {
+                                PairMode::IsolatedWorktrees => "isolated worktrees",
+                                PairMode::SharedDirectory => "shared folder",
+                            },
+                            if self.pair.open_watch {
+                                "then Live Watch"
+                            } else {
+                                "stay in hub"
+                            }
+                        )
+                    },
+                ));
+                pair_rows.push((
+                    "⚙".into(),
+                    C_COBALT,
+                    "Workspace mode".into(),
+                    self.pair.mode.label().into(),
+                ));
+                pair_rows.push((
+                    "⚙".into(),
+                    C_COBALT,
+                    "Auto-launch windows".into(),
+                    if self.pair.auto_launch {
+                        "On · open each agent in its own terminal/editor".into()
+                    } else {
+                        "Off · create worktrees & start daemon only".into()
+                    },
+                ));
+                pair_rows.push((
+                    "⚙".into(),
+                    C_COBALT,
+                    "Open Live Watch".into(),
+                    if self.pair.open_watch {
+                        "On · jump straight into Live Watch after launch".into()
+                    } else {
+                        "Off · return to main menu after launch".into()
+                    },
+                ));
+                for ed in self.sorted_launch_editors() {
+                    let n = self.pair.count_for(ed.target);
+                    let badge = format!("[{n}]");
+                    let col = if n > 0 { C_GREEN } else { C_MUTE };
+                    let detail = if n > 0 {
+                        format!(
+                            "{n} instance{} selected · ←/- remove · →/+ add more",
+                            if n == 1 { "" } else { "s" }
+                        )
+                    } else if ed.configured {
+                        "set up · Enter or + to add to pair".into()
+                    } else {
+                        "not set up yet · auto-setup on launch · Enter or + to add".into()
+                    };
+                    pair_rows.push((badge, col, ed.name.to_owned(), detail));
+                }
+
+                let list_focused = self.input.is_empty();
+                let max_rows = (rows as usize).saturating_sub(18).max(5);
+                let start = if self.selected >= max_rows {
+                    self.selected + 1 - max_rows
+                } else {
+                    0
+                };
+                let detail_max = width.saturating_sub(30).max(12);
+                for (i, (badge, col, label, detail)) in pair_rows.into_iter().enumerate().skip(start).take(max_rows) {
+                    let active = list_focused && i == self.selected;
+                    let d = fit_str(&detail, detail_max);
+                    if active {
+                        let pad = width.saturating_sub(28 + d.chars().count());
+                        queue!(
+                            out,
+                            crossterm::style::Print("  "),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            SetAttribute(Attribute::Bold),
+                            crossterm::style::Print("❯ "),
+                            SetForegroundColor(col),
+                            crossterm::style::Print(format!("{badge:<3} ")),
+                            SetForegroundColor(C_ON_DARK),
+                            crossterm::style::Print(format!("{label:<20}")),
+                            SetAttribute(Attribute::Reset),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            crossterm::style::Print(format!("  {d}{}", " ".repeat(pad))),
+                            ResetColor,
+                            crossterm::style::Print("\r\n"),
+                        )?;
+                    } else {
+                        queue!(
+                            out,
+                            crossterm::style::Print("    "),
+                            SetForegroundColor(col),
+                            crossterm::style::Print(format!("{badge:<3} ")),
+                            SetForegroundColor(C_TEXT),
+                            crossterm::style::Print(format!("{label:<20}")),
+                            SetForegroundColor(C_MUTE),
+                            crossterm::style::Print(format!("  {d}\r\n")),
+                        )?;
+                    }
                 }
             }
             View::Editors => {
@@ -2778,5 +3183,27 @@ mod tests {
             detect_install_method(Path::new("/usr/local/bin/seamlock")),
             InstallMethod::Standalone
         );
+    }
+
+    #[test]
+    fn assign_pair_slots_handles_three_plus_agents_duplicates_and_prefix() {
+        let slots = assign_pair_slots(
+            &[
+                setup::ClientTarget::Claude,
+                setup::ClientTarget::Claude,
+                setup::ClientTarget::Opencode,
+                setup::ClientTarget::Cursor,
+            ],
+            None,
+        );
+        let names: Vec<&str> = slots.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(names, vec!["claude-1", "claude-2", "opencode", "cursor"]);
+
+        let prefixed = assign_pair_slots(
+            &[setup::ClientTarget::Claude, setup::ClientTarget::Opencode],
+            Some("feat/auth"),
+        );
+        let pnames: Vec<&str> = prefixed.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(pnames, vec!["feat-auth-claude", "feat-auth-opencode"]);
     }
 }

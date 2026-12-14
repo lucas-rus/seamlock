@@ -188,17 +188,22 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Pair one or two local AI agents in isolated linked worktrees sharing the
-    /// same local Seamlock daemon (e.g. `seamlock pair claude opencode`).
+    /// Pair any number of local AI agents (1, 2, 3, ...) sharing the same local
+    /// Seamlock daemon (e.g. `seamlock pair claude opencode cursor`).
     Pair {
-        /// First agent/editor (claude, opencode, cursor, antigravity, codex, windsurf, gemini, vscode).
-        first: String,
-        /// Optional second agent/editor to launch in its own isolated worktree.
-        second: Option<String>,
+        /// One or more agents/editors to pair (claude, opencode, cursor, antigravity, codex, windsurf, gemini, vscode).
+        #[arg(required = true, num_args = 1..)]
+        agents: Vec<String>,
         /// Repository path (defaults to current directory).
         #[arg(long, default_value = ".")]
         repo: PathBuf,
-        /// Create the isolated worktrees and start the daemon without launching terminals/editors.
+        /// Open all agents in the shared repository directory instead of isolated worktrees.
+        #[arg(long)]
+        shared: bool,
+        /// Optional prefix for worktree slot & branch names (e.g. `--prefix feat`).
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Create the worktrees and start the daemon without launching terminals/editors.
         #[arg(long)]
         no_launch: bool,
     },
@@ -882,21 +887,31 @@ fn main() -> Result<()> {
             seamlock_cli::hub::run_update(check)?;
         }
         Command::Pair {
-            first,
-            second,
+            agents,
             repo,
+            shared,
+            prefix,
             no_launch,
         } => {
-            let t1: seamlock_cli::setup::ClientTarget = first.parse()?;
-            if t1 == seamlock_cli::setup::ClientTarget::All {
-                anyhow::bail!("pick a concrete agent/editor (e.g. `seamlock pair claude opencode`)");
+            let mut targets = Vec::new();
+            for raw in agents {
+                let t: seamlock_cli::setup::ClientTarget = raw.parse()?;
+                if t == seamlock_cli::setup::ClientTarget::All {
+                    anyhow::bail!("pick concrete agents/editors (e.g. `seamlock pair claude opencode cursor`)");
+                }
+                targets.push(t);
             }
-            let t2 = second
-                .map(|s| s.parse::<seamlock_cli::setup::ClientTarget>())
-                .transpose()?
-                .filter(|t| *t != seamlock_cli::setup::ClientTarget::All);
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
-            let lines = seamlock_cli::hub::pair_local_agents(&repo, &exe, t1, t2, no_launch)?;
+            let opts = seamlock_cli::hub::PairOptions {
+                mode: if shared {
+                    seamlock_cli::hub::PairMode::SharedDirectory
+                } else {
+                    seamlock_cli::hub::PairMode::IsolatedWorktrees
+                },
+                no_launch,
+                prefix,
+            };
+            let lines = seamlock_cli::hub::pair_local_agents_with_options(&repo, &exe, &targets, &opts)?;
             for line in lines {
                 println!("{line}");
             }

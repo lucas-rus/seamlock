@@ -1687,6 +1687,30 @@ mod language_verification_tests {
                 "web/use.js",
                 "import { loanCard } from \"./loans.js\";\nexport const x = loanCard(1);\n",
             ),
+            // C: `...` takes any number of further arguments.
+            (
+                "util.c",
+                "int sum(int n, ...) { return n; }\nint use_sum(void) { return sum(3, 1, 2, 3); }\n",
+            ),
+            // Kotlin: a same-package function in another file is checked (real
+            // break); a default value makes its parameter optional.
+            (
+                "kt/Greet.kt",
+                "package d\n\nfun greet(name: String, lang: String): String = lang + name\n\nfun scale(x: Int, factor: Int = 2): Int = x * factor\n",
+            ),
+            (
+                "kt/Use.kt",
+                "package d\n\nfun ana(): String = greet(\"ana\")\n\nfun twice(): Int = scale(21)\n",
+            ),
+            // Swift: the same within a module.
+            (
+                "sw/Greet.swift",
+                "func hello(_ name: String, lang: String) -> String { lang + name }\n\nfunc grow(_ x: Int, by: Int = 2) -> Int { x + by }\n",
+            ),
+            (
+                "sw/Use.swift",
+                "func ana() -> String { hello(\"ana\") }\n\nfunc more() -> Int { grow(1) }\n",
+            ),
         ];
         for (p, t) in files {
             let path = d.join(p);
@@ -1700,6 +1724,8 @@ mod language_verification_tests {
         let has = |needle: &str| violations.iter().any(|v| v.contains(needle));
         assert!(has("Greet.Hi(\"ana\")"), "C# break missed: {violations:#?}");
         assert!(has("greet(\"x\")"), "Rust macro call missed: {violations:#?}");
-        assert_eq!(violations.len(), 2, "only the two real breaks: {violations:#?}");
+        assert!(has("greet(\"ana\")"), "Kotlin break missed: {violations:#?}");
+        assert!(has("hello(\"ana\")"), "Swift break missed: {violations:#?}");
+        assert_eq!(violations.len(), 4, "only the four real breaks: {violations:#?}");
     }
 }

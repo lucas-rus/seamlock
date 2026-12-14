@@ -673,6 +673,32 @@ impl RepoIndex {
             }
         }
 
+        // Kotlin packages and Swift modules see each other's top-level
+        // functions without an import: a bare call to a name no import or
+        // local scope binds is that function in another file of the same
+        // language in the same directory, when exactly one such exists.
+        let ext = |p: &str| p.rsplit('.').next().unwrap_or("").to_owned();
+        let dir = |p: &str| p.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_owned());
+        if rest.is_empty()
+            && r.is_call
+            && matches!(ext(&file.path).as_str(), "kt" | "kts" | "swift")
+            && let Some(cands) = self.callables_by_name.get(head.as_str())
+        {
+            let same_scope: Vec<&SymbolId> = cands
+                .iter()
+                .filter(|id| {
+                    self.symbol(id).is_some_and(|s| {
+                        dir(&s.path) == dir(&file.path)
+                            && ext(&s.path) == ext(&file.path)
+                            && id.parent() == Some(polyglot::module_name(&s.path).as_str())
+                    })
+                })
+                .collect();
+            if let [only] = same_scope.as_slice() {
+                return Some((*only).clone());
+            }
+        }
+
         // A receiver bound by an import that did not resolve above is a
         // module outside the repository (`import re; re.match(...)`): never
         // guess a repository method for it.

@@ -373,7 +373,8 @@ impl<'a> Extractor<'a> {
                         default,
                     });
                 }
-                "variadic_parameter_declaration" | "variadic_parameter" => {
+                // C's `int sum(int n, ...)`: the ellipsis is a bare token.
+                "variadic_parameter_declaration" | "variadic_parameter" | "..." => {
                     params.push(Param {
                         name: "...".into(),
                         kind: ParamKind::VarPositional,

@@ -414,12 +414,23 @@ impl<'a> Extractor<'a> {
             // keyword, the type and the name sit directly in the list. Read
             // them as one variadic parameter, not as two.
             let mut after_params: Option<Option<String>> = None;
+            // Kotlin puts a default value next to its parameter
+            // (`parameter`, `=`, value), not inside it.
+            let mut default_next = false;
             for ch in plist.children(&mut cur) {
                 if self.lang == PolyLang::CSharp && !ch.is_named() && ch.kind() == "params" {
                     after_params = Some(None);
                     continue;
                 }
                 if !ch.is_named() {
+                    default_next = ch.kind() == "=";
+                    continue;
+                }
+                if default_next {
+                    default_next = false;
+                    if let Some(last) = params.last_mut() {
+                        last.default = Some("...".into());
+                    }
                     continue;
                 }
                 if let Some(ty) = after_params.as_mut() {
@@ -441,9 +452,22 @@ impl<'a> Extractor<'a> {
                 }
             }
         } else if self.lang == PolyLang::Swift {
-            // Swift puts `parameter` nodes directly under `function_declaration` / `init_declaration`.
+            // Swift puts `parameter` nodes directly under `function_declaration` / `init_declaration`,
+            // each optionally followed by `=` and its default value.
             let mut cur = node.walk();
-            for ch in node.named_children(&mut cur) {
+            let mut default_next = false;
+            for ch in node.children(&mut cur) {
+                if !ch.is_named() {
+                    default_next = ch.kind() == "=" && params.len() > usize::from(in_class);
+                    continue;
+                }
+                if default_next {
+                    default_next = false;
+                    if let Some(last) = params.last_mut() {
+                        last.default = Some("...".into());
+                    }
+                    continue;
+                }
                 if ch.kind() == "parameter"
                     && let Some(p) = self.extract_param(ch)
                 {
@@ -501,9 +525,20 @@ impl<'a> Extractor<'a> {
         let has_default = matches!(k, "optional_parameter" | "keyword_parameter")
             || raw.contains('=')
             || (self.lang == PolyLang::Ruby && raw.ends_with(':'));
+        // Kotlin's `name: Type` has no `name` field: the name is the first
+        // identifier (the last word would be the type).
+        let kotlin_name = (self.lang == PolyLang::Kotlin)
+            .then(|| {
+                let mut c = node.walk();
+                node.named_children(&mut c)
+                    .find(|ch| matches!(ch.kind(), "identifier" | "simple_identifier"))
+                    .map(|ch| self.text(ch).trim().to_owned())
+            })
+            .flatten();
         let name = node
             .child_by_field_name("name")
             .map(|n| self.text(n).trim().trim_start_matches('$').to_owned())
+            .or(kotlin_name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 raw.split(['=', ':', ' '])
@@ -526,6 +561,12 @@ impl<'a> Extractor<'a> {
         let ann = node
             .child_by_field_name("type")
             .map(|t| collapse_ws(self.text(t)))
+            .or_else(|| {
+                kotlin_name
+                    .as_ref()
+                    .and_then(|_| raw.split_once(':'))
+                    .map(|(_, ty)| ty.split('=').next().unwrap_or(ty).trim().to_owned())
+            })
             .filter(|s| !s.is_empty());
         Some(Param {
             name,

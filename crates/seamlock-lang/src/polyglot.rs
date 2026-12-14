@@ -410,7 +410,32 @@ impl<'a> Extractor<'a> {
         }
         if let Some(plist) = self.params_child(node) {
             let mut cur = plist.walk();
-            for ch in plist.named_children(&mut cur) {
+            // C#'s `params int[] xs` has no `parameter` node: the `params`
+            // keyword, the type and the name sit directly in the list. Read
+            // them as one variadic parameter, not as two.
+            let mut after_params: Option<Option<String>> = None;
+            for ch in plist.children(&mut cur) {
+                if self.lang == PolyLang::CSharp && !ch.is_named() && ch.kind() == "params" {
+                    after_params = Some(None);
+                    continue;
+                }
+                if !ch.is_named() {
+                    continue;
+                }
+                if let Some(ty) = after_params.as_mut() {
+                    if ch.kind() == "identifier" {
+                        params.push(Param {
+                            name: self.text(ch).trim().to_owned(),
+                            kind: ParamKind::VarPositional,
+                            default: None,
+                            annotation: ty.take(),
+                        });
+                        after_params = None;
+                    } else {
+                        *ty = Some(collapse_ws(self.text(ch)));
+                    }
+                    continue;
+                }
                 if let Some(p) = self.extract_param(ch) {
                     params.push(p);
                 }
@@ -788,5 +813,34 @@ mod tests {
         assert!(!sw.has_errors);
         assert!(sw.symbols.iter().any(|s| s.id.0 == "Sources.Calc.Calc.add"));
         assert!(!sw.imports.is_empty());
+    }
+    #[test]
+    fn csharp_params_array_is_one_variadic_parameter() {
+        let src = "namespace D;\npublic static class Calc\n{\n    public static int Sum(params int[] xs) { return 0; }\n    public static int Pad(string s, int n = 2, params string[] rest) { return n; }\n}\n";
+        let f = index_file("Calc.cs", src).expect("csharp");
+        let sig = |name: &str| {
+            f.symbols
+                .iter()
+                .find(|s| s.id.name() == name)
+                .and_then(|s| s.contract.signature.clone())
+                .expect(name)
+        };
+        // Methods carry the implicit receiver first.
+        let kinds = |name: &str| {
+            sig(name)
+                .params
+                .iter()
+                .filter(|p| p.name != "this")
+                .map(|p| (p.name.clone(), p.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds("Sum"), vec![("xs".to_owned(), ParamKind::VarPositional)]);
+        let pad = kinds("Pad");
+        assert_eq!(
+            pad.last(),
+            Some(&("rest".to_owned(), ParamKind::VarPositional)),
+            "{pad:?}"
+        );
+        assert_eq!(pad.len(), 3, "{pad:?}");
     }
 }

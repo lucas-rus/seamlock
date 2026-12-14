@@ -1282,7 +1282,13 @@ impl State {
             return vec![];
         };
         let a = &self.agents[agent];
-        let kind = a.index.as_ref().and_then(|ix| ix.symbol(symbol)).map(|s| s.kind);
+        let def = a.index.as_ref().and_then(|ix| ix.symbol(symbol));
+        // Plain JavaScript checks no arity (missing arguments are `undefined`,
+        // extra ones ignored): only a removed symbol breaks its callers there.
+        if def.is_some_and(|s| crate::mrp::is_plain_javascript(&s.path)) {
+            return vec![];
+        }
+        let kind = def.map(|s| s.kind);
         let is_static = sig.decorators.iter().any(|d| d.contains("staticmethod"));
         let bound = kind == Some(SymbolKind::Method) && !is_static;
         let mut out = Vec::new();

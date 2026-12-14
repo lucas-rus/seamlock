@@ -263,6 +263,11 @@ pub fn contract_merge_order(branches: &[String], findings: &[Finding]) -> (Vec<S
 
 /// Verify post-merge AST parse health and intra-repository call conformance on
 /// all files changed between `base_commit` and `merged_commit`.
+/// Whether `path` is plain JavaScript (not TypeScript).
+pub(crate) fn is_plain_javascript(path: &str) -> bool {
+    [".js", ".mjs", ".cjs", ".jsx"].iter().any(|e| path.ends_with(e))
+}
+
 pub fn verify_merged_contracts(repo: &Repo, base_commit: &str, merged_commit: &str) -> (Vec<String>, Vec<String>) {
     let mut parse_errors = Vec::new();
     let Ok(files) = index_revision(repo, merged_commit, &mut parse_errors) else {
@@ -287,20 +292,49 @@ pub fn verify_merged_contracts(repo: &Repo, base_commit: &str, merged_commit: &s
             if target == r.from {
                 continue;
             }
+            // `Type::default()`, `Cli::command()`: a method the source does not
+            // define (derived, from a trait) resolves to the type itself. Check a
+            // call only against the symbol it names, never another one.
+            if r.chain.last().is_some_and(|last| last != target.name()) {
+                continue;
+            }
+            // `self.field.method(..)`: the method belongs to the field's type,
+            // which is not known here, not to this class (whose own `method`,
+            // if any, is a different symbol).
+            if r.chain.len() > 2 && matches!(r.chain[0].as_str(), "self" | "this" | "cls" | "Self") {
+                continue;
+            }
             // Only flag hard post-merge violations when the receiver/callee is
             // deterministically bound (`self`/`this`/`cls`, an import, or a
             // top-level/class symbol of the current module), avoiding false
             // positives on untyped local receivers like `regex.match(s, pos)`.
             if r.chain.len() > 1 {
                 let head = &r.chain[0];
+                // A static call through a type's name (`Greet.Hi(..)` in C#/Java,
+                // where same-namespace types need no import), when the call
+                // already resolved to a member of a type with exactly that name.
+                let via_type = r.chain.len() == 2
+                    && target.parent().is_some_and(|p| {
+                        let parent = seamlock_core::SymbolId::new(p);
+                        parent.name() == head
+                            && index
+                                .symbol(&parent)
+                                .is_some_and(|s| s.kind == seamlock_core::SymbolKind::Class)
+                    });
                 let bound = matches!(head.as_str(), "self" | "cls" | "this" | "Self")
                     || f.imports.iter().any(|b| &b.local == head)
-                    || f.symbols.iter().any(|s| s.id.name() == head);
+                    || f.symbols.iter().any(|s| s.id.name() == head)
+                    || via_type;
                 if !bound {
                     continue;
                 }
             }
             let Some(sym) = index.symbol(&target) else { continue };
+            // Plain JavaScript checks no arity: a missing argument is
+            // `undefined` and an extra one is ignored (TypeScript keeps it).
+            if is_plain_javascript(&sym.path) {
+                continue;
+            }
             let Some(sig) = &sym.contract.signature else { continue };
             let is_static = sig.decorators.iter().any(|d| d.contains("staticmethod"));
             let bound = sym.kind == seamlock_core::SymbolKind::Method && !is_static;
@@ -1595,5 +1629,77 @@ mod gate_tests {
             disabled,
             vec!["tests/test_a.py: @pytest.mark.skip(reason=\"flaky\")".to_owned()]
         );
+    }
+}
+
+#[cfg(test)]
+mod language_verification_tests {
+    use super::*;
+
+    /// Post-merge verification across C#, Rust and JavaScript: real breaks are
+    /// reported, valid code in each language's idioms is not.
+    #[test]
+    fn post_merge_verification_follows_each_languages_call_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(d)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(d.join("README.md"), "x\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        let files = [
+            // C#: a static call through the type name is checked (real break) ...
+            (
+                "Greet.cs",
+                "namespace D;\npublic static class Greet\n{\n    public static string Hi(string name, string lang) => lang + name;\n}\n",
+            ),
+            (
+                "Use.cs",
+                "namespace D;\npublic static class Use\n{\n    public static string Ana() => Greet.Hi(\"ana\");\n    public static int Six() => Calc.Sum(1, 2, 3) + Calc.Sum();\n}\n",
+            ),
+            // ... and a `params` array takes any number of arguments.
+            (
+                "Calc.cs",
+                "namespace D;\npublic static class Calc\n{\n    public static int Sum(params int[] xs) { return 0; }\n}\n",
+            ),
+            // Rust: a call inside a macro is checked (real break); derived
+            // methods, struct update syntax and a field's own method are not.
+            (
+                "src/lib.rs",
+                "pub fn greet(name: &str, lang: &str) -> String {\n    format!(\"{lang}{name}\")\n}\n\n#[derive(Default)]\npub struct S {\n    pub a: i32,\n    pub b: i32,\n    call: Box<dyn Fn(i32, i32) -> i32>,\n}\n\nimpl S {\n    pub fn call(&self) -> i32 {\n        0\n    }\n    pub fn run(&self) -> i32 {\n        (self.call)(1, 2)\n    }\n}\n\npub fn f() {\n    println!(\"{}\", greet(\"x\"));\n    let _s = S::default();\n    let _t = S { a: 1, ..Default::default() };\n}\n",
+            ),
+            // JavaScript: missing arguments are `undefined`, not a broken contract.
+            (
+                "web/loans.js",
+                "export function loanCard(loan, book) {\n  return loan + book;\n}\n",
+            ),
+            (
+                "web/use.js",
+                "import { loanCard } from \"./loans.js\";\nexport const x = loanCard(1);\n",
+            ),
+        ];
+        for (p, t) in files {
+            let path = d.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "merged"]);
+        let repo = Repo::open(d).unwrap();
+        let (_, violations) = verify_merged_contracts(&repo, &base, "HEAD");
+        let has = |needle: &str| violations.iter().any(|v| v.contains(needle));
+        assert!(has("Greet.Hi(\"ana\")"), "C# break missed: {violations:#?}");
+        assert!(has("greet(\"x\")"), "Rust macro call missed: {violations:#?}");
+        assert_eq!(violations.len(), 2, "only the two real breaks: {violations:#?}");
     }
 }

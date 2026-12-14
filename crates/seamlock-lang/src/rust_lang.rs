@@ -746,10 +746,14 @@ impl<'a> Extractor<'a> {
                     && let Some(chain) = self.chain_of(name)
                 {
                     let mut keywords = Vec::new();
+                    // `..base` fills every field not written: the fields are open.
+                    let mut rest = false;
                     if let Some(body) = n.child_by_field_name("body") {
                         let mut c = body.walk();
                         for f in body.named_children(&mut c) {
-                            if f.kind() == "field_initializer"
+                            if f.kind() == "base_field_initializer" {
+                                rest = true;
+                            } else if f.kind() == "field_initializer"
                                 && let Some(fnm) = f.child_by_field_name("field")
                             {
                                 keywords.push(self.text(fnm).to_owned());
@@ -768,7 +772,7 @@ impl<'a> Extractor<'a> {
                             positional: 0,
                             keywords,
                             star: false,
-                            double_star: false,
+                            double_star: rest,
                         }),
                     });
                 }
@@ -788,8 +792,107 @@ impl<'a> Extractor<'a> {
                     self.recurse(n, from);
                 }
             }
+            // Macro arguments (`println!`, `format!`, `assert_eq!`, `vec!`...)
+            // are a flat token tree, not expressions: read the calls in it.
+            "macro_invocation" => {
+                let mut c = n.walk();
+                let kids: Vec<Node> = n.named_children(&mut c).collect();
+                for ch in kids {
+                    if ch.kind() == "token_tree" {
+                        self.scan_token_tree(ch, from);
+                    } else {
+                        self.collect_refs(ch, from);
+                    }
+                }
+            }
             _ => self.recurse(n, from),
         }
+    }
+
+    /// Calls inside a macro's token tree: a name or path (`greet`,
+    /// `demo::greet`, `x.len`) directly followed by a `( .. )` group, with its
+    /// arguments counted by top-level commas. Other names become plain
+    /// references, as outside macros.
+    fn scan_token_tree(&mut self, tt: Node, from: &SymbolId) {
+        let mut c = tt.walk();
+        let kids: Vec<Node> = tt.children(&mut c).collect();
+        let mut chain: Vec<String> = Vec::new();
+        let mut start: Option<Node> = None;
+        let mut want_segment = false;
+        for ch in kids {
+            match ch.kind() {
+                "identifier" | "self" | "super" | "crate" => {
+                    if !chain.is_empty() && !want_segment {
+                        self.push_token_ref(&chain, start, None, from);
+                        chain.clear();
+                    }
+                    if chain.is_empty() {
+                        start = Some(ch);
+                    }
+                    chain.push(self.text(ch).to_owned());
+                    want_segment = false;
+                }
+                "::" | "." if !chain.is_empty() => want_segment = true,
+                "token_tree" => {
+                    if !chain.is_empty() && !want_segment && self.text(ch).starts_with('(') {
+                        let args = self.token_tree_args(ch);
+                        self.push_token_ref(&chain, start, Some((ch, args)), from);
+                    } else if !chain.is_empty() {
+                        self.push_token_ref(&chain, start, None, from);
+                    }
+                    chain.clear();
+                    want_segment = false;
+                    self.scan_token_tree(ch, from);
+                }
+                _ => {
+                    if !chain.is_empty() {
+                        self.push_token_ref(&chain, start, None, from);
+                        chain.clear();
+                    }
+                    want_segment = false;
+                }
+            }
+        }
+        if !chain.is_empty() {
+            self.push_token_ref(&chain, start, None, from);
+        }
+    }
+
+    /// Argument count of a `( .. )` token tree: top-level comma-separated items.
+    fn token_tree_args(&self, tt: Node) -> CallArgs {
+        let mut c = tt.walk();
+        let inner: Vec<Node> = tt
+            .children(&mut c)
+            .filter(|k| !matches!(k.kind(), "(" | ")" | "line_comment" | "block_comment"))
+            .collect();
+        let mut out = CallArgs::default();
+        if inner.is_empty() {
+            return out;
+        }
+        let commas = inner.iter().filter(|k| k.kind() == ",").count() as u32;
+        let trailing = inner.last().is_some_and(|k| k.kind() == ",");
+        out.positional = commas + 1 - u32::from(trailing);
+        out
+    }
+
+    fn push_token_ref(
+        &mut self,
+        chain: &[String],
+        start: Option<Node>,
+        call: Option<(Node, CallArgs)>,
+        from: &SymbolId,
+    ) {
+        let Some(start) = start else { return };
+        let end = call.as_ref().map_or(start.end_byte(), |(tt, _)| tt.end_byte());
+        let text = std::str::from_utf8(self.src.get(start.start_byte()..end).unwrap_or_default()).unwrap_or_default();
+        self.refs.push(RawRef {
+            from: from.clone(),
+            chain: chain.to_vec(),
+            line: start.start_position().row as u32 + 1,
+            text: truncate(&collapse_ws(text), 100),
+            is_call: call.is_some(),
+            args: call.map(|(_, a)| a),
+        });
     }
 
     fn recurse(&mut self, n: Node, from: &SymbolId) {
@@ -910,5 +1013,20 @@ fn helper(count: usize) -> usize { count }
                 "{name} must be breaking: {ch_b:#?}"
             );
         }
+    }
+    #[test]
+    fn calls_inside_macro_arguments_are_calls() {
+        let src = "fn f() {\n    println!(\"{}\", greet(\"ana\"));\n    assert_eq!(add(1, 2), 3);\n    let v = vec![a(1), b()];\n    let s = format!(\"{x}\");\n    dbg!(demo::scale(2, 3,));\n}\n";
+        let f = index_file("src/lib.rs", src).unwrap();
+        let calls: Vec<(String, u32)> = f
+            .refs
+            .iter()
+            .filter(|r| r.is_call)
+            .map(|r| (r.chain.join("::"), r.args.as_ref().map_or(99, |a| a.positional)))
+            .collect();
+        for want in [("greet", 1), ("add", 2), ("a", 1), ("b", 0), ("demo::scale", 2)] {
+            assert!(calls.contains(&(want.0.to_owned(), want.1)), "{want:?} in {calls:?}");
+        }
+        assert!(!calls.iter().any(|(c, _)| c == "x"), "{calls:?}");
     }
 }

@@ -2,6 +2,17 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.39] - 2026-12-14
+
+### Added
+- **Generalized multi-agent pairing (`seamlock pair` & interactive `View::Pair` builder):** pair any number of local agents (1, 2, 3, … including multiple instances of the same tool like `claude-1, claude-2, opencode, cursor`) with configurable settings:
+  - **Workspace mode:** `Isolated worktrees` (one linked git worktree per agent) or `Shared repo folder` (`--shared`).
+  - **Auto-launch windows:** open each agent in its own terminal/editor or create worktrees & start the daemon only (`--no-launch`).
+  - **Open Live Watch after launch** toggle right in the TUI builder, plus optional `--prefix <NAME>` on the CLI.
+
+### Fixed
+- **Windows compatibility:** strip Windows `\\?\` verbatim canonical path prefixes and pass relative worktree paths to `git worktree add`, and run CLI dispatch on an 8 MiB stack to prevent Windows debug stack overflows.
+
 ## [0.4.38] - 2026-12-14
 
 ### Added

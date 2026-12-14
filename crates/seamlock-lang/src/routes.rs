@@ -48,9 +48,27 @@ pub fn route_symbol_id(method: &str, raw_path: &str) -> Option<SymbolId> {
     Some(SymbolId::new(format!("http.{}.{}", method.to_ascii_uppercase(), norm)))
 }
 
+/// Canonical OpenAPI operation symbol id (`api.<METHOD>.<normalized-path>`).
+pub fn api_route_symbol_id(method: &str, raw_path: &str) -> Option<SymbolId> {
+    let norm = normalize_route_path(raw_path)?;
+    Some(SymbolId::new(format!("api.{}.{}", method.to_ascii_uppercase(), norm)))
+}
+
+fn normalized_route_display(method: &str, raw_route: &str) -> Option<String> {
+    let norm = normalize_route_path(raw_route)?;
+    let path_str = if norm == "root" {
+        "/".to_owned()
+    } else {
+        format!("/{}", norm.replace('.', "/"))
+    };
+    Some(format!("{} {}", method.to_ascii_uppercase(), path_str))
+}
+
 fn make_route_symbol(path: &str, line: u32, method: &str, raw_route: &str) -> Option<Symbol> {
     let id = route_symbol_id(method, raw_route)?;
-    let sig = format!("{} {}", method.to_ascii_uppercase(), raw_route);
+    // Use normalized path in the contract digest so renaming a path param
+    // (`{book_id}` -> `{id}`) is treated as wire-compatible rather than breaking.
+    let sig = normalized_route_display(method, raw_route)?;
     Some(Symbol {
         id,
         kind: SymbolKind::Function,
@@ -187,16 +205,27 @@ fn extract_ts_routes_and_fetches(fi: &mut FileIndex, source: &str) {
             let ax = format!("axios.{m}(");
             if let Some(pos) = trimmed.find(&ax)
                 && let Some(route) = first_quoted(&trimmed[pos + ax.len()..])
-                && let Some(target) = route_symbol_id(m, &route)
             {
-                fi.refs.push(RawRef {
-                    from: module_from.clone(),
-                    chain: vec![target.0],
-                    line: ln,
-                    text: truncate(trimmed, 120),
-                    is_call: true,
-                    args: None,
-                });
+                if let Some(target) = route_symbol_id(m, &route) {
+                    fi.refs.push(RawRef {
+                        from: module_from.clone(),
+                        chain: vec![target.0],
+                        line: ln,
+                        text: truncate(trimmed, 120),
+                        is_call: true,
+                        args: None,
+                    });
+                }
+                if let Some(api_target) = api_route_symbol_id(m, &route) {
+                    fi.refs.push(RawRef {
+                        from: module_from.clone(),
+                        chain: vec![api_target.0],
+                        line: ln,
+                        text: truncate(trimmed, 120),
+                        is_call: true,
+                        args: None,
+                    });
+                }
             }
         }
 
@@ -221,6 +250,16 @@ fn extract_ts_routes_and_fetches(fi: &mut FileIndex, source: &str) {
                 fi.refs.push(RawRef {
                     from: module_from.clone(),
                     chain: vec![target.0],
+                    line: ln,
+                    text: truncate(trimmed, 120),
+                    is_call: true,
+                    args: None,
+                });
+            }
+            if let Some(api_target) = api_route_symbol_id(method, &route) {
+                fi.refs.push(RawRef {
+                    from: module_from.clone(),
+                    chain: vec![api_target.0],
                     line: ln,
                     text: truncate(trimmed, 120),
                     is_call: true,

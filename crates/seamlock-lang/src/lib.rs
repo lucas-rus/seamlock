@@ -572,8 +572,14 @@ impl RepoIndex {
         let head = r.chain.first()?;
         let rest = &r.chain[1..];
 
-        // Direct cross-language HTTP route reference (`http.<METHOD>.<path>`).
-        if rest.is_empty() && head.starts_with("http.") {
+        // Direct cross-language HTTP route & schema references (`http.`, `api.`, `db.`, `prisma.`, `proto.`).
+        if rest.is_empty()
+            && (head.starts_with("http.")
+                || head.starts_with("api.")
+                || head.starts_with("db.")
+                || head.starts_with("prisma.")
+                || head.starts_with("proto."))
+        {
             let sym = SymbolId::new(head);
             if self.by_id.contains_key(&sym) {
                 return Some(sym);

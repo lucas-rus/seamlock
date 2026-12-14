@@ -2,6 +2,20 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.37] - 2026-12-14
+
+### Fixed
+Language support, found by probing 11 languages with parallel-branch scenarios (36 scenarios: overloads, default/optional parameters, variadics, partial/reopened classes, real breaks, real duplicates) and by checking real compiling codebases for false post-merge violations.
+
+- **C#:** a static call through a type's name (`Greet.Hi(..)`, where same-namespace types need no import) is now verified; real breaks there went unreported. `params int[] xs` is one variadic parameter (it was read as two).
+- **Rust:** calls inside macro arguments (`println!`, `format!`, `assert_eq!`, `vec!`, ...) are now calls with their argument count; real breaks there went unreported. No more false violations on compiling code (114 on Seamlock's own code, 74 on another repository, now 0): a call is checked only against the symbol it names (`Type::default()` from a derive resolved to the struct), `..base` struct update syntax leaves the fields open, and `self.field.method(..)` is not checked against the class's own method.
+- **C:** `int sum(int n, ...)` is variadic (calls with more arguments were false violations).
+- **Kotlin:** a default value (`factor: Int = 2`) makes its parameter optional (the value was read as an extra parameter); parameter names are read correctly (the type was taken as the name, hiding missing arguments); a call to a top-level function in another file of the same package is resolved, so real breaks there are reported.
+- **Swift:** default values make parameters optional; a call to a top-level function in another file of the same module is resolved.
+- **JavaScript:** plain `.js`/`.mjs`/`.cjs`/`.jsx` code has no arity violations (missing arguments are `undefined`), in the merge report and the live gate.
+
+Go, Ruby, PHP, Java, C++ and TypeScript were already handled correctly.
+
 ## [0.4.36] - 2026-12-11
 
 ### Fixed

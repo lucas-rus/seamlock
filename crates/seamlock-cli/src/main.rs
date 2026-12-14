@@ -188,6 +188,34 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Pair one or two local AI agents in isolated linked worktrees sharing the
+    /// same local Seamlock daemon (e.g. `seamlock pair claude opencode`).
+    Pair {
+        /// First agent/editor (claude, opencode, cursor, antigravity, codex, windsurf, gemini, vscode).
+        first: String,
+        /// Optional second agent/editor to launch in its own isolated worktree.
+        second: Option<String>,
+        /// Repository path (defaults to current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Create the isolated worktrees and start the daemon without launching terminals/editors.
+        #[arg(long)]
+        no_launch: bool,
+    },
+    /// Send a live message to another local agent sharing this repository (`all` for broadcast).
+    Say {
+        /// Target agent/session name, or `all`.
+        to: String,
+        /// Message text to send.
+        #[arg(required = true, num_args = 1..)]
+        message: Vec<String>,
+        /// Optional sender label (defaults to the current worktree folder name).
+        #[arg(long)]
+        from: Option<String>,
+        /// Repository path (defaults to current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
     /// Launch several AI coding agents in parallel worktrees, coordinate them
     /// live, integrate their work and run the tests.
     Run {
@@ -852,6 +880,63 @@ fn main() -> Result<()> {
         },
         Command::Update { check } => {
             seamlock_cli::hub::run_update(check)?;
+        }
+        Command::Pair {
+            first,
+            second,
+            repo,
+            no_launch,
+        } => {
+            let t1: seamlock_cli::setup::ClientTarget = first.parse()?;
+            if t1 == seamlock_cli::setup::ClientTarget::All {
+                anyhow::bail!("pick a concrete agent/editor (e.g. `seamlock pair claude opencode`)");
+            }
+            let t2 = second
+                .map(|s| s.parse::<seamlock_cli::setup::ClientTarget>())
+                .transpose()?
+                .filter(|t| *t != seamlock_cli::setup::ClientTarget::All);
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
+            let lines = seamlock_cli::hub::pair_local_agents(&repo, &exe, t1, t2, no_launch)?;
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Command::Say {
+            to,
+            message,
+            from,
+            repo,
+        } => {
+            let text = message.join(" ");
+            let sender = from.unwrap_or_else(|| {
+                std::fs::canonicalize(&repo)
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "local".into())
+            });
+            let res = seamlock_cli::ambient::daemon_event(
+                &repo,
+                &sender,
+                "Say",
+                &serde_json::json!({ "to": to, "message": text }),
+            )?;
+            let delivered = res["delivered_to"]
+                .as_array()
+                .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if delivered.is_empty() {
+                println!(
+                    "✓ queued message #{} for `{to}` (no active recipient sessions yet)",
+                    res["id"]
+                );
+            } else {
+                println!(
+                    "✓ sent message #{} to {} (delivered to: {})",
+                    res["id"],
+                    to,
+                    delivered.join(", ")
+                );
+            }
         }
         Command::Watch {
             dir,

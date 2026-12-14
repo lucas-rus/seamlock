@@ -46,11 +46,28 @@ const C_ROW_BG: Color = Color::Rgb { r: 22, g: 29, b: 54 }; // #161d36 active se
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
+    // Most used core commands first
+    ("/watch", "Watch live agent coordination inside this terminal"),
+    ("/watch web", "Open Live Watch web dashboard in your browser"),
     (
         "/repos",
-        "Scan for git repos on this machine, pick one, and launch an agent",
+        "Scan for git repos, see working agents, and open Live Watch or an agent",
     ),
+    ("/up", "Start Seamlock for this repo"),
+    ("/down", "Stop Seamlock for this repo"),
     ("/open", "Choose an agent or editor to launch in the current repo"),
+    (
+        "/pair",
+        "Pair two local agents in isolated worktrees (`/pair claude opencode`)",
+    ),
+    ("/setup", "Configure MCP + ambient hooks for all detected editors"),
+    ("/editors", "Open interactive 8-editor setup picker"),
+    ("/status", "Refresh live repository, daemon, and editor status"),
+    ("/update", "Check for new Seamlock releases and upgrade"),
+    ("/help", "Show slash commands and CLI reference"),
+    ("/quit", "Exit Seamlock interactive hub"),
+    ("/login", "Sign in to Seamlock (private beta)"),
+    // Direct editor/agent launchers
     ("/open claude", "Start Seamlock and launch Claude Code in this repo"),
     ("/open opencode", "Start Seamlock and launch OpenCode in this repo"),
     ("/open cursor", "Start Seamlock and open Cursor in this repo"),
@@ -59,11 +76,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/open windsurf", "Start Seamlock and open Windsurf in this repo"),
     ("/open gemini", "Start Seamlock and launch Gemini CLI in this repo"),
     ("/open vscode", "Start Seamlock and open VS Code in this repo"),
-    ("/up", "Start Seamlock for this repo"),
-    ("/down", "Stop Seamlock for this repo"),
-    ("/watch", "Watch live agent coordination inside this terminal"),
-    ("/watch web", "Open Live Watch web dashboard in your browser"),
-    ("/setup", "Configure MCP + ambient hooks for all detected editors"),
+    // Direct per-editor setup commands
     (
         "/setup claude",
         "Configure Claude Code MCP + UserPromptSubmit/PreToolUse/PostToolUse hooks",
@@ -81,12 +94,6 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/setup windsurf", "Configure Windsurf MCP server"),
     ("/setup gemini", "Configure Gemini CLI MCP server"),
     ("/setup vscode", "Configure VS Code / Copilot (.vscode/mcp.json)"),
-    ("/editors", "Open interactive 8-editor setup picker"),
-    ("/status", "Refresh live repository, daemon, and editor status"),
-    ("/login", "Sign in to Seamlock (private beta)"),
-    ("/update", "Check for new Seamlock releases and upgrade"),
-    ("/help", "Show slash commands and CLI reference"),
-    ("/quit", "Exit Seamlock interactive hub"),
 ];
 
 const PLUGIN_SLASH_COMMANDS: &[(&str, &str)] = &[
@@ -113,6 +120,11 @@ const PLUGIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/teams setup auto", "Configure IDE hooks & MCP for this team"),
     ("/teams leave", "Leave the team in this repo"),
     ("/teams delete", "Delete a team from the coordinator"),
+    ("/teams p2p host", "Host a zero-cloud encrypted P2P team from this repo"),
+    (
+        "/teams p2p join",
+        "Join a peer-to-peer team (`/teams p2p join <slp2p_...>`) ",
+    ),
     ("/teams whoami", "Show your signed-in account and plan"),
 ];
 
@@ -122,27 +134,46 @@ fn matching_slash_commands(input: &str) -> Vec<(&'static str, &'static str)> {
         return Vec::new();
     }
     let plugin_on = crate::plugin::is_teams_active();
-    let iter = if plugin_on && q.starts_with("/team") {
-        PLUGIN_SLASH_COMMANDS.iter().chain(SLASH_COMMANDS.iter())
-    } else if plugin_on {
-        SLASH_COMMANDS.iter().chain(PLUGIN_SLASH_COMMANDS.iter())
-    } else {
-        SLASH_COMMANDS.iter().chain([].iter())
-    };
-    if plugin_on && q == "/" {
-        // Show top core commands + top teams commands immediately on bare `/`.
-        let mut out: Vec<(&'static str, &'static str)> = SLASH_COMMANDS.iter().take(5).copied().collect();
-        out.extend(PLUGIN_SLASH_COMMANDS.iter().take(5).copied());
+    let all: Vec<(&'static str, &'static str)> = if plugin_on && q.starts_with("/team") {
+        PLUGIN_SLASH_COMMANDS
+            .iter()
+            .chain(SLASH_COMMANDS.iter())
+            .copied()
+            .collect()
+    } else if plugin_on && q == "/" {
+        // Most important core commands first, then top teams commands, then the rest (all scrollable).
+        let mut out: Vec<(&'static str, &'static str)> = SLASH_COMMANDS.iter().take(10).copied().collect();
+        out.extend(PLUGIN_SLASH_COMMANDS.iter().take(6).copied());
+        out.extend(SLASH_COMMANDS.iter().skip(10).copied());
+        out.extend(PLUGIN_SLASH_COMMANDS.iter().skip(6).copied());
         return out;
+    } else if plugin_on {
+        SLASH_COMMANDS
+            .iter()
+            .chain(PLUGIN_SLASH_COMMANDS.iter())
+            .copied()
+            .collect()
+    } else {
+        SLASH_COMMANDS.to_vec()
+    };
+
+    if q == "/" {
+        return all;
     }
-    iter.copied()
-        .filter(|(cmd, desc)| {
-            cmd.to_ascii_lowercase().starts_with(&q)
-                || cmd.to_ascii_lowercase().contains(&q[1..])
-                || desc.to_ascii_lowercase().contains(&q[1..])
-        })
-        .take(10)
-        .collect()
+
+    let needle = &q[1..];
+    let mut prefix_hits = Vec::new();
+    let mut other_hits = Vec::new();
+    for (cmd, desc) in all {
+        let cl = cmd.to_ascii_lowercase();
+        if cl.starts_with(&q) {
+            prefix_hits.push((cmd, desc));
+        } else if cl.contains(needle) || desc.to_ascii_lowercase().contains(needle) {
+            other_hits.push((cmd, desc));
+        }
+    }
+    prefix_hits.extend(other_hits);
+    prefix_hits
 }
 
 fn fit_str(s: &str, max_chars: usize) -> String {
@@ -607,6 +638,69 @@ struct RepoEntry {
     display_path: String,
     branch: Option<String>,
     running: bool,
+    working_agents: usize,
+}
+
+/// Count currently working agents in a repo (active swarm runs + live ambient sessions).
+fn repo_working_agents(root: &Path, daemon: Option<&ambient::DaemonInfo>) -> usize {
+    let mut swarm_agents = 0usize;
+    let is_fresh_run = |dir: &Path| -> bool {
+        !dir.join("report.md").exists()
+            && std::fs::metadata(dir.join("heartbeat"))
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_some_and(|age| age.as_secs() <= 30)
+    };
+    let meta_agent_count = |dir: &Path| -> Option<usize> {
+        let raw = std::fs::read_to_string(dir.join("meta.json")).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        val.get("agents").and_then(|a| a.as_array()).map(Vec::len)
+    };
+
+    if let Ok(rd) = std::fs::read_dir(root.join(".seamlock").join("mcp")) {
+        for run_entry in rd.flatten() {
+            let rp = run_entry.path();
+            if is_fresh_run(&rp) {
+                swarm_agents += meta_agent_count(&rp).unwrap_or(1).max(1);
+            } else if let Ok(inner_rd) = std::fs::read_dir(&rp) {
+                for inner in inner_rd.flatten() {
+                    let ip = inner.path();
+                    if is_fresh_run(&ip) {
+                        swarm_agents += meta_agent_count(&rp)
+                            .or_else(|| meta_agent_count(&ip))
+                            .unwrap_or(1)
+                            .max(1);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(root.join(".seamlock").join("runs")) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if is_fresh_run(&p) {
+                swarm_agents += meta_agent_count(&p).unwrap_or(1).max(1);
+            }
+        }
+    }
+
+    let daemon_sessions = daemon
+        .and_then(|info| crate::live::daemon_request(&info.addr, "status", "Status", &serde_json::json!({})).ok())
+        .and_then(|v| {
+            v.get("agents").and_then(|a| {
+                a.as_array()
+                    .map(Vec::len)
+                    .or_else(|| a.as_object().map(serde_json::Map::len))
+            })
+        })
+        .unwrap_or(0);
+
+    if swarm_agents > 0 {
+        swarm_agents
+    } else {
+        daemon_sessions
+    }
 }
 
 fn user_home() -> Option<PathBuf> {
@@ -742,15 +836,16 @@ fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("repo").to_owned();
             let display_path = shorten_home(&path);
             let branch = git_branch(&path);
-            let running = ambient::repo_identity(&path)
-                .and_then(|(k, _, _)| ambient::read_live_daemon(&k))
-                .is_some();
+            let daemon = ambient::repo_identity(&path).and_then(|(k, _, _)| ambient::read_live_daemon(&k));
+            let running = daemon.is_some();
+            let working_agents = repo_working_agents(&path, daemon.as_ref());
             RepoEntry {
                 name,
                 path,
                 display_path,
                 branch,
                 running,
+                working_agents,
             }
         })
         .collect();
@@ -760,6 +855,8 @@ fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
         let b_act = active_root.as_ref().is_some_and(|r| r == &b.path);
         b_act
             .cmp(&a_act)
+            .then_with(|| (b.working_agents > 0).cmp(&(a.working_agents > 0)))
+            .then_with(|| b.working_agents.cmp(&a.working_agents))
             .then_with(|| b.running.cmp(&a.running))
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
@@ -971,6 +1068,80 @@ fn launch_cli_agent(target: setup::ClientTarget, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Launch a configured CLI agent or GUI editor pointed at an arbitrary directory
+/// (such as a linked pair worktree).
+pub fn launch_agent_in_dir(target: setup::ClientTarget, dir: &Path) -> Result<String> {
+    if is_terminal_agent(target) || (target == setup::ClientTarget::Antigravity && has_cmd("agy")) {
+        if let Some(msg) = launch_cli_in_new_terminal(target, dir) {
+            return Ok(msg);
+        }
+        launch_cli_agent(target, dir)?;
+        return Ok(format!("Finished {target:?} in {}.", shorten_home(dir)));
+    }
+    launch_gui_editor(target, dir)
+}
+
+fn target_slug(target: setup::ClientTarget) -> &'static str {
+    match target {
+        setup::ClientTarget::Claude => "claude",
+        setup::ClientTarget::Opencode => "opencode",
+        setup::ClientTarget::Cursor => "cursor",
+        setup::ClientTarget::Antigravity => "antigravity",
+        setup::ClientTarget::Codex => "codex",
+        setup::ClientTarget::Windsurf => "windsurf",
+        setup::ClientTarget::GeminiCli => "gemini",
+        setup::ClientTarget::Vscode => "vscode",
+        setup::ClientTarget::All => "agent",
+    }
+}
+
+/// Pair one or two local agents in isolated linked worktrees sharing the same
+/// local ambient daemon (`seamlock pair <first> [second]`).
+pub fn pair_local_agents(
+    repo_dir: &Path,
+    exe: &Path,
+    first: setup::ClientTarget,
+    second: Option<setup::ClientTarget>,
+    no_launch: bool,
+) -> Result<Vec<String>> {
+    let info = ambient::start_daemon(repo_dir, exe)?;
+    let mut notes = vec![format!(
+        "Local Seamlock daemon active at {} (pid {}).",
+        info.addr, info.pid
+    )];
+
+    let pairs: Vec<(setup::ClientTarget, String)> = match second {
+        Some(sec) if sec == first => {
+            let s = target_slug(first);
+            vec![(first, format!("{s}-1")), (sec, format!("{s}-2"))]
+        }
+        Some(sec) => vec![(first, target_slug(first).into()), (sec, target_slug(sec).into())],
+        None => vec![(first, target_slug(first).into())],
+    };
+
+    for (target, slot) in pairs {
+        let _ = setup::run_setup(&setup::SetupOptions {
+            client: target,
+            model: None,
+            project_local: false,
+            install_hooks: true,
+            seamlock_exe: exe.to_path_buf(),
+        });
+        let (wt_dir, branch) = ambient::ensure_pair_worktree(repo_dir, &slot)?;
+        notes.push(format!(
+            "Worktree `{slot}` ready at {} (branch `{branch}`).",
+            shorten_home(&wt_dir)
+        ));
+        if !no_launch {
+            match launch_agent_in_dir(target, &wt_dir) {
+                Ok(msg) => notes.push(msg),
+                Err(e) => notes.push(format!("Could not auto-launch {slot}: {e}")),
+            }
+        }
+    }
+    Ok(notes)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Home,
@@ -1156,28 +1327,45 @@ impl App {
             None => "Check for updates / Upgrade Seamlock (/update)".into(),
         };
         let repo_label = match &self.snap.repo_name {
-            Some(r) => format!("Switch repo or launch an agent (current: {r}) (/repos)"),
-            None => "Scan for git repos, pick one, and launch an agent (/repos)".into(),
+            Some(r) => format!("Switch repo, see working agents, or open Watch (current: {r}) (/repos)"),
+            None => "Scan for git repos, see working agents, and open Watch or an agent (/repos)".into(),
         };
         let launch_label = match &self.snap.repo_name {
-            Some(r) => format!("Pick a set-up agent (or auto-setup) to open in {r} (/open)"),
+            Some(r) => format!("Open Live Watch or pick an agent in {r} (/open)"),
             None => "Pick a repo first, then launch Claude, OpenCode, Cursor, Antigravity... (/open)".into(),
+        };
+        let watch_label = if self.snap.sessions > 0 {
+            format!(
+                "{} active session(s) · watch live coordination in this terminal (/watch)",
+                self.snap.sessions
+            )
+        } else {
+            "Watch live agent coordination in this terminal (/watch)".into()
         };
         vec![
             ("Open a repo", repo_label),
+            ("Live Watch (Terminal)", watch_label),
+            (
+                "Live Watch (Browser)",
+                "Open the Live Watch graph & activity dashboard in your browser (/watch web)".into(),
+            ),
             ("Launch agent", launch_label),
             (
+                "Pair two agents",
+                "Launch two local agents in isolated worktrees (`/pair claude opencode`)".into(),
+            ),
+            (daemon_title, daemon_label),
+            (
                 "Setup all detected editors",
-                "Wire MCP + hooks across every detected client (/setup)".into(),
+                "Wire MCP + hooks + auto-swarm rules across every detected client (/setup)".into(),
             ),
             (
                 "Choose editor to setup",
                 "Claude Code, OpenCode, Cursor, Antigravity, Codex, Windsurf, Gemini, VS Code (/editors)".into(),
             ),
-            (daemon_title, daemon_label),
             (
-                "Live Watch",
-                "Watch live agent coordination in this terminal (/watch)".into(),
+                "Refresh status",
+                "Re-poll live repository, daemon, sessions, and editor status (/status)".into(),
             ),
             ("Updates", update_label),
             ("CLI Reference", "View slash commands and full CLI flags (/help)".into()),
@@ -1188,7 +1376,7 @@ impl App {
         match self.view {
             View::Home => self.home_items().len(),
             View::Repos => self.repos.len().max(1),
-            View::Launch => self.snap.editors.len(),
+            View::Launch => self.snap.editors.len() + 2, // +2 for Live Watch & Switch to repo (Home)
             View::Editors => self.snap.editors.len() + 1, // +1 for "All detected editors"
             View::Watch | View::Help => 1,
         }
@@ -1267,7 +1455,9 @@ impl App {
         match self.view {
             View::Home => match self.selected {
                 0 => self.open_repos_view(),
-                1 => {
+                1 => self.trigger_watch(),
+                2 => self.trigger_watch_web(),
+                3 => {
                     if self.snap.repo_name.is_none() {
                         self.open_repos_view();
                     } else {
@@ -1275,17 +1465,29 @@ impl App {
                         self.selected = 0;
                     }
                 }
-                2 => self.run_setup_client(setup::ClientTarget::All),
-                3 => {
+                4 => {
+                    self.input = "/pair claude opencode".to_owned();
+                    self.slash_selected = 0;
+                    self.push_log(
+                        true,
+                        "Edit the two agents in the prompt bar (e.g. `/pair claude opencode`) and press Enter.",
+                    );
+                }
+                5 => self.toggle_daemon(),
+                6 => self.run_setup_client(setup::ClientTarget::All),
+                7 => {
                     self.view = View::Editors;
                     self.selected = 0;
                 }
-                4 => self.toggle_daemon(),
-                5 => self.trigger_watch(),
-                6 => {
+                8 => {
+                    self.snap = LiveSnap::poll(&self.cwd);
+                    self.last_poll = Instant::now();
+                    self.push_log(true, "Refreshed live repository, daemon, and editor status.");
+                }
+                9 => {
                     self.pending_external = Some(ExternalAction::Update);
                 }
-                7 => {
+                10 => {
                     self.view = View::Help;
                     self.selected = 0;
                 }
@@ -1304,12 +1506,19 @@ impl App {
                     self.selected = 0;
                 }
             }
-            View::Launch => {
-                let eds = self.sorted_launch_editors();
-                if let Some(ed) = eds.get(self.selected).cloned() {
-                    self.launch_or_setup_agent(ed.target);
+            View::Launch => match self.selected {
+                0 => self.trigger_watch(),
+                1 => {
+                    self.view = View::Home;
+                    self.selected = 0;
                 }
-            }
+                idx => {
+                    let eds = self.sorted_launch_editors();
+                    if let Some(ed) = eds.get(idx - 2).cloned() {
+                        self.launch_or_setup_agent(ed.target);
+                    }
+                }
+            },
             View::Editors => {
                 if self.selected == 0 {
                     self.run_setup_client(setup::ClientTarget::All);
@@ -1466,6 +1675,34 @@ impl App {
                     self.selected = 0;
                 }
             }
+            "pair" => {
+                if self.snap.repo_name.is_none() {
+                    self.push_log(false, "Pick a repository first (/repos) before pairing agents.");
+                    self.open_repos_view();
+                } else {
+                    let first = parts.get(1).map(|s| s.parse::<setup::ClientTarget>()).transpose();
+                    let second = parts.get(2).map(|s| s.parse::<setup::ClientTarget>()).transpose();
+                    match (first, second) {
+                        (Ok(Some(t1)), Ok(t2)) if t1 != setup::ClientTarget::All => {
+                            let t2 = t2.filter(|t| *t != setup::ClientTarget::All);
+                            match pair_local_agents(&self.cwd, &self.exe, t1, t2, false) {
+                                Ok(lines) => {
+                                    for l in lines {
+                                        self.push_log(true, l);
+                                    }
+                                    self.snap = LiveSnap::poll(&self.cwd);
+                                    self.last_poll = Instant::now();
+                                }
+                                Err(e) => self.push_log(false, format!("Pair failed: {e}")),
+                            }
+                        }
+                        _ => self.push_log(
+                            false,
+                            "Usage: /pair <agent1> [agent2]  (e.g. `/pair claude opencode` or `/pair claude antigravity`)",
+                        ),
+                    }
+                }
+            }
             "editors" => {
                 self.view = View::Editors;
                 self.selected = 0;
@@ -1567,7 +1804,7 @@ impl App {
             }
             "team" | "teams" | "init" | "join" | "invite" | "members" | "who" | "teammates" | "say" | "kick"
             | "spawn" | "swarm" | "agents" | "prune" | "handoff" | "takeover" | "integrate" | "sync" | "negotiate"
-            | "ack" | "work" | "leave" | "delete" | "list" | "whoami" | "logout" | "doctor"
+            | "ack" | "work" | "leave" | "delete" | "list" | "whoami" | "logout" | "doctor" | "p2p"
                 if crate::plugin::is_teams_active() =>
             {
                 let rest: Vec<String> = parts.into_iter().skip(1).map(str::to_owned).collect();
@@ -1579,7 +1816,7 @@ impl App {
                     v
                 };
                 let first = fwd.first().map(String::as_str).unwrap_or("");
-                let interactive = matches!(first, "up" | "login")
+                let interactive = matches!(first, "up" | "login" | "p2p")
                     || (first == "watch" && !fwd.iter().any(|a| a == "--web" || a == "--once"))
                     || (first == "delete" && !fwd.iter().any(|a| a == "--yes" || a == "-y"));
                 if interactive {
@@ -1838,6 +2075,25 @@ impl App {
         // Main interactive view
         match self.view {
             View::Home => {
+                let items = self.home_items();
+                let total_items = items.len();
+                let max_rows = (rows as usize).saturating_sub(17).max(5);
+                let start = if self.selected >= max_rows {
+                    self.selected + 1 - max_rows
+                } else {
+                    0
+                };
+                let end = (start + max_rows).min(total_items);
+                let scroll_hint = if total_items > max_rows {
+                    format!(
+                        "(↑/↓ scroll {}-{} of {} · Enter run · / for commands · q quit)\r\n\r\n",
+                        start + 1,
+                        end,
+                        total_items
+                    )
+                } else {
+                    "(↑/↓ move · Enter run · / for commands · q quit)\r\n\r\n".to_owned()
+                };
                 queue!(
                     out,
                     SetForegroundColor(C_COBALT),
@@ -1845,11 +2101,11 @@ impl App {
                     crossterm::style::Print("  ACTIONS  "),
                     SetAttribute(Attribute::Reset),
                     SetForegroundColor(C_MUTE),
-                    crossterm::style::Print("(↑/↓ move · Enter run · / for commands · q quit)\r\n\r\n"),
+                    crossterm::style::Print(scroll_hint),
                 )?;
                 let list_focused = self.input.is_empty();
                 let desc_max = width.saturating_sub(34).max(12);
-                for (i, (title, desc)) in self.home_items().into_iter().enumerate() {
+                for (i, (title, desc)) in items.into_iter().enumerate().skip(start).take(max_rows) {
                     let active = list_focused && i == self.selected;
                     let d = fit_str(&desc, desc_max);
                     if active {
@@ -1888,7 +2144,7 @@ impl App {
                     SetAttribute(Attribute::Reset),
                     SetForegroundColor(C_MUTE),
                     crossterm::style::Print(
-                        "(↑/↓ select · Enter pick repo & choose agent · press Esc to go back)\r\n\r\n"
+                        "(↑/↓ select · Enter open repo (Live Watch or agent) · Esc to go back)\r\n\r\n"
                     ),
                 )?;
                 let list_focused = self.input.is_empty();
@@ -1910,16 +2166,26 @@ impl App {
                     let path_max = width.saturating_sub(36).max(12);
                     for (i, repo) in self.repos.iter().enumerate().skip(start).take(max_rows) {
                         let active = list_focused && i == self.selected;
-                        let (dot, dot_c) = if repo.running {
+                        let (dot, dot_c) = if repo.working_agents > 0 {
+                            ("✦", C_GREEN)
+                        } else if repo.running {
                             ("●", C_GREEN)
                         } else {
                             ("○", C_MUTE)
                         };
+                        let badge = if repo.working_agents > 0 {
+                            format!("[{} working] ", repo.working_agents)
+                        } else if repo.running {
+                            "[up] ".to_owned()
+                        } else {
+                            String::new()
+                        };
                         let br = repo.branch.as_deref().map(|b| format!("({b}) ")).unwrap_or_default();
-                        let meta = fit_str(&format!("{br}{}", repo.display_path), path_max);
+                        let rest_max = path_max.saturating_sub(badge.chars().count()).max(6);
+                        let meta = fit_str(&format!("{br}{}", repo.display_path), rest_max);
                         let name_s = fit_str(&repo.name, 24);
                         if active {
-                            let pad = width.saturating_sub(32 + meta.chars().count());
+                            let pad = width.saturating_sub(32 + badge.chars().count() + meta.chars().count());
                             queue!(
                                 out,
                                 crossterm::style::Print("  "),
@@ -1933,8 +2199,17 @@ impl App {
                                 crossterm::style::Print(format!("{name_s:<24}")),
                                 SetAttribute(Attribute::Reset),
                                 SetBackgroundColor(C_ROW_BG),
+                                SetForegroundColor(if repo.working_agents > 0 { C_GREEN } else { C_PERIWINKLE }),
+                                SetAttribute(if repo.working_agents > 0 {
+                                    Attribute::Bold
+                                } else {
+                                    Attribute::Reset
+                                }),
+                                crossterm::style::Print(format!("  {badge}")),
+                                SetAttribute(Attribute::Reset),
+                                SetBackgroundColor(C_ROW_BG),
                                 SetForegroundColor(C_PERIWINKLE),
-                                crossterm::style::Print(format!("  {meta}{}", " ".repeat(pad))),
+                                crossterm::style::Print(format!("{meta}{}", " ".repeat(pad))),
                                 ResetColor,
                                 crossterm::style::Print("\r\n"),
                             )?;
@@ -1946,8 +2221,16 @@ impl App {
                                 crossterm::style::Print(format!("{dot} ")),
                                 SetForegroundColor(C_TEXT),
                                 crossterm::style::Print(format!("{name_s:<24}")),
+                                SetForegroundColor(if repo.working_agents > 0 { C_GREEN } else { C_MUTE }),
+                                SetAttribute(if repo.working_agents > 0 {
+                                    Attribute::Bold
+                                } else {
+                                    Attribute::Reset
+                                }),
+                                crossterm::style::Print(format!("  {badge}")),
+                                SetAttribute(Attribute::Reset),
                                 SetForegroundColor(C_MUTE),
-                                crossterm::style::Print(format!("  {meta}\r\n")),
+                                crossterm::style::Print(format!("{meta}\r\n")),
                             )?;
                         }
                     }
@@ -1959,23 +2242,23 @@ impl App {
                     out,
                     SetForegroundColor(C_COBALT),
                     SetAttribute(Attribute::Bold),
-                    crossterm::style::Print(format!("  LAUNCH AGENT IN {repo}  ")),
+                    crossterm::style::Print(format!("  OPEN {repo}  ")),
                     SetAttribute(Attribute::Reset),
                     SetForegroundColor(C_MUTE),
-                    crossterm::style::Print("(↑/↓ select · Enter open or auto-setup · press Esc to go back)\r\n\r\n"),
+                    crossterm::style::Print(
+                        "(↑/↓ select · Enter open Live Watch, switch repo, or launch agent · Esc to go back)\r\n\r\n"
+                    ),
                 )?;
                 let list_focused = self.input.is_empty();
                 let detail_max = width.saturating_sub(28).max(12);
-                for (i, ed) in self.sorted_launch_editors().into_iter().enumerate() {
-                    let active = list_focused && i == self.selected;
-                    let (badge, col, status_txt) = if ed.configured {
-                        ("✓", C_GREEN, format!("set up · open in {repo}"))
-                    } else if ed.detected {
-                        ("○", C_COBALT, format!("not set up · Enter to setup & open in {repo}"))
-                    } else {
-                        ("·", C_MUTE, "not set up · Enter to setup".into())
-                    };
-                    let d = fit_str(&status_txt, detail_max);
+                let render_launch_row = |out: &mut io::Stdout,
+                                         active: bool,
+                                         badge: &str,
+                                         col: Color,
+                                         label: &str,
+                                         detail: &str|
+                 -> io::Result<()> {
+                    let d = fit_str(detail, detail_max);
                     if active {
                         let pad = width.saturating_sub(26 + d.chars().count());
                         queue!(
@@ -1988,14 +2271,14 @@ impl App {
                             SetForegroundColor(col),
                             crossterm::style::Print(format!("{badge} ")),
                             SetForegroundColor(C_ON_DARK),
-                            crossterm::style::Print(format!("{:<20}", ed.name)),
+                            crossterm::style::Print(format!("{label:<20}")),
                             SetAttribute(Attribute::Reset),
                             SetBackgroundColor(C_ROW_BG),
                             SetForegroundColor(C_PERIWINKLE),
                             crossterm::style::Print(format!("  {d}{}", " ".repeat(pad))),
                             ResetColor,
                             crossterm::style::Print("\r\n"),
-                        )?;
+                        )
                     } else {
                         queue!(
                             out,
@@ -2003,11 +2286,46 @@ impl App {
                             SetForegroundColor(col),
                             crossterm::style::Print(format!("{badge} ")),
                             SetForegroundColor(C_TEXT),
-                            crossterm::style::Print(format!("{:<20}", ed.name)),
+                            crossterm::style::Print(format!("{label:<20}")),
                             SetForegroundColor(C_MUTE),
                             crossterm::style::Print(format!("  {d}\r\n")),
-                        )?;
+                        )
                     }
+                };
+                let watch_detail = if self.snap.sessions > 0 {
+                    format!(
+                        "{} active · watch live coordination in {repo} (/watch)",
+                        self.snap.sessions
+                    )
+                } else {
+                    format!("watch live agent coordination in {repo} (/watch)")
+                };
+                render_launch_row(
+                    &mut out,
+                    list_focused && self.selected == 0,
+                    "▶",
+                    C_COBALT,
+                    "Live Watch",
+                    &watch_detail,
+                )?;
+                render_launch_row(
+                    &mut out,
+                    list_focused && self.selected == 1,
+                    "↳",
+                    C_MUTE,
+                    "Open in Seamlock",
+                    &format!("switch to {repo} without launching an agent"),
+                )?;
+                for (i, ed) in self.sorted_launch_editors().into_iter().enumerate() {
+                    let active = list_focused && (i + 2) == self.selected;
+                    let (badge, col, status_txt) = if ed.configured {
+                        ("✓", C_GREEN, format!("set up · open in {repo}"))
+                    } else if ed.detected {
+                        ("○", C_COBALT, format!("not set up · Enter to setup & open in {repo}"))
+                    } else {
+                        ("·", C_MUTE, "not set up · Enter to setup".into())
+                    };
+                    render_launch_row(&mut out, active, badge, col, ed.name, &status_txt)?;
                 }
             }
             View::Editors => {
@@ -2234,7 +2552,7 @@ impl App {
         }
         queue!(out, crossterm::style::Print("\r\n"))?;
 
-        // Live `/` slash-command recommendations dropdown (Claude Code style)
+        // Live `/` slash-command recommendations dropdown (scrollable, Claude Code style)
         if self.input.starts_with('/') {
             let matches = matching_slash_commands(&self.input);
             if matches.is_empty() {
@@ -2242,13 +2560,21 @@ impl App {
                     out,
                     SetForegroundColor(C_MUTE),
                     crossterm::style::Print(
-                        "    No matching slash command (try /up, /down, /watch, /setup, /editors, /update, /help — press Esc to go back)\r\n"
+                        "    No matching slash command (try /watch, /repos, /up, /down, /open, /pair, /setup, /update — press Esc to go back)\r\n"
                     ),
                 )?;
             } else {
-                let active_idx = self.slash_selected.min(matches.len() - 1);
+                let total = matches.len();
+                let active_idx = self.slash_selected.min(total - 1);
+                let max_vis = (rows as usize).saturating_sub(18).clamp(5, 10);
+                let start = if active_idx >= max_vis {
+                    active_idx + 1 - max_vis
+                } else {
+                    0
+                };
+                let end = (start + max_vis).min(total);
                 let desc_w = width.saturating_sub(26).max(10);
-                for (i, (cmd, desc)) in matches.into_iter().enumerate() {
+                for (i, (cmd, desc)) in matches.into_iter().enumerate().skip(start).take(max_vis) {
                     let d = fit_str(desc, desc_w);
                     if i == active_idx {
                         let pad = width.saturating_sub(24 + d.chars().count());
@@ -2276,11 +2602,17 @@ impl App {
                         )?;
                     }
                 }
-                queue!(
-                    out,
-                    SetForegroundColor(C_MUTE),
-                    crossterm::style::Print("    ↑/↓ select · Tab autocomplete · Enter run · press Esc to go back\r\n"),
-                )?;
+                let footer = if total > max_vis {
+                    format!(
+                        "    ↑/↓ scroll ({}–{} of {}) · Tab autocomplete · Enter run · Esc back\r\n",
+                        start + 1,
+                        end,
+                        total
+                    )
+                } else {
+                    "    ↑/↓ select · Tab autocomplete · Enter run · press Esc to go back\r\n".to_owned()
+                };
+                queue!(out, SetForegroundColor(C_MUTE), crossterm::style::Print(footer))?;
             }
         }
         queue!(out, ResetColor, EndSynchronizedUpdate)?;

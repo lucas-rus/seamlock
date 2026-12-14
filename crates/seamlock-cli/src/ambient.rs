@@ -260,6 +260,90 @@ pub fn stop_daemon(repo_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Send a coordination event (`Say`, `Intent`, `Messages`, `Status`, etc.) to
+/// the repository's local ambient daemon, starting it lazily if needed.
+pub fn daemon_event(repo_path: &Path, agent: &str, event: &str, input: &Value) -> Result<Value> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
+    let info = start_daemon(repo_path, &exe)?;
+    let mut payload = input.clone();
+    if let Some(obj) = payload.as_object_mut()
+        && !obj.contains_key("cwd")
+    {
+        let cwd = repo_identity(repo_path)
+            .map(|(_, root, _)| root)
+            .unwrap_or_else(|| repo_path.to_path_buf());
+        obj.insert("cwd".into(), json!(cwd.to_string_lossy()));
+    }
+    live::daemon_request(&info.addr, agent, event, &payload)
+}
+
+/// Sanitize a worktree/branch slot name (`a-z0-9-_`, max 32 chars).
+pub fn sanitize_slot(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+/// Create or reuse an isolated linked git worktree at
+/// `<repo>/.seamlock/worktrees/<slot>` on branch `seamlock/pair/<slot>`,
+/// sharing the same `.git` common dir and local ambient daemon.
+pub fn ensure_pair_worktree(repo_path: &Path, raw_slot: &str) -> Result<(PathBuf, String)> {
+    let (_, worktree_root, common_dir) =
+        repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;
+    // Anchor `.seamlock/worktrees/` at the primary repo root (parent of `.git` when possible).
+    let primary_root = common_dir
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or(worktree_root);
+    let slot = sanitize_slot(raw_slot);
+    if slot.is_empty() {
+        anyhow::bail!("invalid worktree name `{raw_slot}`");
+    }
+    let wt_dir = primary_root.join(".seamlock").join("worktrees").join(&slot);
+    let branch = format!("seamlock/pair/{slot}");
+    if wt_dir.join(".git").exists() {
+        return Ok((wt_dir, branch));
+    }
+    if let Some(parent) = wt_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let repo = Repo::open(&primary_root)?;
+    let head = repo.rev_parse("HEAD").unwrap_or_else(|_| "HEAD".into());
+    // Try creating a new branch from HEAD; if the branch already exists, attach it.
+    let add_new = Command::new("git")
+        .current_dir(&primary_root)
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&wt_dir)
+        .arg(&head)
+        .output()?;
+    if !add_new.status.success() {
+        let add_existing = Command::new("git")
+            .current_dir(&primary_root)
+            .args(["worktree", "add"])
+            .arg(&wt_dir)
+            .arg(&branch)
+            .output()?;
+        if !add_existing.status.success() {
+            anyhow::bail!(
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&add_existing.stderr).trim()
+            );
+        }
+    }
+    Ok((wt_dir, branch))
+}
+
 /// Return JSON status for the ambient daemon of `repo_path`.
 pub fn status_daemon(repo_path: &Path) -> Result<Value> {
     let (repo_key, worktree_root, common_dir) =
@@ -425,5 +509,128 @@ pub fn render_statusline() -> String {
         }
     } else {
         "\x1b[38;2;108;117;142m┃¦┃ seamlock ○ off\x1b[0m".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn init_temp_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(
+            Command::new("git")
+                .current_dir(dir.path())
+                .args(["init", "-q", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(dir.path())
+                .args(["config", "user.email", "t@test.dev"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(dir.path())
+                .args(["config", "user.name", "Tester"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(dir.path().join("app.py"), "def hello():\n    return 1\n").unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(dir.path())
+                .args(["add", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(dir.path())
+                .args(["commit", "-q", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        dir
+    }
+
+    #[test]
+    fn pair_worktree_shares_repo_key_and_is_idempotent() {
+        let dir = init_temp_repo();
+        let (k0, _, _) = repo_identity(dir.path()).expect("primary identity");
+        let (wt1, b1) = ensure_pair_worktree(dir.path(), "Claude").expect("wt1");
+        assert_eq!(b1, "seamlock/pair/claude");
+        assert!(wt1.join(".git").exists());
+        let (k1, _, _) = repo_identity(&wt1).expect("wt1 identity");
+        assert_eq!(k0, k1, "linked pair worktree must share daemon repo_key");
+        // Calling again reuses the same worktree cleanly.
+        let (wt1_again, b1_again) = ensure_pair_worktree(dir.path(), "claude").expect("wt1 reuse");
+        assert_eq!(wt1, wt1_again);
+        assert_eq!(b1, b1_again);
+    }
+
+    #[test]
+    fn local_say_intent_and_messages_coordinate_paired_agents() {
+        let dir = init_temp_repo();
+        let (wt_a, _) = ensure_pair_worktree(dir.path(), "claude").expect("wt_a");
+        let (wt_b, _) = ensure_pair_worktree(dir.path(), "antigravity").expect("wt_b");
+        let repo = Repo::open(dir.path()).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(repo, base, Mode::Enforce, None, Duration::from_secs(5)).unwrap();
+        st.ambient = true;
+        let shared = Arc::new(Mutex::new(st));
+
+        // Agent A declares intent on app.py
+        let (out_a, code_a) = live::handle(
+            &shared,
+            "claude",
+            "Intent",
+            &json!({ "cwd": wt_a, "summary": "Refactor hello()", "files": ["app.py"], "symbols": ["app.hello"] }),
+        );
+        assert_eq!(code_a, 0);
+        let va: Value = serde_json::from_str(&out_a).unwrap();
+        assert_eq!(va["ok"], true);
+        assert!(va["overlaps"].as_array().unwrap().is_empty());
+
+        // Agent B declares overlapping intent on app.py -> overlap detected immediately
+        let (out_b, code_b) = live::handle(
+            &shared,
+            "antigravity",
+            "Intent",
+            &json!({ "cwd": wt_b, "summary": "Add greeting param", "files": ["app.py"], "symbols": ["app.hello"] }),
+        );
+        assert_eq!(code_b, 0);
+        let vb: Value = serde_json::from_str(&out_b).unwrap();
+        assert_eq!(vb["overlaps"].as_array().unwrap().len(), 1);
+        assert_eq!(vb["overlaps"][0]["peer"], "claude");
+
+        // Agent B sends a direct message to Agent A
+        let (out_say, code_say) = live::handle(
+            &shared,
+            "antigravity",
+            "Say",
+            &json!({ "cwd": wt_b, "to": "claude", "message": "Please keep hello() signature backward-compatible" }),
+        );
+        assert_eq!(code_say, 0);
+        let vs: Value = serde_json::from_str(&out_say).unwrap();
+        assert_eq!(vs["ok"], true);
+        assert_eq!(vs["delivered_to"][0], "claude");
+
+        // Agent A reads its inbox and sees the message + both intents
+        let (out_msg, code_msg) = live::handle(&shared, "claude", "Messages", &json!({}));
+        assert_eq!(code_msg, 0);
+        let vm: Value = serde_json::from_str(&out_msg).unwrap();
+        assert_eq!(vm["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(vm["messages"][0]["from"], "antigravity");
+        assert_eq!(vm["intents"].as_array().unwrap().len(), 2);
     }
 }

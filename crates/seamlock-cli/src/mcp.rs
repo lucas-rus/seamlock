@@ -246,6 +246,36 @@ fn tools() -> Value {
                 "branches": { "type": "boolean", "description": "Also delete the cleaned runs' per-agent branches (default false)." },
                 "dry_run": { "type": "boolean", "description": "Only report what would be removed (default false)." }
             } }
+        },
+        {
+            "name": "seamlock_say",
+            "description": "Send a live message to another local AI agent sharing this repository (or 'all' agents) via the local Seamlock daemon — no cloud or invite codes required.",
+            "inputSchema": { "type": "object", "required": ["message"], "properties": {
+                "message": { "type": "string", "description": "Message text to send to the peer agent(s)." },
+                "to": { "type": "string", "description": "Target agent/session name, or 'all' (default 'all')." },
+                "from": { "type": "string", "description": "Optional sender label (defaults to the current worktree folder name)." },
+                "repo": { "type": "string", "description": "Optional path to the repository or linked worktree." }
+            } }
+        },
+        {
+            "name": "seamlock_intent",
+            "description": "Declare what task, files, or symbols you are about to work on in this repository so parallel local agents see your plan immediately and detect overlaps before editing.",
+            "inputSchema": { "type": "object", "required": ["summary"], "properties": {
+                "summary": { "type": "string", "description": "Short summary of what you are working on." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Relative file paths you plan to edit." },
+                "symbols": { "type": "array", "items": { "type": "string" }, "description": "Symbol names you plan to touch." },
+                "agent": { "type": "string", "description": "Optional agent label (defaults to the current worktree folder name)." },
+                "repo": { "type": "string", "description": "Optional path to the repository or linked worktree." }
+            } }
+        },
+        {
+            "name": "seamlock_inbox",
+            "description": "Read recent messages from other local agents and inspect every peer's declared intent for this repository.",
+            "inputSchema": { "type": "object", "properties": {
+                "agent": { "type": "string", "description": "Optional agent label to filter messages addressed to you (empty = all)." },
+                "since_id": { "type": "integer", "description": "Only return messages with id > since_id (default 0)." },
+                "repo": { "type": "string", "description": "Optional path to the repository or linked worktree." }
+            } }
         }
     ])
 }
@@ -334,7 +364,13 @@ pub fn serve(cfg: McpConfig) -> Result<()> {
 
 /// Dispatch a single MCP tool call rooted at `cwd` (public for integration tests).
 pub fn dispatch(cfg: &McpConfig, cwd: &Path, name: &str, args: &Value) -> Result<String> {
-    let repo = Repo::open(cwd).context("Seamlock needs to run inside a git repository")?;
+    let target_dir = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let repo = Repo::open(&target_dir).context("Seamlock needs to run inside a git repository")?;
     let root = repo.root().to_path_buf();
     match name {
         "seamlock_symbols" => tool_symbols(&repo, &root, args),
@@ -348,6 +384,9 @@ pub fn dispatch(cfg: &McpConfig, cwd: &Path, name: &str, args: &Value) -> Result
         "seamlock_smart_merge" => tool_smart_merge(&root, args),
         "seamlock_negotiate" => tool_ipc(&root, "Negotiate", args),
         "seamlock_ack" => tool_ipc(&root, "Ack", args),
+        "seamlock_say" => tool_local_peer(&root, "Say", args),
+        "seamlock_intent" => tool_local_peer(&root, "Intent", args),
+        "seamlock_inbox" => tool_local_peer(&root, "Messages", args),
         "seamlock_plan" => tool_plan(&repo, args),
         "seamlock_run" => start_run(cfg, &repo, &root, args),
         "seamlock_status" => match args.get("run_id").and_then(Value::as_str) {
@@ -364,6 +403,32 @@ pub fn dispatch(cfg: &McpConfig, cwd: &Path, name: &str, args: &Value) -> Result
         ),
         _ => bail!("unknown tool {name}"),
     }
+}
+
+fn default_agent_label(root: &Path) -> String {
+    root.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent")
+        .to_owned()
+}
+
+fn tool_local_peer(root: &Path, event: &str, args: &Value) -> Result<String> {
+    let agent = args
+        .get("from")
+        .or_else(|| args.get("agent"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if event == "Messages" {
+                String::new()
+            } else {
+                default_agent_label(root)
+            }
+        });
+    let res = crate::ambient::daemon_event(root, &agent, event, args)?;
+    Ok(serde_json::to_string_pretty(&res)?)
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {

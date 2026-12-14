@@ -1,81 +1,469 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Seamlock live</title>
+<title>Seamlock · Live Watch</title>
 <style>
 :root {
-  --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --dim: #6b6b66; --line: #e3e3de;
-  --work: #2f7dd1; --wait: #c98a12; --held: #d1495b; --fail: #b3123a; --done: #2e9a5b;
-  --yields: #8a63d2; --combined: #2f9e9a; --handoff: #2f7dd1; --merge: #8b8b85; --negotiate: #c98a12; --together: #d1495b;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --bg: #0b1020;
+  --bg-grad: radial-gradient(1200px 600px at 15% -10%, rgba(47, 75, 255, 0.16), transparent 60%),
+             radial-gradient(900px 500px at 90% -15%, rgba(55, 214, 122, 0.08), transparent 55%);
+  --panel: #11172b;
+  --panel-2: #161e36;
+  --panel-hover: #1b2544;
+  --ink: #f6f5f0;
+  --ink-soft: #cfd6ec;
+  --dim: #8a95b5;
+  --line: #232e50;
+  --line-soft: rgba(169, 187, 255, 0.09);
+  --cobalt: #2f4bff;
+  --cobalt-soft: rgba(47, 75, 255, 0.18);
+  --periwinkle: #a9bbff;
+  --work: #5a82ff;
+  --wait: #f5b841;
+  --held: #ff5d6c;
+  --fail: #ff3b5c;
+  --done: #37d67a;
+  --yields: #b088ff;
+  --combined: #38d9c4;
+  --handoff: #5a82ff;
+  --merge: #8e9cc0;
+  --negotiate: #f5b841;
+  --together: #ff5d6c;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #151514; --panel: #1e1e1c; --ink: #ecece8; --dim: #9a9a93; --line: #31312e;
-    --work: #5aa2ee; --wait: #e2a93b; --held: #ee6b7c; --fail: #ff5577; --done: #4cc07f;
-    --yields: #a988ee; --combined: #47c2bd; --handoff: #5aa2ee; --merge: #8f8f88; --negotiate: #e2a93b; --together: #ee6b7c;
-  }
+:root[data-theme="light"] {
+  --bg: #f5f7fc;
+  --bg-grad: radial-gradient(1000px 500px at 10% -10%, rgba(47, 75, 255, 0.08), transparent 60%);
+  --panel: #ffffff;
+  --panel-2: #f0f3fb;
+  --panel-hover: #e7ecf9;
+  --ink: #0f1629;
+  --ink-soft: #293450;
+  --dim: #616d8a;
+  --line: #dde3f2;
+  --line-soft: rgba(15, 22, 41, 0.07);
+  --cobalt: #2f4bff;
+  --cobalt-soft: rgba(47, 75, 255, 0.1);
+  --periwinkle: #2f4bff;
+  --work: #2f4bff;
+  --wait: #c9820a;
+  --held: #dc3545;
+  --fail: #be123c;
+  --done: #1d9a54;
+  --yields: #7c3aed;
+  --combined: #0d9488;
+  --handoff: #2f4bff;
+  --merge: #64748b;
+  --negotiate: #c9820a;
+  --together: #dc3545;
+  --shadow: 0 6px 22px rgba(15, 22, 41, 0.06);
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; }
-header { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: baseline; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
-header h1 { font-size: 16px; margin: 0; letter-spacing: .02em; }
-header h1::before { content: "✻ "; color: #b46bd6; }
-header .stat { color: var(--dim); }
-header .run { font-family: var(--mono); font-size: 12px; color: var(--dim); overflow-wrap: anywhere; }
-header .stat { font-family: var(--mono); font-size: 13px; }
-.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid currentColor; }
-main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; padding: 16px 20px; }
-@media (max-width: 900px) { main { grid-template-columns: 1fr; padding: 12px 16px; } }
-section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
-section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 8px; font-weight: 600; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background-color: var(--bg);
+  background-image: var(--bg-grad);
+  background-attachment: fixed;
+  color: var(--ink);
+  font: 14px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13px 22px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.brand-group { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 9px; text-decoration: none; color: var(--ink); }
+.brand-mark { width: 22px; height: 22px; flex: none; }
+.brand h1 { font-size: 15px; font-weight: 750; letter-spacing: 0.08em; text-transform: uppercase; margin: 0; }
+.live-tag {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--periwinkle);
+  background: var(--cobalt-soft);
+  border: 1px solid color-mix(in srgb, var(--cobalt) 40%, transparent);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid color-mix(in srgb, currentColor 40%, transparent);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.pill .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.pill.is-live .dot { animation: pulse 1.6s ease-in-out infinite; }
+.meta-group { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.run-chip {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-soft);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  padding: 3px 10px;
+  border-radius: 8px;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.times { font-family: var(--mono); font-size: 12px; color: var(--dim); }
+.theme-btn {
+  appearance: none;
+  background: var(--panel-2);
+  color: var(--ink-soft);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.theme-btn:hover { background: var(--panel-hover); border-color: var(--cobalt); }
+
+.wrap { max-width: 1460px; margin: 0 auto; padding: 18px 22px 32px; }
+@media (max-width: 720px) { .wrap { padding: 12px 14px 24px; } }
+
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+@media (max-width: 960px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .kpis { grid-template-columns: 1fr; } }
+.kpi {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 15px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); font-weight: 600; }
+.kpi-val { font-family: var(--mono); font-size: 20px; font-weight: 700; color: var(--ink); display: flex; align-items: baseline; gap: 8px; }
+.kpi-sub { font-size: 12px; color: var(--dim); font-family: var(--mono); }
+.prog { height: 5px; border-radius: 999px; background: var(--panel-2); overflow: hidden; margin-top: 6px; }
+.prog > span { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--cobalt), var(--done)); transition: width 0.4s ease; }
+
+main { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 16px; }
+@media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+section.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px;
+  min-width: 0;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+}
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.panel-head h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--periwinkle);
+  margin: 0;
+  font-weight: 700;
+}
+.panel-hint { font-size: 12px; color: var(--dim); }
+.focus-pill {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--periwinkle);
+  background: var(--cobalt-soft);
+  border: 1px solid color-mix(in srgb, var(--cobalt) 45%, transparent);
+  padding: 2px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.focus-pill.show { display: inline-flex; }
+
+#graph-box {
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-soft);
+  overflow: hidden;
+}
 #graph svg { width: 100%; height: auto; display: block; }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--dim); margin-top: 6px; }
-.legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
-.feed { font-family: var(--mono); font-size: 12px; max-height: 420px; overflow: auto; }
-.feed div { padding: 2px 0; border-bottom: 1px dashed var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
-.feed .t, .t { color: var(--dim); margin-right: 8px; }
-.warn { color: var(--held); }
-#cards { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
-.card { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--work); border-radius: 10px; padding: 10px 12px; min-width: 0; transition: box-shadow .3s; }
-.card.focus { box-shadow: 0 0 0 2px var(--work); }
-.card .top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
-.card .name { font-weight: 650; font-family: var(--mono); }
-.card .state { font-size: 12px; text-align: right; overflow-wrap: anywhere; }
-.card .nums { font-family: var(--mono); font-size: 11px; color: var(--dim); margin: 4px 0 6px; }
-.card ol { list-style: none; margin: 0; padding: 0; font-family: var(--mono); font-size: 12px; }
-.card li { padding: 2px 0; display: flex; gap: 8px; min-width: 0; }
-.card li .w { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 11.5px;
+  color: var(--dim);
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { display: inline-block; width: 16px; height: 3px; border-radius: 2px; }
+
+.filter-tabs { display: inline-flex; gap: 4px; background: var(--panel-2); padding: 3px; border-radius: 8px; border: 1px solid var(--line-soft); }
+.filter-tabs button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.filter-tabs button.active { background: var(--cobalt); color: #fff; }
+
+.feed {
+  font-family: var(--mono);
+  font-size: 12px;
+  max-height: 450px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 4px;
+}
+.feed-row {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-soft);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+.feed-row.warn {
+  border-color: color-mix(in srgb, var(--held) 45%, transparent);
+  background: color-mix(in srgb, var(--held) 9%, var(--panel-2));
+  color: var(--held);
+}
+.feed-row .t { color: var(--dim); flex: none; font-size: 11px; }
+.feed-row .tag {
+  flex: none;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--cobalt-soft);
+  color: var(--periwinkle);
+}
+.feed-row.warn .tag { background: color-mix(in srgb, var(--held) 22%, transparent); color: var(--held); }
+
+.cards-head {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 4px;
+}
+.cards-head h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--periwinkle); margin: 0; font-weight: 700; }
+#cards {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 14px;
+}
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--c, var(--work));
+  border-radius: 12px;
+  padding: 13px 14px;
+  min-width: 0;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.card:hover { transform: translateY(-1px); border-color: color-mix(in srgb, var(--c, var(--cobalt)) 60%, var(--line)); }
+.card.focus {
+  box-shadow: 0 0 0 2px var(--cobalt), var(--shadow);
+  border-color: var(--cobalt);
+}
+.card .top { display: flex; justify-content: space-between; gap: 10px; align-items: center; margin-bottom: 6px; }
+.card .name-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.card .sdot { width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--work)); flex: none; }
+.card .name { font-weight: 700; font-family: var(--mono); font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card .state {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--c, var(--work));
+  background: color-mix(in srgb, var(--c, var(--work)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c, var(--work)) 32%, transparent);
+  white-space: nowrap;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card .nums { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 9px; }
+.chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+  background: var(--panel-2);
+  border: 1px solid var(--line-soft);
+  padding: 1px 7px;
+  border-radius: 6px;
+}
+.card ol {
+  list-style: none;
+  margin: 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line-soft);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  max-height: 210px;
+  overflow: auto;
+}
+.card li { padding: 3px 4px; border-radius: 5px; display: flex; gap: 7px; min-width: 0; align-items: baseline; }
+.card li:first-child { background: var(--panel-2); }
+.card li:first-child .w { font-weight: 600; color: var(--ink); }
+.card li .t { color: var(--dim); font-size: 10.5px; flex: none; }
+.card li .w { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--ink-soft); }
 .card li.say .w { color: var(--dim); font-style: italic; white-space: normal; }
-.card li:first-child .w { font-weight: 600; }
-.k { flex: none; width: 1.3em; text-align: center; color: var(--dim); }
-.tone-work { --c: var(--work); } .tone-wait { --c: var(--wait); } .tone-held { --c: var(--held); }
-.tone-fail { --c: var(--fail); } .tone-done { --c: var(--done); }
-.card[class*="tone-"] { border-left-color: var(--c); }
-.state[class*="tone-"] { color: var(--c); }
-.empty { color: var(--dim); font-style: italic; }
-@keyframes dash { to { stroke-dashoffset: -16; } }
+.k { flex: none; width: 1.2em; text-align: center; color: var(--periwinkle); }
+.tone-work { --c: var(--work); }
+.tone-wait { --c: var(--wait); }
+.tone-held { --c: var(--held); }
+.tone-fail { --c: var(--fail); }
+.tone-done { --c: var(--done); }
+.empty { color: var(--dim); font-style: italic; padding: 8px 4px; font-size: 12.5px; }
+@keyframes dash { to { stroke-dashoffset: -20; } }
 .waitedge { animation: dash 1s linear infinite; }
-@keyframes pulse { 50% { opacity: .35; } }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .pulse { animation: pulse 1.6s ease-in-out infinite; }
 </style>
 </head>
 <body>
 <header>
-  <h1>seamlock</h1>
-  <span class="pill" id="status">connecting</span>
-  <span class="stat" id="times"></span>
-  <span class="stat" id="fin"></span>
-  <span class="run" id="run"></span>
+  <div class="brand-group">
+    <a class="brand" href="https://seamlock.io" target="_blank" rel="noreferrer">
+      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="3" y="3" width="4" height="18" rx="1.5" fill="#2f4bff"/>
+        <rect x="10" y="3" width="4" height="7" rx="1.5" fill="#a9bbff"/>
+        <rect x="10" y="14" width="4" height="7" rx="1.5" fill="#a9bbff"/>
+        <rect x="17" y="3" width="4" height="18" rx="1.5" fill="#2f4bff"/>
+      </svg>
+      <h1>Seamlock</h1>
+    </a>
+    <span class="live-tag">Live Watch</span>
+    <span class="pill" id="status"><span class="dot"></span><span id="status-txt">connecting</span></span>
+  </div>
+  <div class="meta-group">
+    <span class="run-chip" id="run" title="Active run">—</span>
+    <span class="times" id="times"></span>
+    <button class="theme-btn" id="theme-btn" type="button" title="Toggle light/dark theme">Light</button>
+  </div>
 </header>
-<main>
-  <section id="graph"><h2>Agents and coordination <span style="text-transform:none;letter-spacing:0;font-weight:400">· click an agent to see its links</span></h2><svg id="svg" viewBox="0 0 640 460" role="img" aria-label="Coordination graph"></svg>
-    <div class="legend" id="legend"></div></section>
-  <section><h2>Coordination feed</h2><div class="feed" id="feed"><div class="empty">No coordination events yet.</div></div></section>
-  <div id="cards"></div>
-</main>
+
+<div class="wrap">
+  <div class="kpis">
+    <div class="kpi">
+      <span class="kpi-label">Progress</span>
+      <span class="kpi-val" id="kpi-prog">0 / 0</span>
+      <span class="kpi-sub" id="kpi-prog-sub">agents finished</span>
+      <div class="prog"><span id="kpi-bar" style="width:0%"></span></div>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Active Now</span>
+      <span class="kpi-val" id="kpi-active">0</span>
+      <span class="kpi-sub" id="kpi-active-sub">0 working · 0 waiting</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Agent Activity</span>
+      <span class="kpi-val" id="kpi-edits">0 edits</span>
+      <span class="kpi-sub" id="kpi-tools">0 tool calls</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Coordination</span>
+      <span class="kpi-val" id="kpi-coord">0 links</span>
+      <span class="kpi-sub" id="kpi-warn">0 warnings</span>
+    </div>
+  </div>
+
+  <main>
+    <section class="panel" id="graph">
+      <div class="panel-head">
+        <h2>Coordination Graph</h2>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span class="panel-hint" id="graph-hint">Click any agent to focus its links</span>
+          <span class="focus-pill" id="focus-pill" onclick="pick(focus)"></span>
+        </div>
+      </div>
+      <div id="graph-box">
+        <svg id="svg" viewBox="0 0 660 440" role="img" aria-label="Coordination graph"></svg>
+      </div>
+      <div class="legend" id="legend"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Coordination Feed</h2>
+        <div class="filter-tabs" id="feed-tabs">
+          <button type="button" class="active" data-f="all">All</button>
+          <button type="button" data-f="coord">Events</button>
+          <button type="button" data-f="warn">Warnings</button>
+        </div>
+      </div>
+      <div class="feed" id="feed"><div class="empty">No coordination events yet.</div></div>
+    </section>
+
+    <div class="cards-head">
+      <h2>Agents</h2>
+      <span class="panel-hint" id="cards-sub"></span>
+    </div>
+    <div id="cards"></div>
+  </main>
+</div>
+
 <script>
 const KINDS = { "yields": "yields", "combined": "combined", "hand-off": "handoff", "merge": "merge", "negotiate": "negotiate", "fails together": "together" };
 const ICON = { shell: "$", read: "◧", edit: "✎", search: "⌕", web: "⇣", plan: "☰", say: "“", other: "•" };
@@ -83,23 +471,50 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "
 const mmss = t => { t = Math.max(0, Math.floor(t || 0)); return String(Math.floor(t / 60)).padStart(2, "0") + ":" + String(t % 60).padStart(2, "0"); };
 const ago = (now, ms) => mmss((now - ms) / 1000);
 const css = n => getComputedStyle(document.documentElement).getPropertyValue("--" + n).trim();
+
 let focus = null;
+let feedFilter = "all";
+let last = null;
+
+// Theme persistence (defaults to dark seamlock.io canvas)
+const themeBtn = document.getElementById("theme-btn");
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  themeBtn.textContent = t === "dark" ? "Light" : "Dark";
+  try { localStorage.setItem("seamlock-theme", t); } catch {}
+  if (last) render(last);
+}
+try {
+  const saved = localStorage.getItem("seamlock-theme");
+  if (saved === "light" || saved === "dark") applyTheme(saved);
+} catch {}
+themeBtn.addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme") || "dark";
+  applyTheme(cur === "dark" ? "light" : "dark");
+});
+
+document.getElementById("feed-tabs").addEventListener("click", e => {
+  const b = e.target.closest("button[data-f]");
+  if (!b) return;
+  feedFilter = b.dataset.f;
+  for (const btn of document.querySelectorAll("#feed-tabs button")) btn.classList.toggle("active", btn === b);
+  if (last) feed(last);
+});
 
 document.getElementById("legend").innerHTML =
   [["waits for", "wait"], ...Object.entries(KINDS)].map(([label, v]) => `<span><i style="background:var(--${v})"></i>${label}</span>`).join("");
 
 function graph(s) {
   const svg = document.getElementById("svg");
-  const W = 640, H = 460, cx = W / 2, cy = H / 2 - 8, n = s.agents.length;
-  const R = n <= 1 ? 0 : Math.min(175, 60 + n * 11);
+  const W = 660, H = 440, cx = W / 2, cy = H / 2 - 4, n = s.agents.length;
+  const R = n <= 1 ? 0 : Math.min(168, 66 + n * 11);
   const pos = {};
   s.agents.forEach((a, i) => {
     const ang = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(n, 1);
     pos[a.name] = [cx + R * Math.cos(ang), cy + R * Math.sin(ang)];
   });
-  const r = n > 10 ? 16 : 20;
-  // One line per pair of agents: thickness for how much they coordinated,
-  // colour and arrow for the latest kind, brightness for how recent it was.
+  const r = n > 10 ? 17 : 21;
+
   const pairs = {};
   for (const e of s.edges) {
     if (!pos[e.from] || !pos[e.to]) continue;
@@ -109,96 +524,189 @@ function graph(s) {
     if (e.last >= p.last) { p.last = e.last; p.latest = e; }
   }
   const t = s.clock;
-  const fresh = last => s.done ? 0.55 : Math.max(0.18, 1 - Math.max(0, t - last) / 300);
+  const fresh = lastT => s.done ? 0.65 : Math.max(0.22, 1 - Math.max(0, t - lastT) / 300);
   const ends = (a, b, pad) => {
     const [x1, y1] = pos[a], [x2, y2] = pos[b];
     const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy) || 1;
-    return [x1 + dx / len * (r + 2), y1 + dy / len * (r + 2), x2 - dx / len * (r + pad), y2 - dy / len * (r + pad), dx / len, dy / len];
+    return [x1 + dx / len * (r + 3), y1 + dy / len * (r + 3), x2 - dx / len * (r + pad), y2 - dy / len * (r + pad), dx / len, dy / len, len];
   };
-  let out = `<defs>${["wait", ...Object.values(KINDS)].map(k =>
-    `<marker id="m-${k}" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto"><path d="M0,1L9,5L0,9z" fill="${css(k)}"/></marker>`).join("")}</defs>`;
+
+  let out = `<defs>
+    <pattern id="dotgrid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" fill="${css("line")}" opacity="0.6"/>
+    </pattern>
+    ${["wait", ...Object.values(KINDS)].map(k =>
+      `<marker id="m-${k}" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto"><path d="M0,1.2L9,5L0,8.8z" fill="${css(k)}"/></marker>`).join("")}
+  </defs>
+  <rect width="${W}" height="${H}" fill="url(#dotgrid)"/>`;
+
+  if (n > 1) {
+    out += `<circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="${css("line")}" stroke-dasharray="3 6" opacity="0.55"/>`;
+  }
+
   const touches = (p, name) => p.items.some(e => e.from === name || e.to === name);
   for (const p of Object.values(pairs).sort((a, b) => a.last - b.last)) {
     const e = p.latest, k = KINDS[e.kind] || "merge";
-    const [sx, sy, ex, ey] = ends(e.from, e.to, 5);
-    const op = focus ? (touches(p, focus) ? 0.95 : 0.06) : fresh(p.last);
+    const [sx, sy, ex, ey, ux, uy, len] = ends(e.from, e.to, 7);
+    const op = focus ? (touches(p, focus) ? 0.96 : 0.08) : fresh(p.last);
     const tip = p.items.map(i => `${i.from} → ${i.to}: ${i.kind} ×${i.count}`).join("\n");
-    out += `<line x1="${sx}" y1="${sy}" x2="${ex}" y2="${ey}" stroke="${css(k)}" stroke-width="${(1 + Math.log2(p.total + 1) * 1.2).toFixed(1)}" stroke-linecap="round" opacity="${op.toFixed(2)}" marker-end="url(#m-${k})"><title>${esc(tip)}</title></line>`;
+    // Gentle inward curve toward center for clean readability
+    const mx = (sx + ex) / 2, my = (sy + ey) / 2;
+    const bend = Math.min(28, len * 0.1);
+    const qx = mx + (cx - mx) * 0.16 - uy * bend * 0.25;
+    const qy = my + (cy - my) * 0.16 + ux * bend * 0.25;
+    const sw = (1.4 + Math.log2(p.total + 1) * 1.15).toFixed(1);
+    out += `<path d="M${sx.toFixed(1)},${sy.toFixed(1)} Q${qx.toFixed(1)},${qy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}" fill="none" stroke="${css(k)}" stroke-width="${sw}" stroke-linecap="round" opacity="${op.toFixed(2)}" marker-end="url(#m-${k})"><title>${esc(tip)}</title></path>`;
   }
+
   for (const w of s.waits) {
     if (!pos[w.from] || !pos[w.to]) continue;
-    const [sx, sy, ex, ey, ux, uy] = ends(w.from, w.to, 5);
-    const ox = -uy * 6, oy = ux * 6;
+    const [sx, sy, ex, ey, ux, uy] = ends(w.from, w.to, 7);
+    const ox = -uy * 7, oy = ux * 7;
     out += `<line class="waitedge" x1="${sx + ox}" y1="${sy + oy}" x2="${ex + ox}" y2="${ey + oy}" stroke="${css("wait")}" stroke-width="2.5" stroke-dasharray="6 4" marker-end="url(#m-wait)"><title>${esc(w.from)} waits for ${esc(w.to)} (${esc(w.why)})</title></line>`;
   }
+
   for (const a of s.agents) {
     const [x, y] = pos[a.name];
     const c = css(a.tone);
     const linked = Object.values(pairs).some(p => touches(p, focus) && touches(p, a.name));
-    const op = focus && focus !== a.name && !linked ? 0.3 : 1;
+    const op = focus && focus !== a.name && !linked ? 0.25 : 1;
     const live = a.tone === "work" && !s.done;
-    const last = a.recent[0];
-    const icon = a.tone === "done" ? "✓" : a.tone === "fail" ? "!" : ICON[last?.kind] || "…";
+    const lastAct = a.recent[0];
+    const icon = a.tone === "done" ? "✓" : a.tone === "fail" ? "!" : ICON[lastAct?.kind] || "·";
     const below = y >= cy - 1;
-    const ly = below ? y + r + 15 : y - r - 8;
+    const ly = below ? y + r + 16 : y - r - 10;
+    const glow = live ? `<circle cx="${x}" cy="${y}" r="${r + 6}" fill="none" stroke="${c}" stroke-width="2" opacity="0.28" class="pulse"/>` : "";
+    const ring = focus === a.name ? `<circle cx="${x}" cy="${y}" r="${r + 5}" fill="none" stroke="${css("cobalt")}" stroke-width="2.5"/>` : "";
     out += `<g style="cursor:pointer" opacity="${op}" onclick="pick('${esc(a.name)}')">
-      <circle cx="${x}" cy="${y}" r="${r}" fill="${css("panel")}" stroke="${c}" stroke-width="3.5" ${live ? 'class="pulse"' : ""}/>
+      ${glow}${ring}
+      <circle cx="${x}" cy="${y}" r="${r}" fill="${css("panel")}" stroke="${c}" stroke-width="3.2"/>
       <text x="${x}" y="${y + 4.5}" text-anchor="middle" font-size="13" font-weight="700" style="font-family:var(--mono)" fill="${c}">${esc(icon)}</text>
-      <text x="${x}" y="${ly}" text-anchor="middle" font-size="11.5" font-weight="600" fill="${css("ink")}" stroke="${css("panel")}" stroke-width="4" paint-order="stroke">${esc(a.name)}</text>
-      <title>${esc(a.name)}: ${esc(a.state)}${last ? "\n" + esc(last.what) : ""}</title></g>`;
+      <text x="${x}" y="${ly}" text-anchor="middle" font-size="11.5" font-weight="650" style="font-family:var(--mono)" fill="${css("ink")}" stroke="${css("panel-2")}" stroke-width="4.5" paint-order="stroke">${esc(a.name)}</text>
+      <title>${esc(a.name)}: ${esc(a.state)}${lastAct ? "\n" + esc(lastAct.what) : ""}</title>
+    </g>`;
   }
-  if (!n) out += `<text x="${cx}" y="${cy}" text-anchor="middle" fill="${css("dim")}">waiting for agents…</text>`;
+  if (!n) {
+    out += `<text x="${cx}" y="${cy}" text-anchor="middle" font-size="13" fill="${css("dim")}" style="font-family:var(--mono)">Waiting for agents…</text>`;
+  }
   svg.innerHTML = out;
+
+  const fp = document.getElementById("focus-pill");
+  const gh = document.getElementById("graph-hint");
+  if (focus) {
+    fp.textContent = `${focus} ×`;
+    fp.classList.add("show");
+    gh.style.display = "none";
+  } else {
+    fp.classList.remove("show");
+    gh.style.display = "";
+  }
 }
 
 function cards(s) {
   const el = document.getElementById("cards");
+  document.getElementById("cards-sub").textContent = `${s.agents.length} visible`;
+  if (!s.agents.length) {
+    el.innerHTML = `<div class="empty">No active agents recorded yet.</div>`;
+    return;
+  }
   el.innerHTML = s.agents.map(a => {
-    const nums = [["tools", a.tools], ["edits", a.edits], ["steps", a.steps], ["notices", a.notices], ["blocks", a.blocks],
-      ["hand-offs", a.handoffs], ["combined", a.combined], ["merges", a.merges]].filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(" · ");
+    const chips = [
+      ["edits", a.edits], ["tools", a.tools], ["steps", a.steps], ["notices", a.notices],
+      ["blocks", a.blocks], ["hand-offs", a.handoffs], ["combined", a.combined], ["merges", a.merges]
+    ].filter(([, v]) => v).map(([k, v]) => `<span class="chip">${v} ${k}</span>`).join("");
     const items = a.recent.length ? a.recent.map(r =>
       `<li class="${r.kind}"><span class="t">${s.done && r.t != null ? mmss(r.t) : ago(s.now_ms, r.ms)}</span><span class="k">${ICON[r.kind] || "•"}</span><span class="w" title="${esc(r.what)}">${esc(r.what)}</span></li>`).join("")
       : `<li class="empty">no actions recorded yet</li>`;
     return `<div class="card tone-${a.tone}${focus === a.name ? " focus" : ""}" id="card-${esc(a.name)}" onclick="pick('${esc(a.name)}')">
-      <div class="top"><span class="name">${esc(a.name)}</span><span class="state tone-${a.tone}">${esc(a.state)}</span></div>
-      <div class="nums">${nums || "&nbsp;"}</div><ol>${items}</ol></div>`;
+      <div class="top">
+        <div class="name-wrap"><span class="sdot"></span><span class="name" title="${esc(a.name)}">${esc(a.name)}</span></div>
+        <span class="state tone-${a.tone}" title="${esc(a.state)}">${esc(a.state)}</span>
+      </div>
+      <div class="nums">${chips || `<span class="chip">idle</span>`}</div>
+      <ol>${items}</ol>
+    </div>`;
   }).join("");
 }
 
-function feed(s) {
-  const rows = [...s.warnings.map(w => ({ ...w, warn: true })), ...s.feed]
-    .filter((x, i, a) => a.findIndex(y => y.t === x.t && y.text === x.text) === i)
-    .sort((a, b) => b.t - a.t);
-  document.getElementById("feed").innerHTML = rows.length
-    ? rows.map(r => `<div class="${r.warn ? "warn" : ""}"><span class="t">${mmss(r.t)}</span>${esc(r.text)}</div>`).join("")
-    : `<div class="empty">No coordination events yet.</div>`;
+function classifyFeed(text, isWarn) {
+  if (isWarn) return "warn";
+  const l = text.toLowerCase();
+  if (l.includes("merge")) return "merge";
+  if (l.includes("yield")) return "yield";
+  if (l.includes("hand-off") || l.includes("handoff")) return "handoff";
+  if (l.includes("contract")) return "contract";
+  if (l.includes("wait")) return "wait";
+  return "event";
 }
 
-let last = null;
+function feed(s) {
+  let rows = [...s.warnings.map(w => ({ ...w, warn: true })), ...s.feed]
+    .filter((x, i, a) => a.findIndex(y => y.t === x.t && y.text === x.text) === i)
+    .sort((a, b) => b.t - a.t);
+  if (feedFilter === "warn") rows = rows.filter(r => r.warn);
+  else if (feedFilter === "coord") rows = rows.filter(r => !r.warn);
+  document.getElementById("feed").innerHTML = rows.length
+    ? rows.map(r => `<div class="feed-row${r.warn ? " warn" : ""}"><span class="t">${mmss(r.t)}</span><span class="tag">${classifyFeed(r.text, r.warn)}</span><span>${esc(r.text)}</span></div>`).join("")
+    : `<div class="empty">No matching coordination events.</div>`;
+}
+
 function render(s) {
   last = s;
   const tm = ms => new Date(ms).toLocaleTimeString([], { hour12: false });
-  const dur = t => { t = Math.max(0, Math.floor(t)); return t < 60 ? `${t}s` : t < 3600 ? `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, "0")}s` : `${Math.floor(t / 3600)}h ${String(Math.floor(t / 60) % 60).padStart(2, "0")}m`; };
+  const dur = t => {
+    t = Math.max(0, Math.floor(t));
+    return t < 60 ? `${t}s` : t < 3600 ? `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, "0")}s` : `${Math.floor(t / 3600)}h ${String(Math.floor(t / 60) % 60).padStart(2, "0")}m`;
+  };
   const live = s.status === "running";
+  const elapsed = dur(live && s.start_ms ? (s.now_ms - s.start_ms) / 1000 : s.clock);
   const parts = [];
   if (s.start_ms) parts.push(`started ${tm(s.start_ms)}`);
-  if (s.start_ms && !live) parts.push(`ended ${tm(s.start_ms + s.clock * 1000)}`);
-  parts.push(`now ${tm(s.now_ms)}`);
-  parts.push(`elapsed ${dur(live && s.start_ms ? (s.now_ms - s.start_ms) / 1000 : s.clock)}`);
+  parts.push(`elapsed ${elapsed}`);
   document.getElementById("times").textContent = parts.join(" · ");
+
   const st = document.getElementById("status");
-  st.textContent = s.status;
-  st.style.color = css(s.done ? "done" : s.status === "running" ? "work" : "held");
-  document.getElementById("fin").textContent = `${s.finished}/${s.total} finished`;
-  document.getElementById("run").textContent = s.title;
-  document.title = `${s.finished}/${s.total} · Seamlock live`;
-  graph(s); cards(s); feed(s);
+  document.getElementById("status-txt").textContent = s.status;
+  st.style.color = css(s.done ? "done" : live ? "done" : "held");
+  st.classList.toggle("is-live", live && !s.done);
+
+  const runEl = document.getElementById("run");
+  runEl.textContent = s.title || "seamlock";
+  runEl.title = s.run || s.title || "";
+  document.title = `${s.finished}/${s.total} · ${s.title || "Seamlock"} · Live Watch`;
+
+  // KPIs
+  const total = s.total || s.agents.length;
+  const pct = total > 0 ? Math.round((s.finished / total) * 100) : 0;
+  document.getElementById("kpi-prog").textContent = `${s.finished} / ${total}`;
+  document.getElementById("kpi-prog-sub").textContent = `${pct}% complete`;
+  document.getElementById("kpi-bar").style.width = `${pct}%`;
+
+  const working = s.agents.filter(a => a.tone === "work").length;
+  const waiting = s.agents.filter(a => a.tone === "wait" || a.tone === "held").length;
+  document.getElementById("kpi-active").textContent = String(working + waiting);
+  document.getElementById("kpi-active-sub").textContent = `${working} working · ${waiting} waiting`;
+
+  const edits = s.agents.reduce((acc, a) => acc + (a.edits || 0), 0);
+  const tools = s.agents.reduce((acc, a) => acc + (a.tools || 0), 0);
+  document.getElementById("kpi-edits").textContent = `${edits} edits`;
+  document.getElementById("kpi-tools").textContent = `${tools} tool calls`;
+
+  const links = s.edges.reduce((acc, e) => acc + (e.count || 1), 0);
+  document.getElementById("kpi-coord").textContent = `${links} links`;
+  document.getElementById("kpi-warn").textContent = `${s.warnings.length} warnings · ${s.waits.length} active waits`;
+
+  graph(s);
+  cards(s);
+  feed(s);
 }
+
 function pick(name) {
   focus = focus === name ? null : name;
   if (last) render(last);
   if (focus) document.getElementById("card-" + focus)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
+
 async function tick() {
   try {
     const r = await fetch("/state", { cache: "no-store" });
@@ -206,7 +714,9 @@ async function tick() {
     if (s.agents) render(s);
   } catch (e) {
     const st = document.getElementById("status");
-    st.textContent = "viewer stopped"; st.style.color = css("held");
+    document.getElementById("status-txt").textContent = "viewer stopped";
+    st.style.color = css("held");
+    st.classList.remove("is-live");
   }
   setTimeout(tick, 1000);
 }

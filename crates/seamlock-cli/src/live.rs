@@ -413,11 +413,36 @@ pub struct State {
     pub ambient: bool,
     /// Last hook timestamp for each dynamically registered ambient session (used for idle eviction).
     ambient_last_seen: BTreeMap<String, Instant>,
+    /// Local agent-to-agent messages (`seamlock_say` / `seamlock say`).
+    messages: Vec<PeerMessage>,
+    next_msg_id: u64,
+    /// Declared working intents per local agent (`seamlock_intent`).
+    intents: BTreeMap<String, PeerIntent>,
     /// Last fails-together verdict per agent, keyed by (snapshot, peers).
     together_cache: HashMap<String, (String, crate::together::Verdict)>,
     revisions: HashMap<String, Arc<Snapshot>>,
     log: Option<std::fs::File>,
     started: Instant,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerMessage {
+    pub id: u64,
+    pub t_ms: i64,
+    pub from: String,
+    pub to: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerIntent {
+    pub agent: String,
+    pub summary: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    pub updated_ms: i64,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -467,6 +492,9 @@ impl State {
             lean: false,
             ambient: false,
             ambient_last_seen: BTreeMap::new(),
+            messages: Vec::new(),
+            next_msg_id: 0,
+            intents: BTreeMap::new(),
             together_cache: HashMap::new(),
             revisions: HashMap::new(),
             log,
@@ -1580,7 +1608,15 @@ pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (Stri
     }
     if matches!(
         event,
-        "SessionStart" | "PreToolUse" | "PostToolUse" | "UserPromptSubmit" | "Stop" | "Negotiate" | "Ack"
+        "SessionStart"
+            | "PreToolUse"
+            | "PostToolUse"
+            | "UserPromptSubmit"
+            | "Stop"
+            | "Negotiate"
+            | "Ack"
+            | "Say"
+            | "Intent"
     ) {
         ensure_ambient_agent(shared, agent, input);
     }
@@ -1591,6 +1627,9 @@ pub fn handle(shared: &Shared, agent: &str, event: &str, input: &Value) -> (Stri
         "Stop" => stop(shared, agent, input),
         "Negotiate" => negotiate(shared, agent, input),
         "Ack" => explicit_ack(shared, agent, input),
+        "Say" => peer_say(shared, agent, input),
+        "Intent" => peer_intent(shared, agent, input),
+        "Messages" => peer_messages(shared, agent, input),
         "Status" => live_status(shared),
         _ => (String::new(), 0),
     }
@@ -1884,6 +1923,212 @@ enum FileExistenceGate {
     Block { kind: &'static str, reason: String },
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn peer_say(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
+    let text = input
+        .get("message")
+        .or_else(|| input.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if text.is_empty() {
+        return (json!({ "ok": false, "error": "message is required" }).to_string(), 1);
+    }
+    let to_raw = input.get("to").and_then(Value::as_str).unwrap_or("all").trim();
+    let to = if to_raw.is_empty() || to_raw == "*" {
+        "all".to_owned()
+    } else {
+        to_raw.to_owned()
+    };
+    let mut st = shared.lock().expect("state");
+    st.next_msg_id += 1;
+    let id = st.next_msg_id;
+    let msg = PeerMessage {
+        id,
+        t_ms: now_ms(),
+        from: agent.to_owned(),
+        to: to.clone(),
+        text: text.clone(),
+    };
+    st.messages.push(msg.clone());
+    if st.messages.len() > 200 {
+        let drop_n = st.messages.len() - 200;
+        st.messages.drain(0..drop_n);
+    }
+    let note = format!("[seamlock] message from `{agent}` (to `{to}`): {text}");
+    let mut delivered_to: Vec<String> = Vec::new();
+    for (name, a) in st.agents.iter_mut() {
+        if name == agent {
+            continue;
+        }
+        if to == "all" || name == &to || name.contains(&to) {
+            a.file_notes.push(note.clone());
+            delivered_to.push(name.clone());
+        }
+    }
+    let short: String = text.chars().take(72).collect();
+    log_ambient_action(&mut st, agent, "say", format!("to {to}: {short}"));
+    st.log(
+        "say",
+        json!({ "id": id, "from": agent, "to": to, "text": text, "delivered_to": delivered_to }),
+    );
+    (
+        json!({
+            "ok": true,
+            "id": id,
+            "from": agent,
+            "to": to,
+            "delivered_to": delivered_to,
+        })
+        .to_string(),
+        0,
+    )
+}
+
+fn peer_intent(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
+    let summary = input
+        .get("summary")
+        .or_else(|| input.get("task"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let files: Vec<String> = input
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let symbols: Vec<String> = input
+        .get("symbols")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if summary.is_empty() && files.is_empty() && symbols.is_empty() {
+        return (
+            json!({ "ok": false, "error": "summary, files, or symbols is required" }).to_string(),
+            1,
+        );
+    }
+    let mut st = shared.lock().expect("state");
+    let intent = PeerIntent {
+        agent: agent.to_owned(),
+        summary: summary.clone(),
+        files: files.clone(),
+        symbols: symbols.clone(),
+        updated_ms: now_ms(),
+    };
+    st.intents.insert(agent.to_owned(), intent.clone());
+
+    let mut overlaps: Vec<Value> = Vec::new();
+    let peer_intents: Vec<PeerIntent> = st.intents.values().filter(|p| p.agent != agent).cloned().collect();
+    for p in &peer_intents {
+        let shared_files: Vec<String> = files
+            .iter()
+            .filter(|f| p.files.iter().any(|pf| pf == *f))
+            .cloned()
+            .collect();
+        let shared_syms: Vec<String> = symbols
+            .iter()
+            .filter(|s| p.symbols.iter().any(|ps| ps == *s))
+            .cloned()
+            .collect();
+        if !shared_files.is_empty() || !shared_syms.is_empty() {
+            overlaps.push(json!({
+                "peer": p.agent,
+                "summary": p.summary,
+                "files": shared_files,
+                "symbols": shared_syms,
+            }));
+        }
+    }
+    // Also check live touched_files of active peers without declared intents.
+    for (name, a) in &st.agents {
+        if name == agent {
+            continue;
+        }
+        let shared_files: Vec<String> = files.iter().filter(|f| a.touched_files.contains(*f)).cloned().collect();
+        if !shared_files.is_empty()
+            && !overlaps
+                .iter()
+                .any(|o| o.get("peer").and_then(Value::as_str) == Some(name.as_str()))
+        {
+            overlaps.push(json!({
+                "peer": name,
+                "summary": "(actively editing)",
+                "files": shared_files,
+                "symbols": [],
+            }));
+        }
+    }
+    let short: String = summary.chars().take(72).collect();
+    log_ambient_action(&mut st, agent, "intent", format!("Intent: {short}"));
+    st.log(
+        "intent",
+        json!({ "agent": agent, "summary": summary, "files": files, "symbols": symbols }),
+    );
+    let recent_messages: Vec<PeerMessage> = st
+        .messages
+        .iter()
+        .filter(|m| m.from != agent && (m.to == "all" || m.to == agent || agent.contains(&m.to)))
+        .rev()
+        .take(10)
+        .cloned()
+        .collect();
+    (
+        json!({
+            "ok": true,
+            "intent": intent,
+            "overlaps": overlaps,
+            "peer_intents": peer_intents,
+            "recent_messages": recent_messages,
+        })
+        .to_string(),
+        0,
+    )
+}
+
+fn peer_messages(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
+    let since_id = input.get("since_id").and_then(Value::as_u64).unwrap_or(0);
+    let st = shared.lock().expect("state");
+    let messages: Vec<&PeerMessage> = st
+        .messages
+        .iter()
+        .filter(|m| {
+            m.id > since_id
+                && (agent.is_empty() || m.to == "all" || m.to == agent || m.from == agent || agent.contains(&m.to))
+        })
+        .collect();
+    let intents: Vec<&PeerIntent> = st.intents.values().collect();
+    (
+        json!({
+            "ok": true,
+            "messages": messages,
+            "intents": intents,
+        })
+        .to_string(),
+        0,
+    )
+}
+
 fn live_status(shared: &Shared) -> (String, i32) {
     let mut st = shared.lock().expect("state");
     prune_stale_ambient(&mut st);
@@ -1903,6 +2148,8 @@ fn live_status(shared: &Shared) -> (String, i32) {
             })
         })
         .collect();
+    let recent_messages: Vec<&PeerMessage> = st.messages.iter().rev().take(20).collect();
+    let intents: Vec<&PeerIntent> = st.intents.values().collect();
     (
         json!({
             "mode": st.mode,
@@ -1911,6 +2158,8 @@ fn live_status(shared: &Shared) -> (String, i32) {
             "file_owners": st.file_owners,
             "file_deleted_by": st.file_deleted_by,
             "file_added_by": st.file_added_by,
+            "intents": intents,
+            "messages": recent_messages,
         })
         .to_string(),
         0,

@@ -2,6 +2,23 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.38] - 2026-12-14
+
+### Added
+- **Local multi-agent pairing & messaging (`seamlock pair`, `seamlock say`):** pair two local agents in isolated linked worktrees sharing one Seamlock daemon (`/pair claude opencode`), and send live messages between local sessions (`seamlock say <agent|all> <message>`).
+- **Upgraded interactive TUI hub (`hub.rs`):**
+  - Priority-ordered, scrollable `/` slash-command dropdown (most useful commands first, prefix-first matching, adaptive viewport scrolling with `↑/↓ scroll (X–Y of N)`).
+  - Expanded, scrollable Main Menu (`ACTIONS`) with Live Watch (Terminal), Live Watch (Browser), Open a repo, Launch agent, Pair two agents, Start/Stop Seamlock, Setup editors, Refresh status, Updates, and CLI Reference.
+  - `/repos` now highlights repositories with active working agents (`✦ [N working]`), sorted to the top, and selecting a repo lets you jump straight into **Live Watch** or **Open in Seamlock** without forcing an agent launch.
+- **Redesigned Live Watch web dashboard (`watch.html`):** dark-first `seamlock.io` palette with Light/Dark toggle, custom SVG seam mark, 4 live KPI cards, curved Bezier coordination graph with dot-grid and focus pill, filterable coordination feed, and upgraded agent cards.
+
+### Fixed
+- **Schema & HTTP route support (35/35 parallel-branch probes passing, 0 false alarms):**
+  - **SQL:** extracts `CREATE [OR REPLACE] [TEMP|MATERIALIZED] VIEW` and `CREATE TYPE ... AS ENUM`; adds structured `Signature` on `CREATE TABLE` (nullable/default vs required `NOT NULL`) and `FROM`/`JOIN`/`INTO`/`UPDATE`/`REFERENCES` table references.
+  - **Prisma & Protobuf:** adds structured `Signature` on models/messages (optional `?`/`[]`/`@default` vs required; proto3 optional vs proto2 `required`, plus `{type}#{tag}` wire-tag tracking) and cross-file field/RPC type references.
+  - **OpenAPI (YAML & JSON) & HTTP routes:** extracts `components.schemas.<Name>` in YAML with required/optional property `Signature`s, resolves `$ref` schema links, normalizes OpenAPI path IDs (`api.<METHOD>.<norm>`) so `fetch()`/`axios` link to both code routes and OpenAPI specs without false duplicates, and normalizes HTTP route contract digests so renaming a path parameter (`{book_id}` -> `{id}`) is no longer a false breaking alarm.
+  - **Cross-schema ref resolution (`seamlock-lang/src/lib.rs`):** `RepoIndex::resolve` now resolves direct `api.`, `db.`, `prisma.`, and `proto.` references alongside `http.`.
+
 ## [0.4.37] - 2026-12-14
 
 ### Fixed

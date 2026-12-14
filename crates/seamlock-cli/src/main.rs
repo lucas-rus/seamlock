@@ -458,6 +458,19 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() -> Result<()> {
+    // Windows defaults the main thread to a 1 MiB stack, which debug builds of
+    // clap + the large `Command` dispatch can overflow; run on an 8 MiB stack.
+    let handle = std::thread::Builder::new()
+        .name("seamlock-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_main)?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn run_main() -> Result<()> {
     let Some(cmd) = Cli::parse().command else {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             let help = Cli::command().render_help().to_string();

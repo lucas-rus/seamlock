@@ -39,6 +39,22 @@ fn stable_key(s: &str) -> String {
     format!("{h:016x}")
 }
 
+/// Canonicalize a path while stripping Windows's `\\?\` verbatim prefix so
+/// external tools like Git for Windows (`git worktree add`) accept it cleanly.
+fn clean_canonical(path: &Path) -> PathBuf {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(s) = canon.to_str()
+            && let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with("UNC\\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    canon
+}
+
 /// Resolve `(repo_key, worktree_root, canonical_common_dir)` for any path
 /// inside a Git repository or one of its linked worktrees.
 pub fn repo_identity(path: &Path) -> Option<(String, PathBuf, PathBuf)> {
@@ -65,8 +81,8 @@ pub fn repo_identity(path: &Path) -> Option<(String, PathBuf, PathBuf)> {
     } else {
         dir.join(common_raw)
     };
-    let common_canon = std::fs::canonicalize(&common_abs).unwrap_or(common_abs);
-    let top_canon = std::fs::canonicalize(&top).unwrap_or(top);
+    let common_canon = clean_canonical(&common_abs);
+    let top_canon = clean_canonical(&top);
     let key = stable_key(&common_canon.to_string_lossy());
     Some((key, top_canon, common_canon))
 }
@@ -310,7 +326,8 @@ pub fn ensure_pair_worktree(repo_path: &Path, raw_slot: &str) -> Result<(PathBuf
     if slot.is_empty() {
         anyhow::bail!("invalid worktree name `{raw_slot}`");
     }
-    let wt_dir = primary_root.join(".seamlock").join("worktrees").join(&slot);
+    let rel_wt = PathBuf::from(".seamlock").join("worktrees").join(&slot);
+    let wt_dir = primary_root.join(&rel_wt);
     let branch = format!("seamlock/pair/{slot}");
     if wt_dir.join(".git").exists() {
         return Ok((wt_dir, branch));
@@ -320,18 +337,18 @@ pub fn ensure_pair_worktree(repo_path: &Path, raw_slot: &str) -> Result<(PathBuf
     }
     let repo = Repo::open(&primary_root)?;
     let head = repo.rev_parse("HEAD").unwrap_or_else(|_| "HEAD".into());
-    // Try creating a new branch from HEAD; if the branch already exists, attach it.
+    // Pass relative worktree path so Git for Windows never trips on `\\?\` prefixes.
     let add_new = Command::new("git")
         .current_dir(&primary_root)
         .args(["worktree", "add", "-b", &branch])
-        .arg(&wt_dir)
+        .arg(&rel_wt)
         .arg(&head)
         .output()?;
     if !add_new.status.success() {
         let add_existing = Command::new("git")
             .current_dir(&primary_root)
             .args(["worktree", "add"])
-            .arg(&wt_dir)
+            .arg(&rel_wt)
             .arg(&branch)
             .output()?;
         if !add_existing.status.success() {

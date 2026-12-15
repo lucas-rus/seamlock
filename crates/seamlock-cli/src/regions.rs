@@ -352,19 +352,14 @@ fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
             continue;
         }
         let owner_finished = st.agents[&owner].status.done();
+        let text = render(&owner, owner_finished, &notice_files);
         st.log(
             "region_conflict",
             json!({ "yielder": yielder, "owner": owner, "detected_by": agent, "files": notice_files.iter().map(|f| &f.file).collect::<Vec<_>>() }),
         );
-        // In `--lean` mode, track the overlap silently in `region_yields` and let
-        // the finish gate resolve it cleanly in one batch at Stop, instead of
-        // interrupting workers mid-Turn-1 to dodge lines inside shared dispatch blocks.
         if let Some(a) = st.agents.get_mut(&yielder) {
+            a.region_notes.push(text);
             a.stats.region_conflicts += 1;
-            if !st.lean {
-                let text = render(&owner, owner_finished, &notice_files);
-                a.region_notes.push(text);
-            }
         }
     }
 }
@@ -517,11 +512,54 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
         }
     };
     let my_rank = st.agents[agent].rank;
-    // Group-commit ordering: when still within our wait budget (`may_wait`),
-    // check running lower-rank overlapping owners BEFORE handing off finished
-    // peers with conflict markers. That way an agent waits silently ($0) until
-    // ALL overlapping owners finish and resolves conflicts in ONE batch instead
-    // of waking up for turn2 -> turn3 -> turn4 one peer at a time.
+    // Order finished peers topologically (producers before consumers) so
+    // transitive hand-offs compose cleanly without ordering conflicts.
+    let order = crate::run::merge_order(st);
+    let finished: Vec<(String, std::path::PathBuf, String)> = order
+        .into_iter()
+        .filter_map(|name| st.agents.get(&name))
+        .filter(|p| p.name != agent && p.status.done())
+        .map(|p| (p.name.clone(), p.worktree.clone(), p.branch.clone()))
+        .collect();
+    let mut heads = Vec::new();
+    for (peer, p_wt, p_branch) in finished {
+        let _ = Repo::commit_if_dirty(&p_wt, &format!("agent {peer}: work committed by seamlock"));
+        let Ok(head) = st.repo.rev_parse(&p_branch) else {
+            continue;
+        };
+        if st.repo.is_ancestor(&head, &me) {
+            if let Some(a) = st.agents.get_mut(agent) {
+                a.merged_producers.insert(peer.clone());
+                a.merged_revs.entry(peer).or_insert(head);
+            }
+            continue;
+        }
+        let found = conflicts(&st.repo, &me, &head);
+        if !found.is_empty() && !can_union_cleanly(&st.repo, &me, &head) {
+            st.log(
+                "stop",
+                json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
+            );
+            st.region_yields.insert((agent.to_owned(), peer.clone()));
+            let _ = Repo::commit_if_dirty(
+                &wt,
+                &format!("seamlock: checkpoint of {agent} before {peer}'s finished work"),
+            );
+            let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
+            if let Some(g) = merge_with_markers(st, agent, &wt, &peer, &head, &msg) {
+                return g;
+            }
+            let real: Vec<FileConflict> = if found.iter().any(|f| !insert_only(f)) {
+                found.into_iter().filter(|f| !insert_only(f)).collect()
+            } else {
+                found
+            };
+            return Gate::Block(render(&peer, true, &real));
+        }
+        let union: Vec<String> = found.into_iter().map(|f| f.file).collect();
+        heads.push((peer, head, union));
+    }
+    // Running owners (lower rank): wait for them.
     let running: Vec<(String, String)> = st
         .agents
         .values()
@@ -561,58 +599,6 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
     }
     if !owners.is_empty() && may_wait {
         return Gate::Wait(owners, text);
-    }
-    // Order finished peers topologically (producers before consumers) so
-    // transitive hand-offs compose cleanly without ordering conflicts.
-    let order = crate::run::merge_order(st);
-    let finished: Vec<(String, std::path::PathBuf, String)> = order
-        .into_iter()
-        .filter_map(|name| st.agents.get(&name))
-        .filter(|p| p.name != agent && p.status.done())
-        .map(|p| (p.name.clone(), p.worktree.clone(), p.branch.clone()))
-        .collect();
-    let mut heads = Vec::new();
-    let mut conflicting_finished: Vec<(String, String, Vec<FileConflict>)> = Vec::new();
-    for (peer, p_wt, p_branch) in finished {
-        let _ = Repo::commit_if_dirty(&p_wt, &format!("agent {peer}: work committed by seamlock"));
-        let Ok(head) = st.repo.rev_parse(&p_branch) else {
-            continue;
-        };
-        if st.repo.is_ancestor(&head, &me) {
-            if let Some(a) = st.agents.get_mut(agent) {
-                a.merged_producers.insert(peer.clone());
-                a.merged_revs.entry(peer).or_insert(head);
-            }
-            continue;
-        }
-        let found = conflicts(&st.repo, &me, &head);
-        if !found.is_empty() && !can_union_cleanly(&st.repo, &me, &head) {
-            conflicting_finished.push((peer, head, found));
-            continue;
-        }
-        let union: Vec<String> = found.into_iter().map(|f| f.file).collect();
-        heads.push((peer, head, union));
-    }
-    if let Some((peer, head, found)) = conflicting_finished.into_iter().next() {
-        st.log(
-            "stop",
-            json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
-        );
-        st.region_yields.insert((agent.to_owned(), peer.clone()));
-        let _ = Repo::commit_if_dirty(
-            &wt,
-            &format!("seamlock: checkpoint of {agent} before {peer}'s finished work"),
-        );
-        let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
-        if let Some(g) = merge_with_markers(st, agent, &wt, &peer, &head, &msg) {
-            return g;
-        }
-        let real: Vec<FileConflict> = if found.iter().any(|f| !insert_only(f)) {
-            found.into_iter().filter(|f| !insert_only(f)).collect()
-        } else {
-            found
-        };
-        return Gate::Block(render(&peer, true, &real));
     }
     // Pending hand-offs: this agent yielded lines to these finished peers, or
     // shares insert-only points with them. Bring their versions in sequentially,

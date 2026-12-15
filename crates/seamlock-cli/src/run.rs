@@ -340,8 +340,9 @@ never inspect sibling worktrees (../), keep existing behaviour working, and run 
 
 const ENFORCE_NOTE: &str = "Seamlock coordinates parallel worktrees here. Messages prefixed with [seamlock] report \
 real teammate changes — follow them. Never sleep, poll, or run git merge/rebase/cherry-pick yourself: Seamlock's finish \
-gate waits and merges teammates' finished work automatically. Batch independent file reads and edits into parallel tool \
-calls to work cleanly and fast.";
+gate waits and merges teammates' finished work automatically. On a [seamlock] region conflict, restore the overlapping \
+lines and move your code >=1 unchanged line away, or finish so Seamlock hands off their version. Batch independent file \
+reads and edits into parallel tool calls.";
 
 /// Tools that let an agent wait or loop outside the finish gate (they turned
 /// a gate block into 20-minute self-scheduled polling loops).
@@ -732,17 +733,10 @@ impl OpencodeJob {
             match decision.get("decision").and_then(Value::as_str) {
                 Some("block") if session.is_some() => {
                     let reason = decision.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
-                    // Self-contained conflict-marker handoffs already have both sides on
-                    // disk: start a fresh compact session whenever Turn 1+ accumulated a
-                    // large context (>= 18k tokens) or on deep turns (turns >= 2), instead
-                    // of replaying 60k-90k tokens of Turn-1 exploration history on every
-                    // conflict-resolution tool call.
-                    let last_log = PathBuf::from(format!("{}.turn{turns}.jsonl", self.log_prefix.display()));
-                    let heavy_ctx = last_turn_context_tokens(&last_log) >= 18_000;
-                    if (turns >= 2 || heavy_ctx)
-                        && reason.contains("left git's conflict markers")
-                        && !self.ticket_prompt.is_empty()
-                    {
+                    // On deep turns (turns >= 2), self-contained conflict-marker handoffs
+                    // already have both sides on disk: start a fresh compact session instead
+                    // of replaying 60k-90k tokens of Turn-1 history on every tool call.
+                    if turns >= 2 && reason.contains("left git's conflict markers") && !self.ticket_prompt.is_empty() {
                         session = None;
                         message = format!(
                             "You implemented ticket `{}` in this repository (your work is committed in this worktree):\n\n{}\n\n{reason}",
@@ -858,27 +852,6 @@ impl OpencodeJob {
             startup_failed,
         )
     }
-}
-
-/// Peak prompt context (input + cache_read) of the last step in a turn log.
-fn last_turn_context_tokens(log: &Path) -> u64 {
-    let Ok(text) = std::fs::read_to_string(log) else {
-        return 0;
-    };
-    for line in text.lines().rev() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(Value::as_str) != Some("step_finish") {
-            continue;
-        }
-        if let Some(t) = v.pointer("/part/tokens") {
-            let inp = t.pointer("/input").and_then(Value::as_u64).unwrap_or(0);
-            let cr = t.pointer("/cache/read").and_then(Value::as_u64).unwrap_or(0);
-            return inp + cr;
-        }
-    }
-    0
 }
 
 /// Build one byte-identical shared prefix for all parallel agents:
@@ -1366,7 +1339,12 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     state.type_check = cfg.type_check;
     state.lean = cfg.lean;
     state.silent_waits = cfg.agent_cli == AgentCli::Opencode;
-    if let Some(cmd) = &cfg.merge_driver {
+    let auto_driver = if cfg.mode == Mode::Enforce {
+        cfg.merge_driver.as_deref().or(Some("auto"))
+    } else {
+        cfg.merge_driver.as_deref()
+    };
+    if let Some(cmd) = auto_driver {
         let resolved = if cmd == "auto" {
             let locator = if cfg!(windows) { "where" } else { "which" };
             Command::new(locator)
@@ -1377,7 +1355,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
                 .is_ok_and(|s| s.success())
                 .then(|| "mergiraf".to_owned())
         } else {
-            Some(cmd.clone())
+            Some(cmd.to_owned())
         };
         if let Some(bin) = resolved {
             let driver = format!("{bin} merge --git %O %A %B -s %S -x %X -y %Y -p %P -l %L");

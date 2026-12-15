@@ -1,13 +1,14 @@
 // Seamlock adapter for OpenCode (plugin format of OpenCode 2.x).
 //
-// Forwards completed tool calls directly to the Seamlock daemon over local TCP
-// (zero subprocess forks per tool call). Any actionable coordination notice the
-// daemon returns is appended to the tool result so the model sees it cleanly.
+// Forwards completed tool calls to the Seamlock daemon synchronously so
+// OpenCode's parallel tool-call loop never double-resumes across async ticks.
+// Any actionable coordination notice the daemon returns is appended to the
+// tool result so the model sees it cleanly.
 //
 // The plugin reads its settings from `seamlock.json` in the parent directory
 // (the agent's OPENCODE_CONFIG_DIR). The finish gate is driven by `seamlock run`.
 
-import { createConnection } from "node:net";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
@@ -57,66 +58,21 @@ function toolInput(tool, input) {
   return out;
 }
 
-function parseAddr(addr) {
-  if (typeof addr !== "string") return null;
-  const i = addr.lastIndexOf(":");
-  if (i <= 0) return null;
-  const host = addr.slice(0, i).replace(/^\[|\]$/g, "");
-  const port = Number(addr.slice(i + 1));
-  return Number.isInteger(port) && port > 0 ? { host, port } : null;
-}
-
-// Direct local TCP IPC to Seamlock's daemon (same newline-delimited JSON
-// protocol as `seamlock hook`, <1ms latency, zero process spawns).
 function notify(event, hookEvent = "PostToolUse", timeout = 120000) {
   const tool = TOOLS[event.tool];
-  if (!tool) return Promise.resolve(null);
-  const ep = parseAddr(settings?.addr);
-  if (!ep) return Promise.resolve(null);
-  const payload = {
-    agent: settings.agent,
-    event: hookEvent,
-    input: { session_id: event.sessionID, tool_name: tool, tool_input: toolInput(tool, event.input) },
-    token: process.env.SEAMLOCK_AUTH_TOKEN ?? null,
-  };
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (val) => {
-      if (!settled) {
-        settled = true;
-        resolve(val);
-      }
-    };
-    const sock = createConnection(ep.port, ep.host);
-    sock.setEncoding("utf8");
-    sock.setTimeout(timeout, () => {
-      sock.destroy();
-      done(null);
-    });
-    let buf = "";
-    sock.on("connect", () => {
-      sock.write(`${JSON.stringify(payload)}\n`);
-    });
-    sock.on("data", (chunk) => {
-      buf += chunk;
-      const nl = buf.indexOf("\n");
-      if (nl !== -1) {
-        const line = buf.slice(0, nl).trim();
-        sock.destroy();
-        try {
-          const resp = JSON.parse(line);
-          const stdout = resp?.stdout ?? "";
-          if (!stdout) return done(null);
-          const inner = JSON.parse(stdout);
-          done(inner?.hookSpecificOutput?.additionalContext ?? null);
-        } catch {
-          done(null);
-        }
-      }
-    });
-    sock.on("error", () => done(null));
-    sock.on("close", () => done(null));
-  });
+  if (!tool) return null;
+  const payload = { session_id: event.sessionID, tool_name: tool, tool_input: toolInput(tool, event.input) };
+  const r = spawnSync(
+    settings.exe,
+    ["hook", "--addr", settings.addr, "--agent", settings.agent, "--event", hookEvent],
+    { input: JSON.stringify(payload), encoding: "utf8", timeout },
+  );
+  if (r.status !== 0 || !r.stdout?.trim()) return null;
+  try {
+    return JSON.parse(r.stdout)?.hookSpecificOutput?.additionalContext ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // Signal-preserving output compaction (settings.trim):
@@ -247,7 +203,7 @@ export default {
         if (!WRITE_TOOLS.has(event.tool)) return;
         let notice = null;
         try {
-          notice = await notify(event, "PreToolUse", 15000);
+          notice = notify(event, "PreToolUse", 15000);
         } catch {
           return;
         }
@@ -270,7 +226,7 @@ export default {
       }
       if (!settings?.enabled) return;
       try {
-        const notice = await notify(event);
+        const notice = notify(event);
         if (notice && event.status === "completed" && Array.isArray(event.result?.content)) {
           event.result = { ...event.result, content: [...event.result.content, { type: "text", text: notice }] };
         }

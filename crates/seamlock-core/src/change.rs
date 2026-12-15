@@ -1,9 +1,117 @@
 //! Classifying symbol-level changes between two versions of a program.
 
 use crate::compat::{Compat, classify};
-use crate::symbol::{Contract, Symbol, SymbolId, SymbolKind};
+use crate::symbol::{Contract, Symbol, SymbolId, SymbolKind, UseSite};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// High-precision behavioral shift on a `BodyChanged` symbol (same signature).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BehaviorShift {
+    RemovedReturnKey {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        added_keys: Vec<String>,
+    },
+    NowNullable,
+    NewException {
+        name: String,
+    },
+    NewDomainLiteral {
+        field: String,
+        value: String,
+    },
+}
+
+impl BehaviorShift {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::RemovedReturnKey { key, added_keys } => {
+                if added_keys.is_empty() {
+                    format!("returned key `{key}` removed")
+                } else {
+                    format!(
+                        "returned key `{key}` removed (new key(s): {})",
+                        added_keys
+                            .iter()
+                            .map(|k| format!("`{k}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Self::NowNullable => "may now return null/None (previously always returned a value)".into(),
+            Self::NewException { name } => format!("may now raise/throw `{name}`"),
+            Self::NewDomainLiteral { field, value } => format!("introduced new `{field}` value \"{value}\""),
+        }
+    }
+
+    /// Caller-side precision filter: returns `false` if the caller is already
+    /// guarded or does not touch the affected key/value.
+    pub fn applies_to_site(&self, site: &UseSite) -> bool {
+        let Some(ctx) = &site.caller_ctx else {
+            return true;
+        };
+        match self {
+            Self::RemovedReturnKey { key, .. } => ctx.accessed_keys.iter().any(|k| k == key),
+            Self::NowNullable => !ctx.null_guarded,
+            Self::NewException { .. } => !ctx.try_guarded,
+            Self::NewDomainLiteral { value, .. } => !ctx.accessed_keys.iter().any(|k| k == value),
+        }
+    }
+}
+
+/// Compare two versions of a symbol whose contract is unchanged and body changed.
+/// Returns only high-precision shifts (empty for safe refactors & additive changes).
+pub fn diff_behavior(old: &Symbol, new: &Symbol) -> Vec<BehaviorShift> {
+    let Some(nb) = &new.behavior else {
+        return Vec::new();
+    };
+    let empty = crate::symbol::BehaviorProfile::default();
+    let ob = old.behavior.as_ref().unwrap_or(&empty);
+    let mut out = Vec::new();
+    if let (Some(ok), Some(nk)) = (&ob.return_keys, &nb.return_keys) {
+        let old_set: BTreeSet<&str> = ok.iter().map(String::as_str).collect();
+        let new_set: BTreeSet<&str> = nk.iter().map(String::as_str).collect();
+        let added_keys: Vec<String> = nk.iter().filter(|k| !old_set.contains(k.as_str())).cloned().collect();
+        for k in ok {
+            if !new_set.contains(k.as_str()) {
+                out.push(BehaviorShift::RemovedReturnKey {
+                    key: k.clone(),
+                    added_keys: added_keys.clone(),
+                });
+            }
+        }
+    }
+    let ret_declares_nullable = new
+        .contract
+        .signature
+        .as_ref()
+        .and_then(|s| s.returns.as_deref())
+        .is_some_and(|r| r.contains("Optional") || r.contains("None") || r.contains("null") || r.contains("undefined"));
+    if !ob.returns_null && nb.returns_null && !ret_declares_nullable {
+        out.push(BehaviorShift::NowNullable);
+    }
+    let old_throws: BTreeSet<&str> = ob.throws.iter().map(String::as_str).collect();
+    for exc in &nb.throws {
+        if !old_throws.contains(exc.as_str()) {
+            out.push(BehaviorShift::NewException { name: exc.clone() });
+        }
+    }
+    let old_lits: BTreeSet<&str> = ob.domain_literals.iter().map(String::as_str).collect();
+    for lit in &nb.domain_literals {
+        if !old_lits.contains(lit.as_str())
+            && let Some((field, value)) = lit.split_once('=')
+        {
+            out.push(BehaviorShift::NewDomainLiteral {
+                field: field.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -33,6 +141,10 @@ pub struct SymbolChange {
     /// existing call sites may break.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<Compat>,
+    /// For `BodyChanged`: high-precision behavioral shifts (removed return keys,
+    /// new nullability, new thrown exceptions, new status-domain values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behavioral_shifts: Vec<BehaviorShift>,
 }
 
 impl SymbolChange {
@@ -103,6 +215,7 @@ pub fn diff_symbols<'a>(
                             }
                             _ => None,
                         },
+                        behavioral_shifts: Vec::new(),
                     });
                 } else if old.body != new.body {
                     changes.push(SymbolChange {
@@ -113,6 +226,7 @@ pub fn diff_symbols<'a>(
                         before: Some(old.contract.clone()),
                         after: Some(new.contract.clone()),
                         compat: None,
+                        behavioral_shifts: diff_behavior(old, new),
                     });
                 }
             }
@@ -155,6 +269,7 @@ pub fn diff_symbols<'a>(
                     before: Some(old.contract.clone()),
                     after: Some(added[i].contract.clone()),
                     compat: None,
+                    behavioral_shifts: Vec::new(),
                 });
             }
             None => changes.push(SymbolChange {
@@ -165,6 +280,7 @@ pub fn diff_symbols<'a>(
                 before: Some(old.contract.clone()),
                 after: None,
                 compat: None,
+                behavioral_shifts: Vec::new(),
             }),
         }
     }
@@ -178,6 +294,7 @@ pub fn diff_symbols<'a>(
                 before: None,
                 after: Some(new.contract.clone()),
                 compat: None,
+                behavioral_shifts: Vec::new(),
             });
         }
     }
@@ -202,6 +319,7 @@ mod tests {
             },
             contract: Contract::new(contract, contract),
             body: Digest::of(body),
+            behavior: None,
         }
     }
 

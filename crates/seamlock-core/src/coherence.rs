@@ -8,7 +8,7 @@
 //! I/O. Callers (the daemon, tests, simulations) feed it observations and deliver
 //! the returned [`Notice`]s to agents.
 
-use crate::change::{ChangeKind, SymbolChange};
+use crate::change::{BehaviorShift, ChangeKind, SymbolChange};
 use crate::symbol::{Contract, SymbolId, UseSite};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +86,16 @@ pub enum NoticeKind {
     DuplicateSymbol { owner: AgentId, existing: Option<Contract> },
     /// Another agent proposes an adjustment to a contract you own or published.
     Negotiation { from: AgentId, proposal: String },
+    /// Non-blocking Tier-2 advisory: either another agent changed the body of a
+    /// symbol you call (same signature) with a high-precision behavioral shift
+    /// (`reverse == false`), or an already-finished peer (`by`) calls a symbol
+    /// whose body you just shifted (`reverse == true`).
+    BehavioralAdvisory {
+        by: AgentId,
+        shifts: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reverse: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +119,9 @@ impl Notice {
     /// the symbol, or proposes a change).
     pub fn source(&self) -> &AgentId {
         match &self.kind {
-            NoticeKind::HeadsUp { by, .. } | NoticeKind::ContractChanged { by, .. } => by,
+            NoticeKind::HeadsUp { by, .. }
+            | NoticeKind::ContractChanged { by, .. }
+            | NoticeKind::BehavioralAdvisory { by, .. } => by,
             NoticeKind::LeaseHeld { owner } | NoticeKind::DuplicateSymbol { owner, .. } => owner,
             NoticeKind::Negotiation { from, .. } => from,
         }
@@ -201,24 +213,20 @@ impl Notice {
                 }
             }
             NoticeKind::DuplicateSymbol { owner, existing } => {
+                let sig = existing
+                    .as_ref()
+                    .map(|c| format!(" ({})", c.display))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "[seamlock] duplicate symbol: {} is already defined by {}\n",
-                    self.symbol, owner
+                    "[seamlock] duplicate symbol: {} already defined by {owner}{sig}\n",
+                    self.symbol
                 ));
-                if let Some(c) = existing {
-                    out.push_str(&format!("  existing: {}\n", c.display));
-                }
                 if gated {
                     out.push_str(&format!(
-                        "  status: defining the same symbol in two branches causes a merge/semantic conflict; \
-                         completion is gated until you rename your private helper or remove the duplicate \
-                         definition and use {owner}'s symbol.\n"
+                        "  action: gated — reuse {owner}'s symbol or rename yours if private.\n"
                     ));
                 } else {
-                    out.push_str(
-                        "  status: informational, nothing is blocked. Two definitions with the same name will \
-                         conflict when merged; rename yours if it is a private helper.\n",
-                    );
+                    out.push_str("  action: informational — rename yours if private to avoid merge conflict.\n");
                 }
             }
             NoticeKind::Negotiation { from, proposal } => {
@@ -232,6 +240,53 @@ impl Notice {
                     "  action: if compatible with your task, adjust the signature (e.g. add a default value) \
                      so both tasks work smoothly; otherwise keep your contract.\n",
                 );
+            }
+            NoticeKind::BehavioralAdvisory {
+                by,
+                shifts,
+                reverse: false,
+            } => {
+                out.push_str(&format!(
+                    "[seamlock behavioral advisory] {by} changed the implementation of {} (same signature):\n",
+                    self.symbol
+                ));
+                for sh in shifts {
+                    out.push_str(&format!("  - {sh}\n"));
+                }
+                self.push_sites(&mut out);
+                out.push_str(&format!(
+                    "  note  : this change is on {by}'s branch (not yet in your worktree), so your local tests \
+                     still see the old behavior. Handle both the current and new behavior defensively (e.g. \
+                     check a new key first with fallback to the old key, guard None/null, catch new errors) \
+                     so your code passes both now and after merge.\n"
+                ));
+                out.push_str("  status: non-blocking advisory (finish is not gated).\n");
+            }
+            NoticeKind::BehavioralAdvisory {
+                by,
+                shifts,
+                reverse: true,
+            } => {
+                out.push_str(&format!(
+                    "[seamlock behavioral advisory] finished peer {by} already calls {} (same signature), \
+                     and your body change introduced:\n",
+                    self.symbol
+                ));
+                for sh in shifts {
+                    out.push_str(&format!("  - {sh}\n"));
+                }
+                if !self.sites.is_empty() {
+                    out.push_str(&format!("  {by}'s call sites that may break at merge:\n"));
+                    for s in &self.sites {
+                        out.push_str(&format!("    {}:{}  {}: {}\n", s.path, s.line, s.from.name(), s.text));
+                    }
+                }
+                out.push_str(&format!(
+                    "  note  : {by} has already finished and will not see this change. Keep backwards \
+                     compatibility (e.g. retain/alias the old key or default) or update {by}'s call sites \
+                     when branches merge.\n"
+                ));
+                out.push_str("  status: non-blocking advisory (finish is not gated).\n");
             }
         }
         out
@@ -296,6 +351,9 @@ struct SymbolEntry {
     pending: Option<Pending>,
     /// First agent that added a brand-new symbol (persists after release, cleared if reverted).
     defined_by: Option<(AgentId, Option<Contract>)>,
+    /// Latest high-precision behavioral shift reported on a body-only edit (non-blocking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    behavioral: Option<(AgentId, Vec<BehaviorShift>)>,
 }
 
 impl SymbolEntry {
@@ -321,6 +379,11 @@ struct AgentEntry {
     contended: BTreeSet<SymbolId>,
     duplicates: BTreeMap<SymbolId, AgentId>,
     warned: BTreeSet<SymbolId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    behavioral_warned: BTreeSet<(SymbolId, Vec<String>)>,
+    /// True after [`Directory::release`] has been called for this agent (finished/stopped).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    finished: bool,
 }
 
 impl AgentEntry {
@@ -418,7 +481,8 @@ impl Directory {
 
     /// The agent observed the definitions of these symbols (read, search, navigation).
     pub fn observe_reads(&mut self, agent: &AgentId, symbols: impl IntoIterator<Item = SymbolId>) -> Vec<Notice> {
-        self.agents.entry(agent.clone()).or_default();
+        let entry = self.agents.entry(agent.clone()).or_default();
+        entry.finished = false;
         let mut notices = Vec::new();
         for s in symbols {
             let a = self.agents.get_mut(agent).expect("registered");
@@ -439,7 +503,8 @@ impl Directory {
         changes: &[SymbolChange],
         uses: BTreeMap<SymbolId, Vec<UseSite>>,
     ) -> Vec<Notice> {
-        self.agents.entry(agent.clone()).or_default();
+        let entry = self.agents.entry(agent.clone()).or_default();
+        entry.finished = false;
         let mut notices = Vec::new();
 
         let new_writes: BTreeMap<SymbolId, WriteKind> = changes
@@ -562,6 +627,61 @@ impl Directory {
                                     sites: be.uses.get(&c.symbol).cloned().unwrap_or_default(),
                                 });
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier-2 non-blocking behavioral advisories on `BodyChanged` symbols.
+        for c in changes.iter().filter(|c| c.is_body_change()) {
+            if c.behavioral_shifts.is_empty() {
+                if let Some(entry) = self.symbols.get_mut(&c.symbol)
+                    && entry.behavioral.as_ref().is_some_and(|(who, _)| who == agent)
+                {
+                    entry.behavioral = None;
+                }
+                continue;
+            }
+            let entry = self.symbols.entry(c.symbol.clone()).or_default();
+            entry.behavioral = Some((agent.clone(), c.behavioral_shifts.clone()));
+            for (b, be) in self.agents.iter_mut().filter(|(b, _)| *b != agent) {
+                if let Some(sites) = be.uses.get(&c.symbol) {
+                    let call_sites: Vec<UseSite> = sites.iter().filter(|s| s.call.is_some()).cloned().collect();
+                    if call_sites.is_empty() {
+                        continue;
+                    }
+                    let matched: Vec<String> = c
+                        .behavioral_shifts
+                        .iter()
+                        .filter(|sh| call_sites.iter().any(|s| sh.applies_to_site(s)))
+                        .map(|sh| sh.describe())
+                        .collect();
+                    if !matched.is_empty() && be.behavioral_warned.insert((c.symbol.clone(), matched.clone())) {
+                        if be.finished {
+                            // Peer already finished before this shift: warn the still-working producer
+                            // so it can keep backwards compatibility or expect to fix peer call sites at merge.
+                            notices.push(Notice {
+                                to: agent.clone(),
+                                symbol: c.symbol.clone(),
+                                kind: NoticeKind::BehavioralAdvisory {
+                                    by: b.clone(),
+                                    shifts: matched,
+                                    reverse: true,
+                                },
+                                sites: call_sites,
+                            });
+                        } else {
+                            notices.push(Notice {
+                                to: b.clone(),
+                                symbol: c.symbol.clone(),
+                                kind: NoticeKind::BehavioralAdvisory {
+                                    by: agent.clone(),
+                                    shifts: matched,
+                                    reverse: false,
+                                },
+                                sites: call_sites,
+                            });
                         }
                     }
                 }
@@ -741,6 +861,11 @@ impl Directory {
                 freed.insert(s.clone());
             }
         }
+        // Mark the agent finished so subsequent behavioral shifts by still-running
+        // peers emit a reverse advisory back to the producer instead of into a dead inbox.
+        if let Some(a) = self.agents.get_mut(agent) {
+            a.finished = true;
+        }
         // Contention on a released lease is over; the waiting agent takes the
         // lease on its next observation and is stale on the published version.
         for a in self.agents.values_mut() {
@@ -796,6 +921,31 @@ impl Directory {
                 });
             }
         }
+        if let Some((by, shifts)) = &entry.behavioral
+            && by != agent
+            && let Some(sites) = a.uses.get(s)
+        {
+            let call_sites: Vec<UseSite> = sites.iter().filter(|u| u.call.is_some()).cloned().collect();
+            if !call_sites.is_empty() {
+                let matched: Vec<String> = shifts
+                    .iter()
+                    .filter(|sh| call_sites.iter().any(|u| sh.applies_to_site(u)))
+                    .map(|sh| sh.describe())
+                    .collect();
+                if !matched.is_empty() && a.behavioral_warned.insert((s.clone(), matched.clone())) {
+                    out.push(Notice {
+                        to: agent.clone(),
+                        symbol: s.clone(),
+                        kind: NoticeKind::BehavioralAdvisory {
+                            by: by.clone(),
+                            shifts: matched,
+                            reverse: false,
+                        },
+                        sites: call_sites,
+                    });
+                }
+            }
+        }
         out
     }
 }
@@ -818,6 +968,7 @@ mod tests {
             before: before.map(contract),
             after: after.map(contract),
             compat: None,
+            behavioral_shifts: Vec::new(),
         }
     }
 
@@ -830,6 +981,7 @@ mod tests {
                 from: SymbolId::new(from),
                 text: text.into(),
                 call: None,
+                caller_ctx: None,
             }],
         )])
     }
@@ -1163,5 +1315,142 @@ mod tests {
             .expect("negotiation notice");
         assert_eq!(n.to, a);
         assert!(n.render().contains("make user_id=None optional"));
+    }
+
+    #[test]
+    fn behavioral_advisory_whispers_once_without_gating_and_respects_caller_guards() {
+        use crate::symbol::{CallArgs, CallerContext};
+        let (a, b, c) = (AgentId::new("A"), AgentId::new("B"), AgentId::new("C"));
+        let mut d = Directory::new();
+
+        // B calls `pricing.get_product` unguarded and reads `sale_price`.
+        let b_uses = BTreeMap::from([(
+            SymbolId::new("pricing.get_product"),
+            vec![UseSite {
+                path: "cart.py".into(),
+                line: 5,
+                from: SymbolId::new("cart.total"),
+                text: "get_product(pid)".into(),
+                call: Some(CallArgs {
+                    positional: 1,
+                    ..CallArgs::default()
+                }),
+                caller_ctx: Some(CallerContext {
+                    null_guarded: false,
+                    try_guarded: false,
+                    accessed_keys: vec!["sale_price".into()],
+                }),
+            }],
+        )]);
+        d.observe_footprint(&b, &[], b_uses);
+
+        // C calls `pricing.get_product` with a null guard and only reads `price` (not `sale_price`).
+        let c_uses = BTreeMap::from([(
+            SymbolId::new("pricing.get_product"),
+            vec![UseSite {
+                path: "catalog.py".into(),
+                line: 9,
+                from: SymbolId::new("catalog.render"),
+                text: "get_product(pid)".into(),
+                call: Some(CallArgs {
+                    positional: 1,
+                    ..CallArgs::default()
+                }),
+                caller_ctx: Some(CallerContext {
+                    null_guarded: true,
+                    try_guarded: true,
+                    accessed_keys: vec!["price".into()],
+                }),
+            }],
+        )]);
+        d.observe_footprint(&c, &[], c_uses);
+
+        // A changes only the body of `pricing.get_product`: removes `sale_price` & may now return None.
+        let mut body_ch = change(
+            "pricing.get_product",
+            ChangeKind::BodyChanged,
+            Some("def get_product(pid)"),
+            Some("def get_product(pid)"),
+        );
+        body_ch.behavioral_shifts = vec![
+            BehaviorShift::RemovedReturnKey {
+                key: "sale_price".into(),
+                added_keys: vec!["discount_price".into()],
+            },
+            BehaviorShift::NowNullable,
+        ];
+
+        let notices = d.observe_footprint(&a, std::slice::from_ref(&body_ch), BTreeMap::new());
+        // Only B receives the non-blocking advisory; guarded C stays completely silent.
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].to, b);
+        assert!(matches!(notices[0].kind, NoticeKind::BehavioralAdvisory { .. }));
+        assert!(notices[0].render().contains("non-blocking advisory"));
+        assert!(
+            d.finish_gate(&b).is_open(),
+            "behavioral advisory must never gate finish"
+        );
+
+        // Re-observing the same shift does not duplicate the whisper.
+        let again = d.observe_footprint(&a, &[body_ch], BTreeMap::new());
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn reverse_behavioral_advisory_notifies_producer_when_caller_already_finished() {
+        use crate::symbol::{CallArgs, CallerContext};
+        let (a, b) = (AgentId::new("orders-agent"), AgentId::new("revenue-agent"));
+        let mut d = Directory::new();
+
+        // B calls `orders.list_orders`, does not handle `cancelled`, and finishes FIRST.
+        let b_uses = BTreeMap::from([(
+            SymbolId::new("orders.list_orders"),
+            vec![UseSite {
+                path: "reports.py".into(),
+                line: 12,
+                from: SymbolId::new("reports.total_revenue"),
+                text: "list_orders()".into(),
+                call: Some(CallArgs::default()),
+                caller_ctx: Some(CallerContext {
+                    null_guarded: false,
+                    try_guarded: false,
+                    accessed_keys: vec!["total".into()],
+                }),
+            }],
+        )]);
+        d.observe_footprint(&b, &[], b_uses);
+        d.release(&b);
+
+        // Now A introduces a new status literal `cancelled` in `orders.list_orders`.
+        let mut body_ch = change(
+            "orders.list_orders",
+            ChangeKind::BodyChanged,
+            Some("def list_orders()"),
+            Some("def list_orders()"),
+        );
+        body_ch.behavioral_shifts = vec![BehaviorShift::NewDomainLiteral {
+            field: "status".into(),
+            value: "cancelled".into(),
+        }];
+
+        let notices = d.observe_footprint(&a, std::slice::from_ref(&body_ch), BTreeMap::new());
+        // Producer A gets the reverse advisory pointing at finished peer B's call site.
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].to, a);
+        assert!(matches!(
+            notices[0].kind,
+            NoticeKind::BehavioralAdvisory {
+                ref by,
+                reverse: true,
+                ..
+            } if by == &b
+        ));
+        let rendered = notices[0].render();
+        assert!(rendered.contains("finished peer revenue-agent already calls"));
+        assert!(rendered.contains("reports.py:12"));
+        assert!(d.finish_gate(&a).is_open());
+
+        // Deduplicated on subsequent edits.
+        assert!(d.observe_footprint(&a, &[body_ch], BTreeMap::new()).is_empty());
     }
 }

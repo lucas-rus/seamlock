@@ -147,6 +147,7 @@ fn use_site(agent: &str, sym: &str) -> UseSite {
         line: 10,
         text: format!("{sym}(1)"),
         call: None,
+        caller_ctx: None,
     }
 }
 
@@ -165,6 +166,7 @@ fn build_changes(agent_idx: usize, edits: &[EditState; N_SYMS]) -> Vec<SymbolCha
                 before: Some(contract_sig("def f(x: int)", "def f ( x : int )", base_sig())),
                 after: Some(contract_sig("def f(x: int)", "def f ( x : int )", base_sig())),
                 compat: None,
+                behavioral_shifts: Vec::new(),
             }),
             EditState::Compatible => out.push(SymbolChange {
                 symbol: sym,
@@ -181,6 +183,7 @@ fn build_changes(agent_idx: usize, edits: &[EditState; N_SYMS]) -> Vec<SymbolCha
                     breaking: false,
                     reasons: vec!["new optional parameter `opt`".into()],
                 }),
+                behavioral_shifts: Vec::new(),
             }),
             EditState::BreakingUnpublished | EditState::BreakingPublished | EditState::Contended => {
                 let tag = format!("{ag}_{s}");
@@ -199,6 +202,7 @@ fn build_changes(agent_idx: usize, edits: &[EditState; N_SYMS]) -> Vec<SymbolCha
                         breaking: true,
                         reasons: vec![format!("new required parameter `req_{tag}`")],
                     }),
+                    behavioral_shifts: Vec::new(),
                 });
             }
             EditState::Added => out.push(SymbolChange {
@@ -213,6 +217,7 @@ fn build_changes(agent_idx: usize, edits: &[EditState; N_SYMS]) -> Vec<SymbolCha
                     signature: None,
                 }),
                 compat: None,
+                behavioral_shifts: Vec::new(),
             }),
         }
     }

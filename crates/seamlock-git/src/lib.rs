@@ -8,7 +8,7 @@
 //! temporary index. Moving hot paths to `gix` (gitoxide, which now supports
 //! in-memory tree merges) is planned once profiling shows a need.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -154,6 +154,20 @@ pub fn resolve_insertion_conflicts_slid(text: &str, theirs_first: bool, slide: u
             At::Base if bare == "=======" => at = At::Theirs,
             At::Base => base.push_str(line),
             At::Theirs if bare.starts_with(">>>>>>> ") || bare == ">>>>>>>" => {
+                if slide == 0 {
+                    match try_merge_import_block(&base, &ours, &theirs, theirs_first) {
+                        ImportMerge::Merged(merged_imports) => {
+                            out.push_str(&merged_imports);
+                            ours.clear();
+                            base.clear();
+                            theirs.clear();
+                            at = At::Out;
+                            continue;
+                        }
+                        ImportMerge::Conflict => return None,
+                        ImportMerge::NotImports => {}
+                    }
+                }
                 if !base.trim().is_empty() {
                     return None;
                 }
@@ -214,6 +228,720 @@ pub fn resolve_insertion_conflicts_slid(text: &str, theirs_first: bool, slide: u
 /// [`resolve_insertion_conflicts_slid`]).
 pub fn first_accepted_union(text: &str, theirs_first: bool, accept: &dyn Fn(&str) -> bool) -> Option<String> {
     (0..=3).find_map(|k| resolve_insertion_conflicts_slid(text, theirs_first, k).filter(|m| accept(m)))
+}
+
+// ============================================================================
+// Additive import-block union (Python & TypeScript/JavaScript)
+// ============================================================================
+
+enum ImportMerge {
+    /// Not a pure import block — fall back to regular insertion union logic.
+    NotImports,
+    /// Valid pure import block on both sides, merged deterministically.
+    Merged(String),
+    /// Valid pure import block, but non-additive (deleted base import) or
+    /// conflicting local-name binding: refuse union and surface real conflict.
+    Conflict,
+}
+
+/// Merge a diff3 conflict block when `base` (may be empty), `ours`, and `theirs`
+/// consist exclusively of Python or TypeScript/JavaScript import statements.
+fn try_merge_import_block(base: &str, ours: &str, theirs: &str, theirs_first: bool) -> ImportMerge {
+    match try_merge_py_imports(base, ours, theirs, theirs_first) {
+        ImportMerge::NotImports => try_merge_ts_imports(base, ours, theirs, theirs_first),
+        other => other,
+    }
+}
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+fn is_py_module(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && s.bytes().any(|b| b.is_ascii_alphabetic() || b == b'_')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PyImport {
+    /// `import pkg.mod` or `import pkg.mod as alias`
+    Plain { module: String, alias: Option<String> },
+    /// `from pkg.mod import name` or `from pkg.mod import name as alias`
+    From {
+        module: String,
+        name: String,
+        alias: Option<String>,
+    },
+}
+
+impl PyImport {
+    fn local_name(&self) -> String {
+        match self {
+            PyImport::Plain { module, alias } => alias
+                .clone()
+                .unwrap_or_else(|| module.split('.').next().unwrap_or(module).to_owned()),
+            PyImport::From { name, alias, .. } => alias.clone().unwrap_or_else(|| name.clone()),
+        }
+    }
+    fn target(&self) -> String {
+        match self {
+            PyImport::Plain { module, .. } => format!("import:{module}"),
+            PyImport::From { module, name, .. } => format!("from:{module}:{name}"),
+        }
+    }
+}
+
+fn parse_py_import_block(text: &str) -> Option<Vec<PyImport>> {
+    let mut logical: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    let mut paren_depth: i32 = 0;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') || trimmed.contains(';') || trimmed.contains('\\') {
+            return None;
+        }
+        if paren_depth == 0 && (raw.starts_with(' ') || raw.starts_with('\t')) {
+            return None;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(trimmed);
+        for c in trimmed.chars() {
+            match c {
+                '(' => paren_depth += 1,
+                ')' => paren_depth -= 1,
+                _ => {}
+            }
+        }
+        if paren_depth < 0 {
+            return None;
+        }
+        if paren_depth == 0 {
+            logical.push(std::mem::take(&mut buf));
+        }
+    }
+    if paren_depth != 0 || logical.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    for stmt in logical {
+        if let Some(rest) = stmt.strip_prefix("import ") {
+            for part in rest.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    return None;
+                }
+                let (m, alias) = match p.split_once(" as ") {
+                    Some((m, a)) => (m.trim(), Some(a.trim().to_owned())),
+                    None => (p, None),
+                };
+                if !is_py_module(m) || alias.as_deref().is_some_and(|a| !is_ident(a)) {
+                    return None;
+                }
+                out.push(PyImport::Plain {
+                    module: m.to_owned(),
+                    alias,
+                });
+            }
+        } else {
+            let rest = stmt.strip_prefix("from ")?;
+            let (m, items_raw) = rest.split_once(" import ")?;
+            let m = m.trim();
+            if !is_py_module(m) {
+                return None;
+            }
+            let items_s = items_raw.trim();
+            let inner = items_s
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(items_s);
+            let mut count = 0usize;
+            for part in inner.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if p == "*" {
+                    return None;
+                }
+                let (name, alias) = match p.split_once(" as ") {
+                    Some((n, a)) => (n.trim(), Some(a.trim().to_owned())),
+                    None => (p, None),
+                };
+                if !is_ident(name) || alias.as_deref().is_some_and(|a| !is_ident(a)) {
+                    return None;
+                }
+                out.push(PyImport::From {
+                    module: m.to_owned(),
+                    name: name.to_owned(),
+                    alias,
+                });
+                count += 1;
+            }
+            if count == 0 {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Split a Python block into its maximal leading import prefix and any trailing
+/// non-import lines (returns `(imports, tail)`). Rejects indented/malformed lines
+/// inside the import prefix.
+fn split_py_leading_imports(text: &str) -> (String, String) {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut i = 0usize;
+    let mut paren_depth: i32 = 0;
+    let mut last_complete = 0usize;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            if paren_depth == 0 {
+                last_complete = i;
+            }
+            continue;
+        }
+        if paren_depth == 0 {
+            if raw.starts_with(' ') || raw.starts_with('\t') {
+                break;
+            }
+            if !(trimmed.starts_with("import ") || trimmed.starts_with("from ")) {
+                break;
+            }
+            if trimmed.contains(';') || trimmed.contains('\\') || trimmed.contains('#') {
+                break;
+            }
+        } else if trimmed.starts_with('#') || trimmed.contains(';') || trimmed.contains('\\') {
+            break;
+        }
+        for c in trimmed.chars() {
+            match c {
+                '(' => paren_depth += 1,
+                ')' => paren_depth -= 1,
+                _ => {}
+            }
+        }
+        if paren_depth < 0 {
+            break;
+        }
+        i += 1;
+        if paren_depth == 0 {
+            last_complete = i;
+        }
+    }
+    (lines[..last_complete].concat(), lines[last_complete..].concat())
+}
+
+fn try_merge_py_imports(base: &str, ours: &str, theirs: &str, theirs_first: bool) -> ImportMerge {
+    let bi = if base.trim().is_empty() {
+        Vec::new()
+    } else {
+        match parse_py_import_block(base) {
+            Some(v) => v,
+            None => return ImportMerge::NotImports,
+        }
+    };
+    let (ours_imp, ours_tail) = if base.trim().is_empty() {
+        (ours.to_owned(), String::new())
+    } else {
+        split_py_leading_imports(ours)
+    };
+    let (theirs_imp, theirs_tail) = if base.trim().is_empty() {
+        (theirs.to_owned(), String::new())
+    } else {
+        split_py_leading_imports(theirs)
+    };
+    let (Some(oi), Some(ti)) = (parse_py_import_block(&ours_imp), parse_py_import_block(&theirs_imp)) else {
+        return ImportMerge::NotImports;
+    };
+
+    // Strictly additive relative to base: neither side intentionally deleted a base import.
+    for item in &bi {
+        if !oi.contains(item) || !ti.contains(item) {
+            return ImportMerge::Conflict;
+        }
+    }
+
+    let (first, second) = if theirs_first { (&ti, &oi) } else { (&oi, &ti) };
+    let mut bindings: BTreeMap<String, String> = BTreeMap::new();
+    let mut plains: Vec<(String, Option<String>)> = Vec::new();
+    let mut from_order: Vec<String> = Vec::new();
+    let mut from_items: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+
+    for imp in first.iter().chain(second.iter()) {
+        let local = imp.local_name();
+        let tgt = imp.target();
+        if let Some(prev) = bindings.get(&local) {
+            if prev != &tgt {
+                return ImportMerge::Conflict;
+            }
+        } else {
+            bindings.insert(local, tgt);
+        }
+        match imp {
+            PyImport::Plain { module, alias } => {
+                let k = (module.clone(), alias.clone());
+                if !plains.contains(&k) {
+                    plains.push(k);
+                }
+            }
+            PyImport::From { module, name, alias } => {
+                if !from_items.contains_key(module) {
+                    from_order.push(module.clone());
+                }
+                let list = from_items.entry(module.clone()).or_default();
+                let k = (name.clone(), alias.clone());
+                if !list.contains(&k) {
+                    list.push(k);
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for (m, alias) in plains {
+        match alias {
+            Some(a) => out.push_str(&format!("import {m} as {a}\n")),
+            None => out.push_str(&format!("import {m}\n")),
+        }
+    }
+    for m in from_order {
+        let items: Vec<String> = from_items[&m]
+            .iter()
+            .map(|(n, a)| match a {
+                Some(al) => format!("{n} as {al}"),
+                None => n.clone(),
+            })
+            .collect();
+        out.push_str(&format!("from {m} import {}\n", items.join(", ")));
+    }
+    append_tails(&mut out, &ours_tail, &theirs_tail, theirs_first);
+    ImportMerge::Merged(out)
+}
+
+fn append_tails(out: &mut String, ours_tail: &str, theirs_tail: &str, theirs_first: bool) {
+    let (first_t, second_t) = if theirs_first {
+        (theirs_tail, ours_tail)
+    } else {
+        (ours_tail, theirs_tail)
+    };
+    if !first_t.trim().is_empty() {
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(first_t);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !second_t.trim().is_empty() && second_t.trim() != first_t.trim() {
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(second_t);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+}
+
+/// Split a TS/JS block into its maximal leading `import ... from ...` prefix and
+/// any trailing newly-added declarations.
+fn split_ts_leading_imports(text: &str) -> (String, String) {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut i = 0usize;
+    let mut brace_depth: i32 = 0;
+    let mut in_stmt = false;
+    let mut last_complete = 0usize;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            if !in_stmt && brace_depth == 0 {
+                last_complete = i;
+            }
+            continue;
+        }
+        if !in_stmt {
+            if !trimmed.starts_with("import ") || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+                break;
+            }
+            in_stmt = true;
+        } else if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            break;
+        }
+        for c in trimmed.chars() {
+            match c {
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                _ => {}
+            }
+        }
+        if brace_depth < 0 {
+            break;
+        }
+        i += 1;
+        if brace_depth == 0 && (trimmed.contains(" from ") || trimmed.ends_with(';')) {
+            in_stmt = false;
+            last_complete = i;
+        }
+    }
+    (lines[..last_complete].concat(), lines[last_complete..].concat())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TsImport {
+    /// `import { name [as alias] } from "spec"` or `import type { ... } from "spec"`
+    Named {
+        spec: String,
+        quote: char,
+        type_only: bool,
+        name: String,
+        alias: Option<String>,
+    },
+    /// `import Foo from "spec"` or `import type Foo from "spec"`
+    Default {
+        spec: String,
+        quote: char,
+        type_only: bool,
+        local: String,
+    },
+    /// `import * as Ns from "spec"`
+    Namespace {
+        spec: String,
+        quote: char,
+        type_only: bool,
+        local: String,
+    },
+}
+
+impl TsImport {
+    fn local_name(&self) -> &str {
+        match self {
+            TsImport::Named { name, alias, .. } => alias.as_deref().unwrap_or(name),
+            TsImport::Default { local, .. } | TsImport::Namespace { local, .. } => local,
+        }
+    }
+    fn binding_key(&self) -> (String, String) {
+        match self {
+            TsImport::Named { spec, name, .. } => (spec.clone(), format!("named:{name}")),
+            TsImport::Default { spec, .. } => (spec.clone(), "default".to_owned()),
+            TsImport::Namespace { spec, .. } => (spec.clone(), "ns".to_owned()),
+        }
+    }
+    fn matches_base(&self, other: &TsImport) -> bool {
+        match (self, other) {
+            (
+                TsImport::Named {
+                    spec: s1,
+                    name: n1,
+                    alias: a1,
+                    ..
+                },
+                TsImport::Named {
+                    spec: s2,
+                    name: n2,
+                    alias: a2,
+                    ..
+                },
+            ) => s1 == s2 && n1 == n2 && a1 == a2,
+            (
+                TsImport::Default {
+                    spec: s1, local: l1, ..
+                },
+                TsImport::Default {
+                    spec: s2, local: l2, ..
+                },
+            )
+            | (
+                TsImport::Namespace {
+                    spec: s1, local: l1, ..
+                },
+                TsImport::Namespace {
+                    spec: s2, local: l2, ..
+                },
+            ) => s1 == s2 && l1 == l2,
+            _ => false,
+        }
+    }
+}
+
+fn parse_ts_import_block(text: &str) -> Option<(Vec<TsImport>, bool)> {
+    let mut stmts: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    let mut brace_depth: i32 = 0;
+    let mut saw_semi = false;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            return None;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(trimmed);
+        for c in trimmed.chars() {
+            match c {
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                _ => {}
+            }
+        }
+        if brace_depth < 0 {
+            return None;
+        }
+        if brace_depth == 0 {
+            if trimmed.ends_with(';') {
+                saw_semi = true;
+            }
+            if buf.contains(" from ") {
+                stmts.push(std::mem::take(&mut buf));
+            }
+        }
+    }
+    if !buf.is_empty() || brace_depth != 0 || stmts.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    for raw_stmt in stmts {
+        let stmt = raw_stmt.trim().trim_end_matches(';').trim();
+        let rest = stmt.strip_prefix("import ")?.trim();
+        let (stmt_type_only, rest) = if let Some(r) = rest.strip_prefix("type ") {
+            (true, r.trim())
+        } else {
+            (false, rest)
+        };
+        let (clause, spec_raw) = rest.rsplit_once(" from ")?;
+        let spec_raw = spec_raw.trim();
+        let (quote, spec) = if spec_raw.starts_with('"') && spec_raw.ends_with('"') && spec_raw.len() >= 2 {
+            ('"', &spec_raw[1..spec_raw.len() - 1])
+        } else if spec_raw.starts_with('\'') && spec_raw.ends_with('\'') && spec_raw.len() >= 2 {
+            ('\'', &spec_raw[1..spec_raw.len() - 1])
+        } else {
+            return None;
+        };
+        if spec.is_empty() || spec.contains(quote) {
+            return None;
+        }
+        let clause = clause.trim();
+        if clause.starts_with('{') && clause.ends_with('}') {
+            let inner = &clause[1..clause.len() - 1];
+            let mut count = 0usize;
+            for part in inner.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let (item_type, p) = if let Some(r) = p.strip_prefix("type ") {
+                    (true, r.trim())
+                } else {
+                    (false, p)
+                };
+                let (name, alias) = match p.split_once(" as ") {
+                    Some((n, a)) => (n.trim(), Some(a.trim().to_owned())),
+                    None => (p, None),
+                };
+                if !is_ident(name) || alias.as_deref().is_some_and(|a| !is_ident(a)) {
+                    return None;
+                }
+                out.push(TsImport::Named {
+                    spec: spec.to_owned(),
+                    quote,
+                    type_only: stmt_type_only || item_type,
+                    name: name.to_owned(),
+                    alias,
+                });
+                count += 1;
+            }
+            if count == 0 {
+                return None;
+            }
+        } else if let Some(ns) = clause.strip_prefix("* as ") {
+            let ns = ns.trim();
+            if !is_ident(ns) {
+                return None;
+            }
+            out.push(TsImport::Namespace {
+                spec: spec.to_owned(),
+                quote,
+                type_only: stmt_type_only,
+                local: ns.to_owned(),
+            });
+        } else if is_ident(clause) {
+            out.push(TsImport::Default {
+                spec: spec.to_owned(),
+                quote,
+                type_only: stmt_type_only,
+                local: clause.to_owned(),
+            });
+        } else {
+            return None;
+        }
+    }
+    Some((out, saw_semi))
+}
+
+fn try_merge_ts_imports(base: &str, ours: &str, theirs: &str, theirs_first: bool) -> ImportMerge {
+    let (bi, b_semi) = if base.trim().is_empty() {
+        (Vec::new(), false)
+    } else {
+        match parse_ts_import_block(base) {
+            Some(v) => v,
+            None => return ImportMerge::NotImports,
+        }
+    };
+    let (ours_imp, ours_tail) = if base.trim().is_empty() {
+        (ours.to_owned(), String::new())
+    } else {
+        split_ts_leading_imports(ours)
+    };
+    let (theirs_imp, theirs_tail) = if base.trim().is_empty() {
+        (theirs.to_owned(), String::new())
+    } else {
+        split_ts_leading_imports(theirs)
+    };
+    let (Some((oi, o_semi)), Some((ti, t_semi))) =
+        (parse_ts_import_block(&ours_imp), parse_ts_import_block(&theirs_imp))
+    else {
+        return ImportMerge::NotImports;
+    };
+    let semi = if b_semi || o_semi || t_semi { ";" } else { "" };
+
+    for item in &bi {
+        if !oi.iter().any(|x| x.matches_base(item)) || !ti.iter().any(|x| x.matches_base(item)) {
+            return ImportMerge::Conflict;
+        }
+    }
+
+    let (first, second) = if theirs_first { (&ti, &oi) } else { (&oi, &ti) };
+    let mut bindings: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut spec_order: Vec<String> = Vec::new();
+    let mut spec_quote: BTreeMap<String, char> = BTreeMap::new();
+    let mut named: BTreeMap<String, Vec<(String, Option<String>, bool)>> = BTreeMap::new();
+    let mut singles: Vec<TsImport> = Vec::new();
+
+    for imp in first.iter().chain(second.iter()) {
+        let local = imp.local_name().to_owned();
+        let key = imp.binding_key();
+        if let Some(prev) = bindings.get(&local) {
+            if prev != &key {
+                return ImportMerge::Conflict;
+            }
+        } else {
+            bindings.insert(local, key);
+        }
+        match imp {
+            TsImport::Named {
+                spec,
+                quote,
+                type_only,
+                name,
+                alias,
+            } => {
+                if !named.contains_key(spec) {
+                    spec_order.push(spec.clone());
+                    spec_quote.insert(spec.clone(), *quote);
+                }
+                let list = named.entry(spec.clone()).or_default();
+                if let Some(existing) = list.iter_mut().find(|(n, a, _)| n == name && a == alias) {
+                    existing.2 &= *type_only;
+                } else {
+                    list.push((name.clone(), alias.clone(), *type_only));
+                }
+            }
+            TsImport::Default { .. } | TsImport::Namespace { .. } => {
+                if !singles.iter().any(|s| s.matches_base(imp)) {
+                    singles.push(imp.clone());
+                } else if let Some(existing) = singles.iter_mut().find(|s| s.matches_base(imp)) {
+                    match (existing, imp) {
+                        (TsImport::Default { type_only: t1, .. }, TsImport::Default { type_only: t2, .. })
+                        | (TsImport::Namespace { type_only: t1, .. }, TsImport::Namespace { type_only: t2, .. }) => {
+                            *t1 &= *t2;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for s in singles {
+        match s {
+            TsImport::Default {
+                spec,
+                quote,
+                type_only,
+                local,
+            } => {
+                let kw = if type_only { "import type" } else { "import" };
+                out.push_str(&format!("{kw} {local} from {quote}{spec}{quote}{semi}\n"));
+            }
+            TsImport::Namespace {
+                spec,
+                quote,
+                type_only,
+                local,
+            } => {
+                let kw = if type_only { "import type" } else { "import" };
+                out.push_str(&format!("{kw} * as {local} from {quote}{spec}{quote}{semi}\n"));
+            }
+            TsImport::Named { .. } => {}
+        }
+    }
+    for spec in spec_order {
+        let q = spec_quote[&spec];
+        let items = &named[&spec];
+        let vals: Vec<String> = items
+            .iter()
+            .filter(|(_, _, t)| !*t)
+            .map(|(n, a, _)| match a {
+                Some(al) => format!("{n} as {al}"),
+                None => n.clone(),
+            })
+            .collect();
+        let types: Vec<String> = items
+            .iter()
+            .filter(|(_, _, t)| *t)
+            .map(|(n, a, _)| match a {
+                Some(al) => format!("{n} as {al}"),
+                None => n.clone(),
+            })
+            .collect();
+        if !vals.is_empty() {
+            out.push_str(&format!("import {{ {} }} from {q}{spec}{q}{semi}\n", vals.join(", ")));
+        }
+        if !types.is_empty() {
+            out.push_str(&format!(
+                "import type {{ {} }} from {q}{spec}{q}{semi}\n",
+                types.join(", ")
+            ));
+        }
+    }
+    append_tails(&mut out, &ours_tail, &theirs_tail, theirs_first);
+    ImportMerge::Merged(out)
 }
 
 /// Whether this git's `merge-file` takes `--diff-algorithm` (git 2.44 and later), checked once. Union merges use
@@ -539,10 +1267,31 @@ impl Repo {
     /// changes; otherwise return HEAD without creating an empty commit.
     pub fn commit_if_dirty(worktree: &Path, message: &str) -> Result<String> {
         let status = run(worktree, &["status", "--porcelain"], None)?;
-        if status.trim().is_empty() {
+        let merging = Command::new("git")
+            .current_dir(worktree)
+            .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if status.trim().is_empty() && !merging {
             return Ok(run(worktree, &["rev-parse", "HEAD"], None)?.trim().to_owned());
         }
         Self::commit_all(worktree, message)
+    }
+
+    /// Ensure `peer_head` is recorded as a parent of `worktree`'s `HEAD` while
+    /// keeping the current verified working tree intact (recovers cleanly if an
+    /// agent resolved conflicts and ran `git merge --abort` or a single-parent
+    /// commit instead of completing the two-parent merge).
+    pub fn record_merge_parent(worktree: &Path, peer_head: &str, message: &str) -> Result<String> {
+        let head = run(worktree, &["rev-parse", "HEAD"], None)?.trim().to_owned();
+        let tree = run(worktree, &["rev-parse", "HEAD^{tree}"], None)?.trim().to_owned();
+        let mut args: Vec<&str> = IDENTITY.to_vec();
+        args.extend(["commit-tree", &tree, "-p", &head, "-p", peer_head, "-m", message]);
+        let commit = run(worktree, &args, None)?.trim().to_owned();
+        let _ = run(worktree, &["reset", "--soft", &commit], None)?;
+        Ok(commit)
     }
 
     /// True if `ancestor` is an ancestor of `descendant` (`git merge-base --is-ancestor`).
@@ -762,6 +1511,38 @@ impl Repo {
         let mut args: Vec<&str> = IDENTITY.to_vec();
         args.extend(["commit-tree", &m.tree, "-p", a, "-p", b, "-m", "seamlock virtual base"]);
         Ok(Some(self.git(&args)?.trim().to_owned()))
+    }
+
+    /// Subset of `files` whose diff3 conflict between `a` and `b` can be
+    /// resolved cleanly via [`union_text_accepted`] + `verify` (insertions
+    /// and additive import merges, per-file without creating a commit).
+    pub fn unionable_files(
+        &self,
+        a: &str,
+        b: &str,
+        files: &[String],
+        verify: &dyn Fn(&str, &str, &str, &str) -> bool,
+    ) -> Result<BTreeSet<String>> {
+        let mut ok = BTreeSet::new();
+        if files.is_empty() {
+            return Ok(ok);
+        }
+        let Ok(mb) = self.merge_base(a, b) else {
+            return Ok(ok);
+        };
+        let base_files = self.read_files(&mb, files)?;
+        let ours_files = self.read_files(a, files)?;
+        let theirs_files = self.read_files(b, files)?;
+        for f in files {
+            let (Some(ours), Some(theirs)) = (ours_files.get(f), theirs_files.get(f)) else {
+                continue;
+            };
+            let base = base_files.get(f).map(String::as_str).unwrap_or("");
+            if union_text_accepted(base, ours, theirs, &|m| verify(f, m, ours, theirs))?.is_some() {
+                ok.insert(f.clone());
+            }
+        }
+        Ok(ok)
     }
 
     /// Like [`Repo::virtual_merge`], also resolving conflict blocks that are pure
@@ -1264,6 +2045,69 @@ mod tests {
         assert!(
             ls.starts_with("100755 "),
             "virtual_merge_union must preserve 100755 executable bit, got: {ls}"
+        );
+    }
+
+    #[test]
+    fn additive_python_and_ts_import_conflicts_merge_cleanly() {
+        let base_py = "from backend.app.db import get_conn\nfrom backend.app.router import App, Request, Response\n\napp = App()\n";
+        let ours_py = "import sqlite3\nfrom typing import Any\nfrom backend.app.db import get_conn, init_db\nfrom backend.app.router import App, HttpError, Request, Response\n\napp = App()\n\ndef f():\n    return 1\n";
+        let theirs_py = "import math\nfrom datetime import datetime, timezone\nfrom backend.app.db import get_conn, init_db\nfrom backend.app.router import App, HttpError, Request, Response\n\napp = App()\n\ndef g():\n    return 2\n";
+        let merged_py = union_text(base_py, ours_py, theirs_py)
+            .unwrap()
+            .expect("additive Python imports + appends should merge cleanly");
+        assert!(merged_py.contains("import sqlite3"), "{merged_py}");
+        assert!(merged_py.contains("import math"), "{merged_py}");
+        assert!(merged_py.contains("from typing import Any"), "{merged_py}");
+        assert!(
+            merged_py.contains("from datetime import datetime, timezone"),
+            "{merged_py}"
+        );
+        assert!(
+            merged_py.contains("from backend.app.db import get_conn, init_db"),
+            "{merged_py}"
+        );
+        assert!(
+            merged_py.contains("def f():") && merged_py.contains("def g():"),
+            "{merged_py}"
+        );
+
+        let base_ts = "import type { HealthResponse } from \"@/types\";\n\nexport function ok() { return 1; }\n";
+        let ours_ts = "import type { HealthResponse, User, UserWorkload } from \"@/types\";\n\nexport function ok() { return 1; }\nexport function a() { return 2; }\n";
+        let theirs_ts = "import type { HealthResponse, Issue, Comment } from \"@/types\";\n\nexport function ok() { return 1; }\nexport function b() { return 3; }\n";
+        let merged_ts = union_text(base_ts, ours_ts, theirs_ts)
+            .unwrap()
+            .expect("additive TS imports + appends should merge cleanly");
+        assert!(
+            merged_ts.contains("import type { HealthResponse, User, UserWorkload, Issue, Comment } from \"@/types\";"),
+            "{merged_ts}"
+        );
+        assert!(
+            merged_ts.contains("export function a()") && merged_ts.contains("export function b()"),
+            "{merged_ts}"
+        );
+
+        // Reject when one side deleted a base import (non-additive).
+        let deleted_py = "from backend.app.router import App, Request, Response\n\napp = App()\n";
+        assert!(union_text(base_py, deleted_py, theirs_py).unwrap().is_none());
+
+        // Reject when both sides bind the same local name from different modules.
+        let c1 = "from a import Helper\nfrom backend.app.db import get_conn\nfrom backend.app.router import App, Request, Response\n\napp = App()\n";
+        let c2 = "from b import Helper\nfrom backend.app.db import get_conn\nfrom backend.app.router import App, Request, Response\n\napp = App()\n";
+        assert!(union_text(base_py, c1, c2).unwrap().is_none());
+
+        // TS imports plus an appended interface declaration right after the import hunk.
+        let theirs_ts_with_decl = "import type {\n  HealthResponse,\n  Issue,\n} from \"@/types\";\n\nexport interface IssueData { id: number; }\n\nexport function ok() { return 1; }\n";
+        let merged_ts2 = union_text(base_ts, ours_ts, theirs_ts_with_decl)
+            .unwrap()
+            .expect("TS import union with trailing newly-added interface should merge cleanly");
+        assert!(
+            merged_ts2.contains("import type { HealthResponse, User, UserWorkload, Issue } from \"@/types\";"),
+            "{merged_ts2}"
+        );
+        assert!(
+            merged_ts2.contains("export interface IssueData { id: number; }"),
+            "{merged_ts2}"
         );
     }
 }

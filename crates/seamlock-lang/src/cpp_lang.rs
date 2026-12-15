@@ -89,6 +89,7 @@ pub fn index_file(path: &str, source: &str) -> Result<FileIndex, LangError> {
         imports: ex.imports,
         exports: Vec::new(),
         refs: ex.refs,
+        caller_contexts: BTreeMap::new(),
         has_errors: root.has_error(),
     })
 }
@@ -122,6 +123,7 @@ impl Builder {
                 signature: if self.defs == 1 { self.signature } else { None },
             },
             body: Digest::of(&self.body_canon),
+            behavior: None,
         }
     }
 }

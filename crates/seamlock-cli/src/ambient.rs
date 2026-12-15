@@ -361,6 +361,262 @@ pub fn ensure_pair_worktree(repo_path: &Path, raw_slot: &str) -> Result<(PathBuf
     Ok((wt_dir, branch))
 }
 
+/// Live status of one paired local worktree (`.seamlock/worktrees/<slot>`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairWorktreeInfo {
+    pub slot: String,
+    pub path: PathBuf,
+    pub branch: String,
+    pub active: bool,
+    pub finished: bool,
+    pub commits_ahead: usize,
+    pub dirty_files: usize,
+    pub idle_secs: u64,
+    #[serde(default)]
+    pub intent: Option<String>,
+}
+
+impl PairWorktreeInfo {
+    /// Short human-readable state label (`active`, `finished`, or `idle`).
+    pub fn state_label(&self) -> &'static str {
+        if self.active {
+            "active"
+        } else if self.finished {
+            "finished"
+        } else {
+            "idle"
+        }
+    }
+
+    /// True when safe to unpair automatically without losing any work.
+    pub fn is_safe_to_auto_unpair(&self) -> bool {
+        !self.active && self.dirty_files == 0 && self.commits_ahead == 0
+    }
+}
+
+fn primary_repo_root(repo_path: &Path) -> Result<(String, PathBuf)> {
+    let (repo_key, worktree_root, common_dir) =
+        repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;
+    let primary_root = common_dir
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or(worktree_root);
+    Ok((repo_key, primary_root))
+}
+
+/// List all local paired worktrees under `<repo>/.seamlock/worktrees/`,
+/// cross-referenced with the live ambient daemon (active sessions & intents)
+/// and git state (commits ahead of primary HEAD + uncommitted dirty files).
+pub fn list_pair_worktrees(repo_path: &Path) -> Result<Vec<PairWorktreeInfo>> {
+    let (repo_key, primary_root) = primary_repo_root(repo_path)?;
+    let wt_root = primary_root.join(".seamlock").join("worktrees");
+    if !wt_root.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    // Query live daemon if running (fail-open).
+    let live_state = read_live_daemon(&repo_key)
+        .and_then(|info| live::daemon_request(&info.addr, "status", "Status", &json!({})).ok())
+        .unwrap_or(Value::Null);
+    let live_agents = live_state.get("agents").and_then(Value::as_array);
+    let live_intents = live_state.get("intents").and_then(Value::as_array);
+
+    let primary_head = Command::new("git")
+        .current_dir(&primary_root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_else(|| "HEAD".into());
+
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&wt_root) else {
+        return Ok(out);
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join(".git").exists() {
+            continue;
+        }
+        let Some(slot) = path.file_name().and_then(|s| s.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let branch = Command::new("git")
+            .current_dir(&path)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("seamlock/pair/{slot}"));
+
+        let commits_ahead = Command::new("git")
+            .current_dir(&primary_root)
+            .args(["rev-list", "--count", &format!("{primary_head}..{branch}")])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+            .unwrap_or(0);
+
+        let dirty_files = Command::new("git")
+            .current_dir(&path)
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+            .unwrap_or(0);
+
+        let idle_secs = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut active = false;
+        let mut finished = false;
+        if let Some(arr) = live_agents {
+            for a in arr {
+                let ag_branch = a.get("branch").and_then(Value::as_str).unwrap_or("");
+                let ag_name = a.get("name").and_then(Value::as_str).unwrap_or("");
+                if ag_branch == branch || ag_name == slot || ag_name.contains(&slot) {
+                    let st = a
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if st == "finished" {
+                        finished = true;
+                    } else if st != "exited" {
+                        active = true;
+                    }
+                }
+            }
+        }
+        let intent = live_intents.and_then(|arr| {
+            arr.iter()
+                .find(|i| {
+                    let ag = i.get("agent").and_then(Value::as_str).unwrap_or("");
+                    ag == slot || ag.contains(&slot)
+                })
+                .and_then(|i| i.get("summary").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+
+        out.push(PairWorktreeInfo {
+            slot,
+            path,
+            branch,
+            active,
+            finished,
+            commits_ahead,
+            dirty_files,
+            idle_secs,
+            intent,
+        });
+    }
+    out.sort_by(|a, b| a.slot.cmp(&b.slot));
+    Ok(out)
+}
+
+/// Unpair (remove) a local paired worktree safely.
+///
+/// Refuses to remove an active, dirty, or unmerged worktree unless `force` is
+/// set (or `keep_branch` is set for clean unmerged commits).
+pub fn unpair_worktree(repo_path: &Path, raw_slot: &str, force: bool, keep_branch: bool) -> Result<String> {
+    let (_, primary_root) = primary_repo_root(repo_path)?;
+    let slot = sanitize_slot(raw_slot);
+    let pairs = list_pair_worktrees(&primary_root)?;
+    let Some(info) = pairs.into_iter().find(|p| p.slot == slot || p.slot == raw_slot) else {
+        anyhow::bail!("no paired worktree named `{raw_slot}` (run `seamlock pairs` to list)");
+    };
+
+    if info.active && !force {
+        anyhow::bail!(
+            "`{}` is currently active in the daemon — stop its session first or pass `--force`",
+            info.slot
+        );
+    }
+    if info.dirty_files > 0 && !force {
+        anyhow::bail!(
+            "`{}` is idle with {} uncommitted file(s) — check if it finished, commit/discard, or pass `--force`",
+            info.slot,
+            info.dirty_files
+        );
+    }
+    if info.commits_ahead > 0 && !force && !keep_branch {
+        anyhow::bail!(
+            "`{}` is idle with {} unmerged commit(s) on `{}` — merge first, pass `--keep-branch`, or `--force`",
+            info.slot,
+            info.commits_ahead,
+            info.branch
+        );
+    }
+
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    let rm = Command::new("git")
+        .current_dir(&primary_root)
+        .args(&args)
+        .arg(&info.path)
+        .output()?;
+    if !rm.status.success() {
+        anyhow::bail!(
+            "git worktree remove failed: {}",
+            String::from_utf8_lossy(&rm.stderr).trim()
+        );
+    }
+
+    let branch_note = if keep_branch {
+        format!(" (kept branch `{}`)", info.branch)
+    } else if info.branch.starts_with("seamlock/pair/") {
+        let flag = if force { "-D" } else { "-d" };
+        let del = Command::new("git")
+            .current_dir(&primary_root)
+            .args(["branch", flag, &info.branch])
+            .output();
+        if del.is_ok_and(|o| o.status.success()) {
+            format!(" and deleted branch `{}`", info.branch)
+        } else {
+            format!(" (kept branch `{}`)", info.branch)
+        }
+    } else {
+        String::new()
+    };
+
+    Ok(format!("Unpaired `{}`{branch_note}.", info.slot))
+}
+
+/// Automatically clean up paired worktrees that are idle (`idle_secs >= min_idle_secs`),
+/// not active in the daemon, have 0 dirty files, and 0 unmerged commits.
+pub fn auto_prune_idle_pairs(repo_path: &Path, min_idle_secs: u64) -> Vec<String> {
+    let Ok(pairs) = list_pair_worktrees(repo_path) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for p in pairs {
+        if p.is_safe_to_auto_unpair()
+            && p.idle_secs >= min_idle_secs
+            && let Ok(msg) = unpair_worktree(repo_path, &p.slot, false, false)
+        {
+            removed.push(msg);
+        }
+    }
+    removed
+}
+
 /// Return JSON status for the ambient daemon of `repo_path`.
 pub fn status_daemon(repo_path: &Path) -> Result<Value> {
     let (repo_key, worktree_root, common_dir) =
@@ -649,5 +905,38 @@ mod tests {
         assert_eq!(vm["messages"].as_array().unwrap().len(), 1);
         assert_eq!(vm["messages"][0]["from"], "antigravity");
         assert_eq!(vm["intents"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn list_unpair_and_auto_prune_protect_dirty_and_unmerged_worktrees() {
+        let dir = init_temp_repo();
+        let (wt_clean, _) = ensure_pair_worktree(dir.path(), "clean-slot").expect("wt_clean");
+        let (wt_dirty, _) = ensure_pair_worktree(dir.path(), "dirty-slot").expect("wt_dirty");
+        std::fs::write(wt_dirty.join("wip.py"), "x = 1\n").unwrap();
+
+        let pairs = list_pair_worktrees(dir.path()).expect("list");
+        assert_eq!(pairs.len(), 2);
+        let c = pairs.iter().find(|p| p.slot == "clean-slot").unwrap();
+        let d = pairs.iter().find(|p| p.slot == "dirty-slot").unwrap();
+        assert!(c.is_safe_to_auto_unpair());
+        assert!(!d.is_safe_to_auto_unpair());
+        assert_eq!(d.dirty_files, 1);
+
+        // Safe unpair refuses dirty worktree
+        let err = unpair_worktree(dir.path(), "dirty-slot", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("uncommitted"), "{err}");
+
+        // Auto-prune removes clean idle worktree, keeps dirty one
+        let pruned = auto_prune_idle_pairs(dir.path(), 0);
+        assert_eq!(pruned.len(), 1);
+        assert!(!wt_clean.exists());
+        assert!(wt_dirty.exists());
+
+        // Force unpair removes the dirty worktree cleanly
+        let forced = unpair_worktree(dir.path(), "dirty-slot", true, false).expect("force unpair");
+        assert!(forced.contains("dirty-slot"), "{forced}");
+        assert!(!wt_dirty.exists());
     }
 }

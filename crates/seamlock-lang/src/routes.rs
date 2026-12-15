@@ -83,6 +83,7 @@ fn make_route_symbol(path: &str, line: u32, method: &str, raw_route: &str) -> Op
             signature: None,
         },
         body: Digest::of(&sig),
+        behavior: None,
     })
 }
 

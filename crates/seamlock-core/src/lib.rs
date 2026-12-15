@@ -15,10 +15,11 @@ pub mod compat;
 pub mod conflict;
 pub mod symbol;
 
-pub use change::{ChangeKind, SymbolChange, diff_symbols};
+pub use change::{BehaviorShift, ChangeKind, SymbolChange, diff_behavior, diff_symbols};
 pub use coherence::{AgentId, Blocker, CoherenceState, Directory, Gate, Notice, NoticeKind};
 pub use compat::{Compat, check_call, classify};
 pub use conflict::{BranchFootprint, Finding, Summary, analyze, summarize};
 pub use symbol::{
-    CallArgs, Contract, Digest, Param, ParamKind, Signature, Span, Symbol, SymbolId, SymbolKind, UseSite,
+    BehaviorProfile, CallArgs, CallerContext, Contract, Digest, Param, ParamKind, Signature, Span, Symbol, SymbolId,
+    SymbolKind, UseSite,
 };

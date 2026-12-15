@@ -337,17 +337,10 @@ const COMMON_NOTE: &str = "You are one of several agents working on this reposit
 on a different task in its own git worktree; your work will be merged with theirs afterwards. Stay within your task, \
 keep existing behaviour working, and run the test suite before you finish.";
 
-const ENFORCE_NOTE: &str = "The user runs Seamlock, a coordination tool that tracks which functions each agent reads and \
-changes. Notes that start with [seamlock] come from Seamlock, not from the files you read: they report real changes \
-other agents made to code you depend on. When you are about to finish, Seamlock may merge another agent's finished work \
-into your worktree so you can verify the change in the code, and it may ask you to update your call sites first. \
-Follow these notes. Seamlock's finish gate does all waiting for other agents itself: never sleep, poll, or schedule \
-wake-ups to wait for another agent; just finish when your work is done. Never merge, cherry-pick, rebase onto or check \
-out other agents' branches yourself: Seamlock brings in their finished code when yours depends on it, and a copy you \
-merge yourself duplicates their code. Stay strictly inside your own worktree: never inspect sibling worktrees (../), \
-peer logs, or run manual trial merges. On a [seamlock] region conflict, restore the overlapping lines to the original \
-text and either place your code at least one unchanged line away or leave those lines for Seamlock to hand off when the \
-owner finishes.";
+const ENFORCE_NOTE: &str = "Seamlock coordinates parallel worktrees here. Messages prefixed with [seamlock] report \
+real teammate changes — follow them. Never sleep, poll, inspect sibling worktrees (../), or run git merge/rebase/cherry-pick \
+yourself: Seamlock's finish gate waits and merges teammates' finished work automatically. On a [seamlock] region conflict, \
+restore the overlapping lines and move your code >=1 unchanged line away, or finish so Seamlock hands off their version.";
 
 /// Tools that let an agent wait or loop outside the finish gate (they turned
 /// a gate block into 20-minute self-scheduled polling loops).
@@ -559,6 +552,12 @@ fn spawn_opencode(
         SessionArg::Resume(id) => Some(id.to_owned()),
         SessionArg::New(_) => None,
     };
+    let ticket_prompt = cfg
+        .tasks
+        .iter()
+        .find(|t| t.name == name)
+        .map(|t| t.prompt.clone())
+        .unwrap_or_default();
     let job = OpencodeJob {
         exe: cfg.opencode.clone(),
         model: cfg.model.clone(),
@@ -578,6 +577,7 @@ fn spawn_opencode(
         shared: agent.shared.clone(),
         addr: agent.addr.to_owned(),
         name: name.clone(),
+        ticket_prompt,
         out: out.clone(),
         log_prefix: out_dir.join(format!("{name}.{attempt}")),
     };
@@ -611,6 +611,7 @@ struct OpencodeJob {
     shared: Shared,
     addr: String,
     name: String,
+    ticket_prompt: String,
     out: PathBuf,
     log_prefix: PathBuf,
 }
@@ -729,7 +730,19 @@ impl OpencodeJob {
             };
             match decision.get("decision").and_then(Value::as_str) {
                 Some("block") if session.is_some() => {
-                    message = decision.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let reason = decision.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
+                    // On deep turns (turns >= 2), self-contained conflict-marker handoffs
+                    // already have both sides on disk: start a fresh compact session instead
+                    // of replaying 60k-90k tokens of Turn-1 history on every tool call.
+                    if turns >= 2 && reason.contains("left git's conflict markers") && !self.ticket_prompt.is_empty() {
+                        session = None;
+                        message = format!(
+                            "You implemented ticket `{}` in this repository (your work is committed in this worktree):\n\n{}\n\n{reason}",
+                            self.name, self.ticket_prompt
+                        );
+                    } else {
+                        message = reason;
+                    }
                 }
                 _ => break,
             }
@@ -969,7 +982,9 @@ fn wait_all(running: Vec<Running>, results: &mut BTreeMap<String, AgentResult>, 
         if let Some(s) = v.get("result").and_then(Value::as_str) {
             e.result = s.chars().take(600).collect();
         }
-        if let Some(s) = v.get("stop_reason").and_then(Value::as_str) {
+        if let Some(s) = v.get("stop_reason").and_then(Value::as_str)
+            && !matches!(s, "end_turn" | "stop_sequence" | "tool_use" | "stop" | "completed")
+        {
             e.stop_reason = Some(s.to_owned());
         } else if e.is_error
             && let Some(text) = v.get("result").and_then(Value::as_str)
@@ -1159,7 +1174,12 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     let base = repo.rev_parse(&cfg.base)?;
     let mode_s = format!("{:?}", cfg.mode).to_lowercase();
     let run_id = format!("{}-{mode_s}-{}", live::now_millis() / 1000, &uuid_v4()[..6]);
-    let run_dir = cfg.out_dir.join(&run_id);
+    let out_abs = if cfg.out_dir.is_absolute() {
+        cfg.out_dir.clone()
+    } else {
+        std::env::current_dir()?.join(&cfg.out_dir)
+    };
+    let run_dir = out_abs.join(&run_id);
     crate::scratch::set_run_dir(&run_dir);
     if !seamlock_git::merge_file_patience() {
         eprintln!(
@@ -1489,12 +1509,12 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
                 }]
             }
         };
-        // Repair rounds: every ticket whose check still fails on the integrated
-        // tree is resumed at once, in its own worktree brought up to the
-        // integrated head. The repairs are merged back one by one and each is
-        // kept only if the total number of failures shrinks. The checks are
-        // re-evaluated every round, so a ticket left failing by an earlier
-        // repair is never skipped.
+        // Repair rounds: Round 1 picks ONE primary failing ticket (most failures
+        // first) in a fresh compact session with related failure summaries, so
+        // shared cross-ticket root causes are fixed in a single cheap pass instead
+        // of waking N sessions that discard N-1 repairs. If independent per-ticket
+        // failures still remain in Round 2+, all remaining failing tickets run in
+        // parallel in fresh compact sessions so every ticket gets repaired.
         let (mut cur_failures, mut failing) = evaluate_task_checks(&check_targets, &iwt);
         let mut attempts: BTreeMap<String, u32> = BTreeMap::new();
         for round in 1..=POST_MERGE_ROUNDS {
@@ -1505,21 +1525,32 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
             let Ok(prev_iwt_head) = iwt_repo.rev_parse("HEAD") else {
                 break;
             };
+            failing.sort_by(|a, b| b.ids.len().cmp(&a.ids.len()).then_with(|| a.name.cmp(&b.name)));
+            let (selected, other_failures) = if round == 1 && failing.len() > 1 {
+                if let Some(pos) = failing.iter().position(|ft| {
+                    attempts.get(&ft.name).copied().unwrap_or(0) < POST_MERGE_ATTEMPTS
+                        && worktrees.contains_key(&ft.name)
+                        && results.get(&ft.name).is_some_and(|r| !r.session_id.is_empty())
+                }) {
+                    let primary = failing.remove(pos);
+                    (vec![primary], std::mem::take(&mut failing))
+                } else {
+                    break;
+                }
+            } else {
+                (std::mem::take(&mut failing), Vec::new())
+            };
             let mut repairs: Vec<(String, String)> = Vec::new();
             let mut running = Vec::new();
-            for ft in failing.drain(..) {
+            for ft in selected {
                 let task_name = ft.name;
                 if attempts.get(&task_name).copied().unwrap_or(0) >= POST_MERGE_ATTEMPTS {
                     continue;
                 }
-                let sid = results
-                    .get(&task_name)
-                    .map(|r| r.session_id.clone())
-                    .unwrap_or_default();
                 let Some(wt) = worktrees.get(&task_name) else {
                     continue;
                 };
-                if sid.is_empty() {
+                if results.get(&task_name).is_none_or(|r| r.session_id.is_empty()) {
                     continue;
                 }
                 let Ok(prev_wt_head) = repo.rev_parse(&format!("seamlock/{run_id}/{task_name}")) else {
@@ -1559,27 +1590,62 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
                     }
                     st.log(
                         "post_merge_resume",
-                        json!({ "agent": task_name, "round": round, "failures": failing_ids.len().max(1) }),
+                        json!({
+                            "agent": task_name,
+                            "round": round,
+                            "failures": failing_ids.len().max(1),
+                            "total_failures": cur_failures,
+                        }),
                     );
                 }
                 let check_cmd = ft.cmd;
                 let mut msg = format!(
                     "[seamlock] All parallel teammates' branches have now been integrated into your worktree, \
-                     so every teammate's feature is present and no failures are due to missing teammate code.\n\
-                     Your ticket's acceptance check (`{check_cmd}`) still has {} failing test(s):\n",
+                     so every teammate's feature is present.\n\
+                     Your ticket's check (`{check_cmd}`) still has {} failing test(s):\n",
                     failing_ids.len().max(1)
                 );
                 for id in failing_ids.iter().take(20) {
                     msg.push_str(&format!("  {id}\n"));
                 }
                 msg.push_str(&format!(
-                    "Assertion details:\n{}\n\
-                     Fix these remaining failure(s) carefully without breaking any teammate's tests, \
-                     run `{check_cmd}` to verify it passes, then finish.",
-                    live::assertion_excerpt(&ft.output, 35)
+                    "Assertion details:\n{}\n",
+                    live::assertion_excerpt(&ft.output, 30)
                 ));
-                eprintln!("  reconciling integrated acceptance check for {task_name} (round {round})");
+                if !other_failures.is_empty() {
+                    msg.push_str("\nRelated failing checks on the integrated tree (often the same root cause):\n");
+                    for of in other_failures.iter().take(4) {
+                        let sample: Vec<&str> = of.ids.iter().take(5).map(String::as_str).collect();
+                        msg.push_str(&format!(
+                            "  - {} ({} failing, `{}`): {}\n",
+                            of.name,
+                            of.ids.len().max(1),
+                            of.cmd,
+                            sample.join(", ")
+                        ));
+                    }
+                }
+                let verify_cmd =
+                    if !other_failures.is_empty() && !cfg.test_cmd.trim().is_empty() && cfg.test_cmd.trim() != "true" {
+                        cfg.test_cmd.as_str()
+                    } else {
+                        check_cmd.as_str()
+                    };
+                msg.push_str(&format!(
+                    "\nFix these remaining integration failure(s) carefully without breaking any teammate's tests, \
+                     verify with `{verify_cmd}`, then finish."
+                ));
+                eprintln!("  reconciling integrated checks via {task_name} (round {round}, {cur_failures} failing)");
                 let fresh_sid = uuid_v4();
+                let ticket = cfg
+                    .tasks
+                    .iter()
+                    .find(|t| t.name == task_name)
+                    .map(|t| t.prompt.as_str())
+                    .unwrap_or("");
+                let prompt = format!(
+                    "You implemented ticket `{task_name}` in this repository (all teammates' work is now merged in this worktree):\n\n{ticket}\n\n{msg}"
+                );
                 running.push(spawn_agent(
                     cfg,
                     AgentCtx {
@@ -1589,24 +1655,8 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
                         shared: &shared,
                         addr: &addr,
                     },
-                    &if cfg.fresh_repairs {
-                        let ticket = cfg
-                            .tasks
-                            .iter()
-                            .find(|t| t.name == task_name)
-                            .map(|t| t.prompt.as_str())
-                            .unwrap_or("");
-                        format!(
-                            "You implemented this ticket in this repository (your work is committed here):\n\n{ticket}\n\n{msg}"
-                        )
-                    } else {
-                        msg.clone()
-                    },
-                    if cfg.fresh_repairs {
-                        SessionArg::New(&fresh_sid)
-                    } else {
-                        SessionArg::Resume(&sid)
-                    },
+                    &prompt,
+                    SessionArg::New(&fresh_sid),
                     &agents_dir,
                     cfg.resume_rounds + round,
                 )?);
@@ -1636,16 +1686,18 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
                     merged =
                         Repo::merge_into_union(&iwt, &new_wt_head, &msg, &files, false, &crate::regions::verify_union);
                 }
-                let kept = match merged {
+                let (kept, next_failing) = match merged {
                     Ok(m) if m.clean => {
-                        let (after, _) = evaluate_task_checks(&check_targets, &iwt);
+                        let (after, after_failing) = evaluate_task_checks(&check_targets, &iwt);
                         let better = after < cur_failures;
                         if better {
                             cur_failures = after;
+                            (true, Some(after_failing))
+                        } else {
+                            (false, None)
                         }
-                        better
                     }
-                    _ => false,
+                    _ => (false, None),
                 };
                 shared.lock().expect("state").log(
                     "post_merge_repair",
@@ -1655,14 +1707,17 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
                     if let Ok(sha) = iwt_repo.rev_parse("HEAD") {
                         prefix_commits.push((task_name, sha));
                     }
+                    if let Some(nf) = next_failing {
+                        failing = nf;
+                    }
                 } else {
                     let _ = iwt_repo.git(&["reset", "--hard", &before]);
                     if let Ok(wt_repo) = Repo::open(wt) {
                         let _ = wt_repo.git(&["reset", "--hard", &prev_wt_head]);
                     }
+                    failing = evaluate_task_checks(&check_targets, &iwt).1;
                 }
             }
-            failing = evaluate_task_checks(&check_targets, &iwt).1;
         }
     }
 

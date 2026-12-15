@@ -64,6 +64,17 @@ pub enum Finding {
         /// invisible to file-level coordination and to textual merge.
         file_disjoint: bool,
     },
+    /// `producer` changed the implementation (same signature) of a symbol that
+    /// `consumer`'s new code calls, with a high-precision behavioral shift that
+    /// applies to the consumer's call site (advisory — never blocks `READY TO MERGE`).
+    BehavioralDependency {
+        producer: String,
+        consumer: String,
+        symbol: SymbolId,
+        shifts: Vec<String>,
+        sites: Vec<UseSite>,
+        file_disjoint: bool,
+    },
     /// Both branches add a symbol with the same qualified name.
     DuplicateDefinition { a: String, b: String, symbol: SymbolId },
 }
@@ -135,6 +146,36 @@ fn pair(a: &BranchFootprint, b: &BranchFootprint, out: &mut Vec<Finding>) {
                 });
             }
         }
+        // Tier-1 behavioral shifts on `BodyChanged` symbols: only emit when consumer
+        // actually *calls* the symbol and passes caller-side precision guards.
+        for c in producer
+            .changes
+            .iter()
+            .filter(|c| c.is_body_change() && !c.behavioral_shifts.is_empty())
+        {
+            if let Some(sites) = consumer.uses.get(&c.symbol) {
+                let call_sites: Vec<UseSite> = sites.iter().filter(|s| s.call.is_some()).cloned().collect();
+                if call_sites.is_empty() {
+                    continue;
+                }
+                let matched_shifts: Vec<String> = c
+                    .behavioral_shifts
+                    .iter()
+                    .filter(|sh| call_sites.iter().any(|s| sh.applies_to_site(s)))
+                    .map(|sh| sh.describe())
+                    .collect();
+                if !matched_shifts.is_empty() {
+                    out.push(Finding::BehavioralDependency {
+                        producer: producer.name.clone(),
+                        consumer: consumer.name.clone(),
+                        symbol: c.symbol.clone(),
+                        shifts: matched_shifts,
+                        sites: call_sites,
+                        file_disjoint,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -191,6 +232,9 @@ pub struct Summary {
     pub breaking_contract_dependencies_file_disjoint: usize,
     /// Contract dependencies where the consumer's own call sites violate the new contract.
     pub violating_contract_dependencies: usize,
+    /// Same-signature behavioral shifts affecting a peer's call site (advisory).
+    #[serde(default)]
+    pub behavioral_dependencies: usize,
     pub duplicate_definitions: usize,
 }
 
@@ -230,6 +274,7 @@ pub fn summarize(findings: &[Finding]) -> Summary {
                     }
                 }
             }
+            Finding::BehavioralDependency { .. } => s.behavioral_dependencies += 1,
             Finding::DuplicateDefinition { .. } => s.duplicate_definitions += 1,
         }
     }
@@ -250,6 +295,7 @@ mod tests {
             before: None,
             after: None,
             compat: None,
+            behavioral_shifts: Vec::new(),
         }
     }
 
@@ -277,6 +323,7 @@ mod tests {
                     from: SymbolId::new("auth.reset.request_reset"),
                     text: "send_email(user.email, reset_msg(token))".into(),
                     call: None,
+                    caller_ctx: None,
                 }],
             )]),
         };

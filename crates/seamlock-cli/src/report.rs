@@ -158,6 +158,23 @@ pub fn analysis(a: &Analysis, sim: Option<&Simulation>) -> String {
             } => {
                 let _ = writeln!(out, "  SYMBOL     {x} & {y}: {symbol}   ({a_change:?} / {b_change:?})");
             }
+            Finding::BehavioralDependency {
+                producer,
+                consumer,
+                symbol,
+                shifts,
+                sites,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "  BEHAVIOR   {producer} -> {consumer}: {symbol} (same signature)  [{}]",
+                    shifts.join("; ")
+                );
+                for s in sites {
+                    let _ = writeln!(out, "               {}:{}  {}", s.path, s.line, s.text);
+                }
+            }
             Finding::DuplicateDefinition { a: x, b: y, symbol } => {
                 let _ = writeln!(out, "  DUPLICATE  {x} & {y}: both add {symbol}");
             }

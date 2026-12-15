@@ -582,6 +582,7 @@ fn hand_off_with_conflict_markers_is_held_until_resolved() {
     git(&owner_wt, &["commit", "-qam", "owner"]);
     fs::write(yielder_wt.join("m.py"), BASE.replace("return 1", "return 11")).unwrap();
     git(&yielder_wt, &["commit", "-qam", "yielder"]);
+    let pre_merge = repo.rev_parse("b/yielder").unwrap();
     let head = repo.rev_parse("b/owner").unwrap();
     // The state a conflicting hand-off leaves behind.
     let out =
@@ -590,7 +591,7 @@ fn hand_off_with_conflict_markers_is_held_until_resolved() {
     {
         let a = st.agents.get_mut("yielder").unwrap();
         a.pending_conflicts = out.conflicted_files.clone();
-        a.pending_peer = Some(("owner".into(), head.clone()));
+        a.pending_peer = Some(("owner".into(), head.clone(), pre_merge));
         a.merged_producers.insert("owner".into());
     }
     st.agents.get_mut("owner").unwrap().status = live::Status::Finished;
@@ -1048,6 +1049,7 @@ fn peer_hunk_survival_gate_blocks_keep_ours_and_dropped_peer_symbols() {
     let yielder_src = BASE.replace("return 1", "return 11");
     fs::write(yielder_wt.join("m.py"), &yielder_src).unwrap();
     git(&yielder_wt, &["commit", "-qam", "yielder"]);
+    let pre_merge = repo.rev_parse("b/yielder").unwrap();
     let head = repo.rev_parse("b/owner").unwrap();
 
     let out =
@@ -1056,7 +1058,7 @@ fn peer_hunk_survival_gate_blocks_keep_ours_and_dropped_peer_symbols() {
     {
         let a = st.agents.get_mut("yielder").unwrap();
         a.pending_conflicts = out.conflicted_files.clone();
-        a.pending_peer = Some(("owner".into(), head.clone()));
+        a.pending_peer = Some(("owner".into(), head.clone(), pre_merge));
         a.merged_producers.insert("owner".into());
     }
     st.agents.get_mut("owner").unwrap().status = live::Status::Finished;

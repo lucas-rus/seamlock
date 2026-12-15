@@ -117,7 +117,8 @@ pub fn analyze_worktrees(repo: &Repo, base: &str, include_clean: bool) -> Result
                 *a = map_name(a);
                 *b = map_name(b);
             }
-            Finding::ContractDependency { producer, consumer, .. } => {
+            Finding::ContractDependency { producer, consumer, .. }
+            | Finding::BehavioralDependency { producer, consumer, .. } => {
                 *producer = map_name(producer);
                 *consumer = map_name(consumer);
             }
@@ -658,6 +659,8 @@ pub struct SeHygiene {
     pub duplicate_definitions: Vec<String>,
     pub breaking_contract_dependencies: usize,
     pub compatible_contract_dependencies: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behavioral_advisories: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -957,7 +960,8 @@ fn between_absorbed(f: &Finding, absorbed: &BTreeMap<String, BTreeSet<String>>, 
         Finding::FileOverlap { a, b, .. }
         | Finding::SameSymbol { a, b, .. }
         | Finding::DuplicateDefinition { a, b, .. } => (a, b),
-        Finding::ContractDependency { producer, consumer, .. } => (producer, consumer),
+        Finding::ContractDependency { producer, consumer, .. }
+        | Finding::BehavioralDependency { producer, consumer, .. } => (producer, consumer),
     };
     let (a, b) = (agent_of(a, prefix), agent_of(b, prefix));
     absorbed.get(a).is_some_and(|s| s.contains(b)) || absorbed.get(b).is_some_and(|s| s.contains(a))
@@ -1091,6 +1095,31 @@ pub fn build_mrp_for_run(
         None => Vec::new(),
     };
 
+    let mut seen_beh = BTreeSet::new();
+    let behavioral_advisories: Vec<String> = own_findings
+        .iter()
+        .filter_map(|f| match f {
+            Finding::BehavioralDependency {
+                producer,
+                consumer,
+                symbol,
+                shifts,
+                ..
+            } => {
+                let shift_text = shifts.join("; ");
+                if !seen_beh.insert((symbol.0.clone(), shift_text.clone())) {
+                    return None;
+                }
+                let prod_name = producer.rsplit('/').next().unwrap_or(producer);
+                let cons_name = consumer.rsplit('/').next().unwrap_or(consumer);
+                Some(format!(
+                    "`{prod_name}` -> `{cons_name}` on `{symbol}` (same signature): {shift_text}"
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+
     let (breaking_deps, compat_deps) = if analysis.is_some() {
         let s = seamlock_core::summarize(&own_findings);
         (
@@ -1166,6 +1195,7 @@ pub fn build_mrp_for_run(
             duplicate_definitions,
             breaking_contract_dependencies: breaking_deps,
             compatible_contract_dependencies: compat_deps,
+            behavioral_advisories,
         },
         rationale: RationaleSection {
             ordering_edges,
@@ -1401,6 +1431,16 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
         "- Cross-branch contract dependencies: **{} breaking**, **{} compatible**{reconciled}",
         mrp.se_hygiene.breaking_contract_dependencies, mrp.se_hygiene.compatible_contract_dependencies
     );
+    if !mrp.se_hygiene.behavioral_advisories.is_empty() {
+        let _ = writeln!(
+            s,
+            "- Behavioral seams (advisory, same signature): **{}**",
+            mrp.se_hygiene.behavioral_advisories.len()
+        );
+        for adv in &mrp.se_hygiene.behavioral_advisories {
+            let _ = writeln!(s, "  - {adv}");
+        }
+    }
 
     s.push_str("\n## 4. Integration Rationale\n\n");
     if mrp.rationale.ordering_edges.is_empty() && mrp.rationale.handoffs_performed.is_empty() {

@@ -104,8 +104,8 @@ pub struct AgentInfo {
     pub stats: AgentStats,
     /// Files with conflict markers from a peer merge the agent must resolve.
     pub pending_conflicts: Vec<String>,
-    /// Peer whose merge is in progress (committed once conflicts are resolved).
-    pub pending_peer: Option<(String, String)>,
+    /// Peer whose merge is in progress: `(peer_name, peer_head, agent_pre_merge_head)`.
+    pub pending_peer: Option<(String, String, String)>,
     /// Position in the task list; the lower rank owns contested regions.
     pub rank: usize,
     /// Latest snapshot commit of the worktree (region coherence).
@@ -370,7 +370,11 @@ pub struct State {
     /// Debounce window before publishing contract changes (default 0 = immediate).
     pub publish_debounce: Duration,
     /// Region notices already sent: (yielder, owner, file).
+    /// `(yielder, owner, file)` pairs already alerted for a genuine region conflict.
     pub(crate) region_alerted: BTreeSet<(String, String, String)>,
+    /// `(yielder, owner, file)` pairs whose overlap was verified auto-unionable
+    /// (kept separate from `region_alerted` so `PreToolUse` never false-warns on them).
+    pub(crate) region_unioned: BTreeSet<(String, String, String)>,
     /// Pairs (yielder, owner) with a region yielded at some point: the owner's
     /// finished work is handed over to the yielder.
     pub(crate) region_yields: BTreeSet<(String, String)>,
@@ -478,6 +482,7 @@ impl State {
             enforce_gate: true,
             publish_debounce: Duration::ZERO,
             region_alerted: BTreeSet::new(),
+            region_unioned: BTreeSet::new(),
             region_yields: BTreeSet::new(),
             finishes: 0,
             waiting: BTreeMap::new(),
@@ -698,6 +703,8 @@ impl State {
                     .filter(|n| {
                         !matches!(&n.kind, NoticeKind::DuplicateSymbol { owner, .. }
                             if n.to == id && absorbed.contains(&owner.0))
+                            && !matches!(&n.kind, NoticeKind::BehavioralAdvisory { by, reverse: true, .. }
+                            if n.to == id && absorbed.contains(&by.0))
                     }),
             );
             let has_contract_edit = fp.changes.iter().any(|ch| ch.is_contract_change());
@@ -1151,6 +1158,18 @@ impl State {
             if self.same_workspace(&n.to.0, &n.source().0) {
                 continue;
             }
+            // Never deliver notices into an already-finished or stopped agent's dead inbox.
+            if self.agents.get(&n.to.0).is_some_and(|a| a.status.done()) {
+                continue;
+            }
+            // Compatible (non-breaking) contract notices require no action from callers;
+            // delivering them only invalidates the recipient's prompt cache and adds reasoning tokens.
+            if matches!(
+                n.kind,
+                NoticeKind::ContractChanged { breaking: false, .. } | NoticeKind::HeadsUp { breaking: false, .. }
+            ) {
+                continue;
+            }
             self.log(
                 "notice",
                 json!({ "to": n.to, "symbol": n.symbol, "kind": notice_kind(&n), "sites": n.sites.len() }),
@@ -1508,6 +1527,7 @@ fn remove_ambient_agent(st: &mut State, agent: &str, reason: Option<&str>) {
     st.dir.release(&AgentId::new(agent));
     st.waiting.remove(agent);
     st.region_alerted.retain(|(y, o, _)| y != agent && o != agent);
+    st.region_unioned.retain(|(y, o, _)| y != agent && o != agent);
     st.region_yields.retain(|(y, o)| y != agent && o != agent);
     st.file_owners.retain(|_, owner| owner != agent);
     st.file_added_by.retain(|_, owner| owner != agent);
@@ -3437,18 +3457,19 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             };
             if st.peer_merge {
                 let result = Repo::commit_if_dirty(&wt, &format!("seamlock: checkpoint of {agent} before merging {p}"))
-                    .and_then(|_| {
+                    .and_then(|pmh| {
                         Repo::merge_keep_conflicts(&wt, &p_head, &format!("seamlock: merge {p} into {agent}"))
+                            .map(|out| (pmh, out))
                     });
                 match result {
-                    Ok(out) if !out.clean => {
+                    Ok((pmh, out)) if !out.clean => {
                         if let Some(a) = st.agents.get_mut(agent) {
                             a.merged_producers.insert(p.clone());
                             a.merged_revs.insert(p.clone(), p_head.clone());
                             a.stats.merges.push(p.clone());
                             a.stats.gate_blocks += 1;
                             a.pending_conflicts = out.conflicted_files.clone();
-                            a.pending_peer = Some((p.clone(), p_head.clone()));
+                            a.pending_peer = Some((p.clone(), p_head.clone(), pmh));
                         }
                         st.log(
                             "merge",
@@ -3705,6 +3726,7 @@ fn normalize_newlines(s: &str) -> String {
 fn check_peer_hunk_survival(
     repo: &Repo,
     agent_base: &str,
+    pre_merge_head: &str,
     peer_head: &str,
     wt: &Path,
     conflicted_files: &[String],
@@ -3718,9 +3740,9 @@ fn check_peer_hunk_survival(
         .unwrap_or_else(|_| agent_base.to_owned());
     let base_files = repo.read_files(&merge_base, conflicted_files).unwrap_or_default();
     let peer_files = repo.read_files(peer_head, conflicted_files).unwrap_or_default();
-    let ours_files = Repo::open(wt)
-        .and_then(|r| r.read_files("HEAD", conflicted_files))
-        .unwrap_or_default();
+    // Compare against the captured pre-merge commit (NOT mutable `HEAD`, which
+    // advances if the agent itself ran `git commit` after resolving markers!).
+    let ours_files = repo.read_files(pre_merge_head, conflicted_files).unwrap_or_default();
 
     for f in conflicted_files {
         let Some(peer_src) = peer_files.get(f) else {
@@ -3778,7 +3800,7 @@ fn check_peer_hunk_survival(
 /// survives conflict resolution, then commit it.
 fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
     let wt = st.agents[agent].worktree.clone();
-    if let Some((peer, head)) = st.agents[agent].pending_peer.clone() {
+    if let Some((peer, head, pre_merge_head)) = st.agents[agent].pending_peer.clone() {
         let pending_files = st.agents[agent].pending_conflicts.clone();
         let unresolved: Vec<String> = pending_files
             .iter()
@@ -3797,7 +3819,7 @@ fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
             ));
         }
         let agent_base = st.agents[agent].base.clone();
-        let survival = check_peer_hunk_survival(&st.repo, &agent_base, &head, &wt, &pending_files);
+        let survival = check_peer_hunk_survival(&st.repo, &agent_base, &pre_merge_head, &head, &wt, &pending_files);
         if !survival.is_empty() {
             st.log(
                 "peer_hunk_clobbered",
@@ -3845,11 +3867,21 @@ fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
                 details.join("; ")
             ));
         }
-        if let Err(e) = Repo::commit_if_dirty(
-            &wt,
-            &format!("seamlock: merge {peer} into {agent} (conflicts resolved)"),
-        ) {
-            st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+        let commit_msg = format!("seamlock: merge {peer} into {agent} (conflicts resolved)");
+        match Repo::commit_if_dirty(&wt, &commit_msg) {
+            Ok(cur_head) => {
+                // If the agent resolved markers and ran `git merge --abort` or a
+                // single-parent commit, record `head` as a parent so git knows
+                // `peer` is already merged and Seamlock never re-merges it twice.
+                if !st.repo.is_ancestor(&head, &cur_head)
+                    && let Err(e) = Repo::record_merge_parent(&wt, &head, &commit_msg)
+                {
+                    st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+                }
+            }
+            Err(e) => {
+                st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+            }
         }
         let base = st.agents[agent].base.clone();
         let new_base = st.advance_base(&base, &head);
@@ -3935,6 +3967,9 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
             let _ = st.refresh_inner(agent, true);
             continue;
         }
+        let pre_merge_head = Repo::open(&wt)
+            .and_then(|r| r.rev_parse("HEAD"))
+            .unwrap_or_else(|_| st.agents[agent].base.clone());
         match Repo::merge_keep_conflicts(&wt, &head, &format!("seamlock: merge {peer} into {agent}")) {
             Ok(out) => {
                 if let Some(a) = st.agents.get_mut(agent) {
@@ -3960,7 +3995,7 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
                 }
                 if let Some(a) = st.agents.get_mut(agent) {
                     a.pending_conflicts = out.conflicted_files.clone();
-                    a.pending_peer = Some((peer.clone(), head));
+                    a.pending_peer = Some((peer.clone(), head, pre_merge_head));
                 }
                 return Some(format!(
                     "[seamlock] Agent `{peer}` finished work that conflicts with yours in: {}. Seamlock has merged \
@@ -4089,6 +4124,7 @@ fn notice_kind(n: &Notice) -> &'static str {
         NoticeKind::LeaseHeld { .. } => "lease_held",
         NoticeKind::DuplicateSymbol { .. } => "duplicate_symbol",
         NoticeKind::Negotiation { .. } => "negotiation",
+        NoticeKind::BehavioralAdvisory { .. } => "behavioral_advisory",
     }
 }
 
@@ -4426,6 +4462,71 @@ mod tests {
         assert!(
             cyclic_graphs > 1_000,
             "expected >1000 cyclic 4-agent topologies tested, got {cyclic_graphs}"
+        );
+    }
+
+    #[test]
+    fn peer_hunk_survival_uses_pre_merge_head_even_after_agent_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(d.join("app.py"), "def base():\n    return 0\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(d).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+
+        // Peer adds `peer_fn` modifying line 2.
+        git(&["checkout", "-q", "-b", "peer", &base]);
+        std::fs::write(
+            d.join("app.py"),
+            "def base():\n    return 1\n\ndef peer_fn():\n    return 2\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "peer"]);
+        let peer_head = repo.rev_parse("HEAD").unwrap();
+
+        // Agent adds `agent_fn` modifying line 2 on its own branch.
+        git(&["checkout", "-q", "-b", "agent", &base]);
+        std::fs::write(
+            d.join("app.py"),
+            "def base():\n    return 3\n\ndef agent_fn():\n    return 4\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "agent"]);
+        let pre_merge_head = repo.rev_parse("HEAD").unwrap();
+
+        // Agent merges peer, resolves keeping BOTH functions, and commits on its own!
+        let _ = Repo::merge_keep_conflicts(d, &peer_head, "merge peer");
+        std::fs::write(
+            d.join("app.py"),
+            "def base():\n    return 3\n\ndef peer_fn():\n    return 2\n\ndef agent_fn():\n    return 4\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "agent resolved merge"]);
+
+        // With `pre_merge_head`, survival check MUST pass (previously failed against mutable `HEAD`).
+        let probs = check_peer_hunk_survival(&repo, &base, &pre_merge_head, &peer_head, d, &["app.py".into()]);
+        assert!(
+            probs.is_empty(),
+            "expected clean survival after agent commit, got: {probs:?}"
         );
     }
 }

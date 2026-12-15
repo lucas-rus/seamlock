@@ -2,6 +2,27 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.40] - 2026-12-15
+
+### Added
+- **Static behavioral fingerprinting & live bidirectional advisories (Tier 1 + Tier 2, zero false alarms):**
+  - `seamlock-lang` (`behavior.rs`) extracts compact AST behavioral profiles for Python and TypeScript/JS functions/methods: closed returned dict/object literal keys (including 1-hop unmutated local variables with conservative mutation poisoning), newly nullable returns (ignoring void early-exit `return`), newly raised/thrown exception classes, and newly introduced `status`/`state`/`role`/`phase`/`stage` domain literals.
+  - Caller-context guards (`null_guarded`, `try_guarded`, `accessed_keys`) suppress advisories for callers that already handle the shift or do not access the removed key.
+  - Non-blocking `NoticeKind::BehavioralAdvisory` whispers once to affected callers (with branch-aware defensive guidance) and emits a reverse advisory back to the still-working producer when an affected caller has already finished, plus a dedicated behavioral advisories section in the Merge-Readiness Pack (`mrp.md` / `mrp.json`) that never triggers false `HOLD`s.
+- **Additive Python & TypeScript/JS import-block union (`seamlock-git`):** deterministically merges additive import conflicts (including newly appended declarations right after an import hunk) while rejecting deleted base imports or conflicting local-name bindings, still verified by full tree-sitter AST parse and duplicate-definition checks (`verify_union`).
+
+### Changed
+- **Major token & coordination efficiency improvements:**
+  - Per-file verified union filtering and multi-peer `region_conflict` coalescing per `(yielder, file)` eliminate redundant Turn-1 region conflict noise on cleanly unionable files while keeping 100% finish-gate validation.
+  - Suppress non-actionable `contract_compatible` and finished-agent notices in `live.rs`, compact `DuplicateSymbol` notices and `ENFORCE_NOTE`, and use fresh compact sessions on deep conflict-marker handoffs (`turns >= 2`).
+  - Single-owner fresh Round-1 post-merge reconciliation fixes shared cross-ticket root causes in one compact pass before fanning out in parallel on Round 2+ if independent per-ticket failures remain.
+
+### Fixed
+- **Peer-hunk survival check (`check_peer_hunk_survival`):** compare resolved files against an immutable captured `pre_merge_head` instead of mutable `HEAD` so agents that commit their own conflict resolutions no longer trigger false `peer_hunk_clobbered` loops, and ensure `Repo::record_merge_parent` / `commit_if_dirty` preserve merge parentage cleanly.
+- **`PreToolUse` region warnings:** track `region_unioned` separately from `region_alerted` so auto-unioned files never trigger spurious pre-write warnings.
+- **Relative `--out` path handling in `seamlock run`:** resolve relative `--out` paths against the caller's working directory before creating worktrees.
+- **Claude CLI normal `end_turn` stop reason:** stop reporting normal `"stop_reason": "end_turn"` (and `stop_sequence`, `tool_use`, `stop`, `completed`) as provider refusals in `report.md`.
+
 ## [0.4.39] - 2026-12-14
 
 ### Added

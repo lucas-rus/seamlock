@@ -25,7 +25,7 @@ use crate::live::{Shared, State, Status};
 use seamlock_core::SymbolKind;
 use seamlock_git::{Hunk, Repo};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Most lines of the owner's code quoted per hunk in a notice.
@@ -242,7 +242,7 @@ fn can_union_cleanly(repo: &Repo, a: &str, b: &str) -> bool {
 struct PeerEditCheck {
     peer: String,
     found: Vec<FileConflict>,
-    pair_can_union: bool,
+    unioned: BTreeSet<String>,
 }
 
 fn compute_peer_checks(repo: &Repo, me: &str, peers: &[(String, String)]) -> Vec<PeerEditCheck> {
@@ -252,23 +252,24 @@ fn compute_peer_checks(repo: &Repo, me: &str, peers: &[(String, String)]) -> Vec
             continue;
         }
         let found = conflicts(repo, me, snap);
-        let pair_can_union = !found.is_empty() && found.iter().all(insert_only) && can_union_cleanly(repo, me, snap);
+        let unioned = if found.is_empty() {
+            BTreeSet::new()
+        } else {
+            let paths: Vec<String> = found.iter().map(|f| f.file.clone()).collect();
+            repo.unionable_files(me, snap, &paths, &verify_union)
+                .unwrap_or_default()
+        };
         out.push(PeerEditCheck {
             peer: peer.clone(),
             found,
-            pair_can_union,
+            unioned,
         });
     }
     out
 }
 
 fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
-    for PeerEditCheck {
-        peer,
-        found,
-        pair_can_union,
-    } in checks
-    {
+    for PeerEditCheck { peer, found, unioned } in checks {
         if !st.agents.contains_key(&peer) {
             continue;
         }
@@ -280,35 +281,51 @@ fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
         st.region_alerted.retain(|(y, o, f)| {
             !(((y == agent && o == &peer) || (y == &peer && o == agent)) && !live.contains(&f.as_str()))
         });
+        st.region_unioned.retain(|(y, o, f)| {
+            !(((y == agent && o == &peer) || (y == &peer && o == agent)) && !live.contains(&f.as_str()))
+        });
         let new: Vec<FileConflict> = found
             .into_iter()
             .filter(|f| {
                 !st.region_alerted
                     .contains(&(yielder.clone(), owner.clone(), f.file.clone()))
+                    && !st
+                        .region_unioned
+                        .contains(&(yielder.clone(), owner.clone(), f.file.clone()))
             })
             .collect();
         if new.is_empty() {
             continue;
         }
-        // Insert/insert collisions that pass verified union merge need no
-        // action at all: integration keeps both insertions (union merge).
-        if pair_can_union && new.iter().all(insert_only) {
-            for f in &new {
-                st.region_alerted
+        // Per-file verified union filtering: files whose overlaps are pure
+        // insertions or additive imports that pass `verify_union` (AST parse,
+        // balanced brackets, zero duplicate definitions) need no live action.
+        let (auto_unioned, remaining): (Vec<FileConflict>, Vec<FileConflict>) =
+            new.into_iter().partition(|f| unioned.contains(&f.file));
+        if !auto_unioned.is_empty() {
+            for f in &auto_unioned {
+                st.region_unioned
                     .insert((yielder.clone(), owner.clone(), f.file.clone()));
             }
             st.log(
                 "region_union",
-                json!({ "yielder": yielder, "owner": owner, "files": new.iter().map(|f| &f.file).collect::<Vec<_>>() }),
+                json!({
+                    "yielder": yielder,
+                    "owner": owner,
+                    "files": auto_unioned.iter().map(|f| &f.file).collect::<Vec<_>>()
+                }),
             );
+        }
+        if remaining.is_empty() {
             continue;
         }
         // Hunks are oriented from `agent`'s side; flip them for the notice if
         // the peer is the one who yields.
         let new: Vec<FileConflict> = if yielder == agent {
-            new
+            remaining
         } else {
-            new.into_iter()
+            remaining
+                .into_iter()
                 .map(|f| FileConflict {
                     file: f.file,
                     mine: f.theirs,
@@ -316,16 +333,29 @@ fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
                 })
                 .collect()
         };
+        let already_alerted_files: BTreeSet<String> = st
+            .region_alerted
+            .iter()
+            .filter(|(y, o, _)| y == &yielder && o != &owner)
+            .map(|(_, _, f)| f.clone())
+            .collect();
         for f in &new {
             st.region_alerted
                 .insert((yielder.clone(), owner.clone(), f.file.clone()));
         }
         st.region_yields.insert((yielder.clone(), owner.clone()));
+        let notice_files: Vec<FileConflict> = new
+            .into_iter()
+            .filter(|f| !already_alerted_files.contains(&f.file))
+            .collect();
+        if notice_files.is_empty() {
+            continue;
+        }
         let owner_finished = st.agents[&owner].status.done();
-        let text = render(&owner, owner_finished, &new);
+        let text = render(&owner, owner_finished, &notice_files);
         st.log(
             "region_conflict",
-            json!({ "yielder": yielder, "owner": owner, "detected_by": agent, "files": new.iter().map(|f| &f.file).collect::<Vec<_>>() }),
+            json!({ "yielder": yielder, "owner": owner, "detected_by": agent, "files": notice_files.iter().map(|f| &f.file).collect::<Vec<_>>() }),
         );
         if let Some(a) = st.agents.get_mut(&yielder) {
             a.region_notes.push(text);
@@ -401,11 +431,14 @@ fn merge_with_markers(
     head: &str,
     msg: &str,
 ) -> Option<Gate> {
+    let pre_merge_head = Repo::open(wt)
+        .and_then(|r| r.rev_parse("HEAD"))
+        .unwrap_or_else(|_| st.agents[agent].base.clone());
     match Repo::merge_keep_conflicts(wt, head, msg) {
         Ok(out) if !out.clean => {
             if let Some(a) = st.agents.get_mut(agent) {
                 a.pending_conflicts = out.conflicted_files.clone();
-                a.pending_peer = Some((peer.to_owned(), head.to_owned()));
+                a.pending_peer = Some((peer.to_owned(), head.to_owned(), pre_merge_head));
                 a.merged_producers.insert(peer.to_owned());
                 a.stats.merges.push(peer.to_owned());
             }
@@ -431,8 +464,9 @@ fn merge_with_markers(
                 "[seamlock] `{peer}` finished, and its work overlaps yours. Seamlock merged it into your worktree and \
                  left git's conflict markers in: {}. In each conflict, the part between `<<<<<<<` and `=======` is \
                  yours and the part between `=======` and `>>>>>>>` is `{peer}`'s finished code.{theirs} Keep their \
-                 code working and add your change next to it or on top of it, remove all markers, run your check, \
-                 then finish. There is nothing else to investigate: the rest of their work merged cleanly.",
+                 code working and add your change next to it or on top of it, remove all markers, do not run \
+                 `git merge --abort` or `git reset` (Seamlock commits the merge for you), run your check, then finish. \
+                 There is nothing else to investigate: the rest of their work merged cleanly.",
                 places.join(", ")
             )))
         }
@@ -543,8 +577,8 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
             continue;
         }
         let found = conflicts(&st.repo, &me, &snap);
-        if !found.is_empty() && found.iter().all(insert_only) && can_union_cleanly(&st.repo, &me, &snap) {
-            // Verified pure insertions at the same points: integration combines them.
+        if !found.is_empty() && can_union_cleanly(&st.repo, &me, &snap) {
+            // Verified union (pure insertions / additive imports): integration combines them.
             continue;
         } else if !found.is_empty() {
             for f in &found {

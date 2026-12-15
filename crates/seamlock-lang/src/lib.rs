@@ -7,6 +7,7 @@
 //! contracts ([`schema`]: SQL, Prisma, Protobuf, OpenAPI), and cross-language
 //! HTTP routes ([`routes`]); [`index_file`] picks the front-end by file extension.
 
+pub mod behavior;
 pub mod cpp_lang;
 pub mod go_lang;
 pub mod polyglot;
@@ -16,7 +17,7 @@ pub mod rust_lang;
 pub mod schema;
 pub mod typescript;
 
-use seamlock_core::{CallArgs, Symbol, SymbolId, SymbolKind, UseSite};
+use seamlock_core::{CallArgs, CallerContext, Symbol, SymbolId, SymbolKind, UseSite};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -61,6 +62,9 @@ pub struct FileIndex {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exports: Vec<ImportBinding>,
     pub refs: Vec<RawRef>,
+    /// Enclosing caller guard/key-access summary per function/method symbol.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caller_contexts: BTreeMap<SymbolId, CallerContext>,
     /// The parser recovered from syntax errors (results may be partial).
     pub has_errors: bool,
 }
@@ -764,6 +768,7 @@ impl RepoIndex {
                     from: r.from.clone(),
                     text: r.text.clone(),
                     call: if whole { r.args.clone() } else { None },
+                    caller_ctx: f.caller_contexts.get(&r.from).cloned(),
                 };
                 let v = out.entry(target).or_default();
                 if !v.contains(&site) {

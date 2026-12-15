@@ -207,6 +207,32 @@ enum Command {
         #[arg(long)]
         no_launch: bool,
     },
+    /// List active and idle paired worktrees for this repository (auto-prunes clean idle pairs).
+    Pairs {
+        /// Repository path (defaults to current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unpair (remove) a paired worktree cleanly (refuses active/dirty/unmerged unless `--force`).
+    Unpair {
+        /// Paired worktree name (e.g. `claude`, `opencode`). Omit with `--all`.
+        target: Option<String>,
+        /// Unpair all eligible idle worktrees (or all with `--force`).
+        #[arg(long)]
+        all: bool,
+        /// Force removal even if active, dirty, or unmerged.
+        #[arg(long)]
+        force: bool,
+        /// Remove the worktree folder but keep its `seamlock/pair/*` git branch.
+        #[arg(long)]
+        keep_branch: bool,
+        /// Repository path (defaults to current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
     /// Send a live message to another local agent sharing this repository (`all` for broadcast).
     Say {
         /// Target agent/session name, or `all`.
@@ -927,6 +953,73 @@ fn run_main() -> Result<()> {
             let lines = seamlock_cli::hub::pair_local_agents_with_options(&repo, &exe, &targets, &opts)?;
             for line in lines {
                 println!("{line}");
+            }
+        }
+        Command::Pairs { repo, json } => {
+            let pruned = seamlock_cli::ambient::auto_prune_idle_pairs(&repo, 1800);
+            let pairs = seamlock_cli::ambient::list_pair_worktrees(&repo)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "pairs": pairs,
+                        "auto_pruned": pruned,
+                    }))?
+                );
+            } else {
+                for note in &pruned {
+                    println!("(auto-cleaned) {note}");
+                }
+                if pairs.is_empty() {
+                    println!("No paired worktrees in this repo. Run `seamlock pair claude opencode` to start.");
+                } else {
+                    println!("{:<18} {:<10} {:<24} {:<18} INTENT", "NAME", "STATE", "BRANCH", "WORK");
+                    for p in &pairs {
+                        let work = match (p.commits_ahead, p.dirty_files) {
+                            (0, 0) => "clean".to_owned(),
+                            (c, 0) => format!("{c} commit(s)"),
+                            (0, d) => format!("{d} uncommitted"),
+                            (c, d) => format!("{c}c · {d} dirty"),
+                        };
+                        let intent = p.intent.as_deref().unwrap_or("-");
+                        println!(
+                            "{:<18} {:<10} {:<24} {:<18} {}",
+                            p.slot,
+                            p.state_label(),
+                            p.branch,
+                            work,
+                            intent
+                        );
+                    }
+                }
+            }
+        }
+        Command::Unpair {
+            target,
+            all,
+            force,
+            keep_branch,
+            repo,
+        } => {
+            if all {
+                let pairs = seamlock_cli::ambient::list_pair_worktrees(&repo)?;
+                if pairs.is_empty() {
+                    println!("No paired worktrees to unpair.");
+                } else {
+                    for p in pairs {
+                        match seamlock_cli::ambient::unpair_worktree(&repo, &p.slot, force, keep_branch) {
+                            Ok(msg) => println!("✓ {msg}"),
+                            Err(e) => println!("• skipped `{}`: {e}", p.slot),
+                        }
+                    }
+                }
+            } else {
+                let name = target
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("specify a pair name (e.g. `seamlock unpair claude`) or `--all`"))?;
+                let msg = seamlock_cli::ambient::unpair_worktree(&repo, name, force, keep_branch)?;
+                println!("✓ {msg}");
             }
         }
         Command::Say {

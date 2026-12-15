@@ -60,6 +60,11 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/pair",
         "Open multi-agent pair builder or run `/pair claude opencode cursor [--shared]`",
     ),
+    ("/pairs", "View active/idle paired worktrees and unpair safely"),
+    (
+        "/unpair",
+        "Unpair an idle worktree (`/unpair <name>` or `/unpair <name> --force`)",
+    ),
     ("/setup", "Configure MCP + ambient hooks for all detected editors"),
     ("/editors", "Open interactive 8-editor setup picker"),
     ("/status", "Refresh live repository, daemon, and editor status"),
@@ -1258,6 +1263,7 @@ enum View {
     Repos,
     Launch,
     Pair,
+    Pairs,
     Editors,
     Watch,
     Help,
@@ -1365,6 +1371,7 @@ struct App {
     snap: LiveSnap,
     repos: Vec<RepoEntry>,
     pair: PairBuilder,
+    paired: Vec<ambient::PairWorktreeInfo>,
     last_poll: Instant,
     watch_dir: Option<PathBuf>,
     watch_follower: Option<crate::watch::Follower>,
@@ -1403,6 +1410,7 @@ impl App {
             snap,
             repos: Vec::new(),
             pair,
+            paired: Vec::new(),
             last_poll: Instant::now(),
             watch_dir: None,
             watch_follower: None,
@@ -1423,6 +1431,43 @@ impl App {
                 .then_with(|| b.detected.cmp(&a.detected))
         });
         eds
+    }
+
+    fn open_pairs_view(&mut self) {
+        if self.snap.repo_name.is_none() {
+            self.push_log(false, "Pick a repository first (/repos) to inspect paired worktrees.");
+            self.open_repos_view();
+            return;
+        }
+        let pruned = ambient::auto_prune_idle_pairs(&self.cwd, 1800);
+        for note in pruned {
+            self.push_log(true, format!("Auto-unpaired: {note}"));
+        }
+        self.refresh_pairs();
+        self.view = View::Pairs;
+        self.selected = 0;
+    }
+
+    fn refresh_pairs(&mut self) {
+        self.paired = ambient::list_pair_worktrees(&self.cwd).unwrap_or_default();
+        if self.selected >= self.paired.len().max(1) {
+            self.selected = self.paired.len().saturating_sub(1);
+        }
+    }
+
+    fn unpair_selected(&mut self, force: bool) {
+        let Some(item) = self.paired.get(self.selected).cloned() else {
+            self.view = View::Home;
+            self.selected = 0;
+            return;
+        };
+        match ambient::unpair_worktree(&self.cwd, &item.slot, force, false) {
+            Ok(msg) => {
+                self.push_log(true, msg);
+                self.refresh_pairs();
+            }
+            Err(e) => self.push_log(false, e.to_string()),
+        }
     }
 
     fn open_repos_view(&mut self) {
@@ -1559,6 +1604,7 @@ impl App {
             View::Repos => self.repos.len().max(1),
             View::Launch => self.snap.editors.len() + 2, // +2 for Live Watch & Switch to repo (Home)
             View::Pair => self.snap.editors.len() + 4,   // Launch + 3 settings + editors
+            View::Pairs => self.paired.len().max(1),
             View::Editors => self.snap.editors.len() + 1, // +1 for "All detected editors"
             View::Watch | View::Help => 1,
         }
@@ -1703,6 +1749,7 @@ impl App {
                 }
             },
             View::Pair => self.pair_adjust_or_activate(1),
+            View::Pairs => self.unpair_selected(false),
             View::Editors => {
                 if self.selected == 0 {
                     self.run_setup_client(setup::ClientTarget::All);
@@ -1957,6 +2004,41 @@ impl App {
                     }
                 }
             }
+            "pairs" => self.open_pairs_view(),
+            "unpair" => {
+                if self.snap.repo_name.is_none() {
+                    self.push_log(false, "Pick a repository first (/repos) before unpairing.");
+                } else {
+                    let force = parts.iter().any(|p| *p == "--force" || *p == "-f");
+                    let keep_branch = parts.contains(&"--keep-branch");
+                    let all = parts.contains(&"--all");
+                    let target = parts.iter().skip(1).copied().find(|p| !p.starts_with('-'));
+                    if all {
+                        match ambient::list_pair_worktrees(&self.cwd) {
+                            Ok(list) if list.is_empty() => self.push_log(true, "No paired worktrees to unpair."),
+                            Ok(list) => {
+                                for p in list {
+                                    match ambient::unpair_worktree(&self.cwd, &p.slot, force, keep_branch) {
+                                        Ok(msg) => self.push_log(true, msg),
+                                        Err(e) => self.push_log(false, format!("Skipped `{}`: {e}", p.slot)),
+                                    }
+                                }
+                            }
+                            Err(e) => self.push_log(false, format!("Unpair failed: {e}")),
+                        }
+                    } else if let Some(name) = target {
+                        match ambient::unpair_worktree(&self.cwd, name, force, keep_branch) {
+                            Ok(msg) => self.push_log(true, msg),
+                            Err(e) => self.push_log(false, format!("Unpair failed: {e}")),
+                        }
+                    } else {
+                        self.open_pairs_view();
+                    }
+                    if self.view == View::Pairs {
+                        self.refresh_pairs();
+                    }
+                }
+            }
             "editors" => {
                 self.view = View::Editors;
                 self.selected = 0;
@@ -2192,6 +2274,19 @@ impl App {
                         }
                         '-' | '_' if self.view == View::Pair => {
                             self.pair_adjust_or_activate(-1);
+                            return;
+                        }
+                        'u' if self.view == View::Pairs => {
+                            self.unpair_selected(false);
+                            return;
+                        }
+                        'F' if self.view == View::Pairs => {
+                            self.unpair_selected(true);
+                            return;
+                        }
+                        'r' if self.view == View::Pairs => {
+                            self.refresh_pairs();
+                            self.push_log(true, "Refreshed paired worktrees.");
                             return;
                         }
                         'j' => {
@@ -2730,6 +2825,85 @@ impl App {
                             SetForegroundColor(C_MUTE),
                             crossterm::style::Print(format!("  {d}\r\n")),
                         )?;
+                    }
+                }
+            }
+            View::Pairs => {
+                let repo = self.snap.repo_name.as_deref().unwrap_or("this repo");
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print("  PAIRED WORKTREES  "),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print(format!(
+                        "({repo} · u/Enter safe unpair · F force unpair · r refresh · Esc back)\r\n\r\n"
+                    )),
+                )?;
+                if self.paired.is_empty() {
+                    queue!(
+                        out,
+                        SetForegroundColor(C_MUTE),
+                        crossterm::style::Print(
+                            "  No paired worktrees right now — run `/pair claude opencode` to start.\r\n"
+                        ),
+                    )?;
+                } else {
+                    let detail_max = width.saturating_sub(27).max(12);
+                    for (i, p) in self.paired.iter().enumerate() {
+                        let active = self.input.is_empty() && i == self.selected;
+                        let (badge, col) = if p.active {
+                            ("●", C_GREEN)
+                        } else if p.finished {
+                            ("✓", C_COBALT)
+                        } else {
+                            ("○", C_MUTE)
+                        };
+                        let work = match (p.commits_ahead, p.dirty_files) {
+                            (0, 0) => "clean (safe to unpair)".to_owned(),
+                            (c, 0) => format!("{c} unmerged commit(s)"),
+                            (0, d) => format!("{d} uncommitted file(s) — check if finished"),
+                            (c, d) => format!("{c} commit(s) · {d} uncommitted"),
+                        };
+                        let detail = match &p.intent {
+                            Some(intent) => format!("{} · {} · {work} · {intent}", p.state_label(), p.branch),
+                            None => format!("{} · {} · {work}", p.state_label(), p.branch),
+                        };
+                        let d = fit_str(&detail, detail_max);
+                        if active {
+                            let pad = width.saturating_sub(25 + d.chars().count());
+                            queue!(
+                                out,
+                                crossterm::style::Print("  "),
+                                SetBackgroundColor(C_ROW_BG),
+                                SetForegroundColor(C_PERIWINKLE),
+                                SetAttribute(Attribute::Bold),
+                                crossterm::style::Print("❯ "),
+                                SetForegroundColor(col),
+                                crossterm::style::Print(format!("{badge} ")),
+                                SetForegroundColor(C_ON_DARK),
+                                crossterm::style::Print(format!("{:<20}", p.slot)),
+                                SetAttribute(Attribute::Reset),
+                                SetBackgroundColor(C_ROW_BG),
+                                SetForegroundColor(C_PERIWINKLE),
+                                crossterm::style::Print(format!(" {d}{}", " ".repeat(pad))),
+                                ResetColor,
+                                crossterm::style::Print("\r\n"),
+                            )?;
+                        } else {
+                            queue!(
+                                out,
+                                ResetColor,
+                                crossterm::style::Print("    "),
+                                SetForegroundColor(col),
+                                crossterm::style::Print(format!("{badge} ")),
+                                SetForegroundColor(C_TEXT),
+                                crossterm::style::Print(format!("{:<20}", p.slot)),
+                                SetForegroundColor(C_MUTE),
+                                crossterm::style::Print(format!("  {d}\r\n")),
+                            )?;
+                        }
                     }
                 }
             }

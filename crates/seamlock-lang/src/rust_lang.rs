@@ -160,6 +160,7 @@ pub fn index_file(path: &str, source: &str) -> Result<FileIndex, LangError> {
         imports: x.imports,
         exports: x.exports,
         refs: x.refs,
+        caller_contexts: BTreeMap::new(),
         has_errors: tree.root_node().has_error(),
     })
 }
@@ -193,6 +194,7 @@ impl Builder {
                 signature: if self.defs == 1 { self.signature } else { None },
             },
             body: Digest::of(&self.body_canon),
+            behavior: None,
         }
     }
 }

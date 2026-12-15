@@ -92,12 +92,14 @@ pub fn index_file(path: &str, source: &str) -> Result<FileIndex, LangError> {
     let (module, is_package) = module_name(path);
     let mut x = Extractor {
         src: source.as_bytes(),
+        path,
         module: module.clone(),
         is_package,
         builders: BTreeMap::new(),
         order: Vec::new(),
         imports: Vec::new(),
         refs: Vec::new(),
+        caller_contexts: BTreeMap::new(),
     };
     let module_id = SymbolId::new(module.clone());
     x.visit_block(
@@ -120,6 +122,7 @@ pub fn index_file(path: &str, source: &str) -> Result<FileIndex, LangError> {
         imports: x.imports,
         exports: Vec::new(),
         refs: x.refs,
+        caller_contexts: x.caller_contexts,
         has_errors: tree.root_node().has_error(),
     })
 }
@@ -140,6 +143,7 @@ struct Builder {
     contract_canon: String,
     body_canon: String,
     signature: Option<Signature>,
+    behavior: Option<seamlock_core::BehaviorProfile>,
     defs: usize,
 }
 
@@ -162,18 +166,21 @@ impl Builder {
                 signature: if self.defs == 1 { self.signature } else { None },
             },
             body: Digest::of(&self.body_canon),
+            behavior: if self.defs == 1 { self.behavior } else { None },
         }
     }
 }
 
 struct Extractor<'a> {
     src: &'a [u8],
+    path: &'a str,
     module: String,
     is_package: bool,
     builders: BTreeMap<SymbolId, Builder>,
     order: Vec<SymbolId>,
     imports: Vec<ImportBinding>,
     refs: Vec<RawRef>,
+    caller_contexts: BTreeMap<SymbolId, seamlock_core::CallerContext>,
 }
 
 impl<'a> Extractor<'a> {
@@ -215,6 +222,7 @@ impl<'a> Extractor<'a> {
                         contract_canon,
                         body_canon,
                         signature,
+                        behavior: None,
                         defs: 1,
                     },
                 );
@@ -340,6 +348,14 @@ impl<'a> Extractor<'a> {
             bases: Vec::new(),
         };
         self.add_symbol(id.clone(), kind, outer, display, canon, body_canon, Some(signature));
+        if let Some(b) = body {
+            let beh = crate::behavior::extract_python_behavior(b, self.src, crate::is_test_path(self.path));
+            if let Some(builder) = self.builders.get_mut(&id) {
+                builder.behavior = beh;
+            }
+            self.caller_contexts
+                .insert(id.clone(), crate::behavior::extract_python_caller_ctx(def, self.src));
+        }
 
         // References: decorators, parameter annotations/defaults, return type, body.
         for d in decorators {

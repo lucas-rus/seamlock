@@ -71,6 +71,7 @@ fn make_symbol_with_sig(
             signature,
         },
         body: Digest::of(&collapse_ws(body_text)),
+        behavior: None,
     }
 }
 
@@ -120,6 +121,7 @@ pub fn index_file(path: &str, source: &str) -> Result<FileIndex, LangError> {
         imports: Vec::new(),
         exports: Vec::new(),
         refs,
+        caller_contexts: BTreeMap::new(),
         has_errors: false,
     })
 }

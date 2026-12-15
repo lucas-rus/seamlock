@@ -158,6 +158,48 @@ impl Span {
     }
 }
 
+/// High-precision static behavioral summary extracted from a function/method body.
+/// Populated only from unambiguous AST signals so safe refactors stay silent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BehaviorProfile {
+    /// Closed set of literal string keys returned by EVERY value-returning
+    /// `return { ... }` in this function (`None` if any return is dynamic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_keys: Option<Vec<String>>,
+    /// True if the function has an explicit `return None`/`null`/`undefined`
+    /// alongside at least one non-null value return (void early exits stay false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_null: bool,
+    /// Explicit exception/error class names raised/thrown directly in the body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<String>,
+    /// Short lowercase domain string literals assigned to status-like fields
+    /// (`field=value`, e.g. `status=cancelled`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain_literals: Vec<String>,
+}
+
+impl BehaviorProfile {
+    pub fn is_empty(&self) -> bool {
+        self.return_keys.is_none() && !self.returns_null && self.throws.is_empty() && self.domain_literals.is_empty()
+    }
+}
+
+/// Static guard and key-access summary of the enclosing caller function at a `UseSite`.
+/// Used to suppress behavioral advisories when the caller already guards against the shift.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CallerContext {
+    /// True if the caller checks for `None`/`null`/`undefined` (`is None`, `?.`, `??`, `!= null`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub null_guarded: bool,
+    /// True if the caller contains a `try`/`except` or `try`/`catch` block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub try_guarded: bool,
+    /// String keys, attribute names, and short literals referenced in the caller function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accessed_keys: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Symbol {
     pub id: SymbolId,
@@ -168,6 +210,9 @@ pub struct Symbol {
     pub contract: Contract,
     /// Digest of the canonical body (implementation) token stream.
     pub body: Digest,
+    /// Optional high-precision behavioral profile of the implementation body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<BehaviorProfile>,
 }
 
 /// A place in an agent's code that depends on a symbol (call, reference, import).
@@ -182,6 +227,9 @@ pub struct UseSite {
     /// Argument shape, if the use is a call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<CallArgs>,
+    /// Enclosing caller's guard & key-access summary for precision filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_ctx: Option<CallerContext>,
 }
 
 /// Shape of the arguments at a call site, enough to check it against a signature.

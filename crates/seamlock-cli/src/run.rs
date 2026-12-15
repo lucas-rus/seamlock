@@ -132,8 +132,9 @@ fn effective_max_wait(cfg: &RunConfig) -> Duration {
     cfg.max_wait
 }
 
-/// Characters of a command or search output kept in the context when trimming.
-const TRIM_OUTPUT_CHARS: usize = 8000;
+/// Raw fallback character cap for general shell/search outputs when trimming
+/// (verbose test logs and large web pages use targeted lossless compactors).
+const TRIM_OUTPUT_CHARS: usize = 32000;
 /// Repair rounds after integration, and resumes per ticket across them.
 const POST_MERGE_ROUNDS: u32 = 3;
 const POST_MERGE_ATTEMPTS: u32 = 2;
@@ -335,12 +336,12 @@ pub struct RunReport {
 
 const COMMON_NOTE: &str = "You are one of several agents working on this repository at the same time. Each agent works \
 on a different task in its own git worktree; your work will be merged with theirs afterwards. Stay within your task, \
-keep existing behaviour working, and run the test suite before you finish.";
+never inspect sibling worktrees (../), keep existing behaviour working, and run the test suite before you finish.";
 
 const ENFORCE_NOTE: &str = "Seamlock coordinates parallel worktrees here. Messages prefixed with [seamlock] report \
-real teammate changes — follow them. Never sleep, poll, inspect sibling worktrees (../), or run git merge/rebase/cherry-pick \
-yourself: Seamlock's finish gate waits and merges teammates' finished work automatically. On a [seamlock] region conflict, \
-restore the overlapping lines and move your code >=1 unchanged line away, or finish so Seamlock hands off their version.";
+real teammate changes — follow them. Never sleep, poll, or run git merge/rebase/cherry-pick yourself: Seamlock's finish \
+gate waits and merges teammates' finished work automatically. Batch independent file reads and edits into parallel tool \
+calls to work cleanly and fast.";
 
 /// Tools that let an agent wait or loop outside the finish gate (they turned
 /// a gate block into 20-minute self-scheduled polling loops).
@@ -731,10 +732,17 @@ impl OpencodeJob {
             match decision.get("decision").and_then(Value::as_str) {
                 Some("block") if session.is_some() => {
                     let reason = decision.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
-                    // On deep turns (turns >= 2), self-contained conflict-marker handoffs
-                    // already have both sides on disk: start a fresh compact session instead
-                    // of replaying 60k-90k tokens of Turn-1 history on every tool call.
-                    if turns >= 2 && reason.contains("left git's conflict markers") && !self.ticket_prompt.is_empty() {
+                    // Self-contained conflict-marker handoffs already have both sides on
+                    // disk: start a fresh compact session whenever Turn 1+ accumulated a
+                    // large context (>= 18k tokens) or on deep turns (turns >= 2), instead
+                    // of replaying 60k-90k tokens of Turn-1 exploration history on every
+                    // conflict-resolution tool call.
+                    let last_log = PathBuf::from(format!("{}.turn{turns}.jsonl", self.log_prefix.display()));
+                    let heavy_ctx = last_turn_context_tokens(&last_log) >= 18_000;
+                    if (turns >= 2 || heavy_ctx)
+                        && reason.contains("left git's conflict markers")
+                        && !self.ticket_prompt.is_empty()
+                    {
                         session = None;
                         message = format!(
                             "You implemented ticket `{}` in this repository (your work is committed in this worktree):\n\n{}\n\n{reason}",
@@ -850,6 +858,131 @@ impl OpencodeJob {
             startup_failed,
         )
     }
+}
+
+/// Peak prompt context (input + cache_read) of the last step in a turn log.
+fn last_turn_context_tokens(log: &Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return 0;
+    };
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("step_finish") {
+            continue;
+        }
+        if let Some(t) = v.pointer("/part/tokens") {
+            let inp = t.pointer("/input").and_then(Value::as_u64).unwrap_or(0);
+            let cr = t.pointer("/cache/read").and_then(Value::as_u64).unwrap_or(0);
+            return inp + cr;
+        }
+    }
+    0
+}
+
+/// Build one byte-identical shared prefix for all parallel agents:
+/// 1) Team Scope Roster (prevents agents from duplicating peer-owned helpers/types),
+/// 2) Shared Base Repo Snapshot (inlines small/medium starter codebases ≤16 KB once
+///    so every agent skips Steps 1–3 exploration, or falls back to a shared global
+///    PageRank RepoMap on larger repositories).
+fn build_shared_prefix(repo: &Repo, base: &str, tasks: &[Task]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if tasks.len() > 1 {
+        out.push_str("[seamlock] Parallel team scope (implement ONLY your own ticket; do not duplicate helpers/types owned by another ticket):\n");
+        for t in tasks {
+            let first_line = t.prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            let summary: String = first_line.chars().take(120).collect();
+            let _ = writeln!(out, "  - {}: {summary}", t.name);
+        }
+    }
+
+    let tracked: Vec<String> = repo
+        .git(&["ls-tree", "-r", "--name-only", base])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if tracked.is_empty() {
+        return out;
+    }
+
+    // Core non-test source/doc files eligible for inline snapshot.
+    const MAX_INLINE_TOTAL: usize = 16_000;
+    const MAX_INLINE_FILE: usize = 7_000;
+    let is_core = |p: &str| -> bool {
+        let lower = p.to_ascii_lowercase();
+        if lower.contains("node_modules/")
+            || lower.contains("lock")
+            || lower.ends_with(".min.js")
+            || lower.contains("spec.json")
+            || lower.starts_with("tests/")
+            || lower.contains("/tests/")
+            || lower.contains("/test/")
+        {
+            return false;
+        }
+        lower == "readme.md"
+            || lower.ends_with(".py")
+            || lower.ends_with(".ts")
+            || lower.ends_with(".tsx")
+            || lower.ends_with(".js")
+            || lower.ends_with(".jsx")
+            || lower.ends_with(".rs")
+            || lower.ends_with(".go")
+            || lower.ends_with(".sql")
+    };
+
+    let core_paths: Vec<String> = tracked.iter().filter(|p| is_core(p)).cloned().collect();
+    let files_map = repo.read_files(base, &core_paths).unwrap_or_default();
+    let mut core_blobs: Vec<(String, String)> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut fits_inline = true;
+    for path in &core_paths {
+        let Some(content) = files_map.get(path) else {
+            continue;
+        };
+        if content.len() > MAX_INLINE_FILE || total_bytes + content.len() > MAX_INLINE_TOTAL {
+            fits_inline = false;
+            break;
+        }
+        total_bytes += content.len();
+        core_blobs.push((path.clone(), content.clone()));
+    }
+
+    if fits_inline && !core_blobs.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[seamlock] Base repository files (immutable starting snapshot — no need to re-read these unchanged files):\n");
+        let _ = writeln!(
+            out,
+            "Tracked files: {}",
+            tracked.iter().take(40).cloned().collect::<Vec<_>>().join(", ")
+        );
+        for (path, content) in &core_blobs {
+            let _ = writeln!(out, "\n--- {path} ---\n{content}");
+        }
+    } else {
+        let mut w = Vec::new();
+        if let Ok(files) = crate::index_revision(repo, base, &mut w) {
+            let mut ix = seamlock_lang::RepoIndex::new(files.values().cloned());
+            ix.set_ts_paths(seamlock_lang::load_tsconfig_paths(repo.root()));
+            let combined: String = tasks.iter().map(|t| t.prompt.as_str()).collect::<Vec<_>>().join("\n");
+            let map = ix.task_briefing(&combined, 24);
+            if !map.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&map);
+            }
+        }
+    }
+    out
 }
 
 /// Extract the session id, the agent's last text and the total cost from
@@ -1318,24 +1451,23 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         drop(listener);
     }
 
-    // Compute one base symbol index for prompt-matched PageRank task briefings
-    // (cuts turn-1 repo exploration tokens by handing each agent exact files,
-    // line spans, signatures, and caller counts upfront).
-    let briefing_index = if cfg.mode == Mode::Enforce && cfg.contracts && !cfg.no_briefing {
-        let mut w = Vec::new();
-        crate::index_revision(&repo, &base, &mut w).ok().map(|files| {
-            let mut ix = seamlock_lang::RepoIndex::new(files.values().cloned());
-            ix.set_ts_paths(seamlock_lang::load_tsconfig_paths(repo.root()));
-            ix
-        })
+    // Compute ONE byte-identical shared prefix across all parallel agents
+    // (Team Scope Roster + Shared Base Repo Snapshot / Global PageRank Map)
+    // placed BEFORE each agent's unique ticket prompt so cross-agent KV cache
+    // prefixes align and workers skip redundant Steps 1–3 repo exploration.
+    let shared_prefix = if cfg.mode == Mode::Enforce && cfg.contracts && !cfg.no_briefing {
+        build_shared_prefix(&repo, &base, &cfg.tasks)
     } else {
-        None
+        String::new()
     };
 
-    // Spawn all agents at once.
+    // Spawn agents (with a brief 2.5s lead-agent cache warmer when launching
+    // multiple OpenCode agents in enforce mode so agents 1..N-1 inherit a warm
+    // KV cache on Step 1 instead of a cold-cache thundering herd).
     let mut running = Vec::new();
     let mut settings_paths = BTreeMap::new();
-    for t in &cfg.tasks {
+    let warm_lead = cfg.mode == Mode::Enforce && cfg.agent_cli == AgentCli::Opencode && cfg.tasks.len() > 1;
+    for (idx, t) in cfg.tasks.iter().enumerate() {
         let settings = agents_dir.join(format!("{}.settings.json", t.name));
         std::fs::write(
             &settings,
@@ -1347,13 +1479,10 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
             ))?,
         )?;
         let sid = uuid_v4();
-        let initial_prompt = match briefing_index
-            .as_ref()
-            .map(|ix| ix.task_briefing(&t.prompt, 14))
-            .filter(|b| !b.is_empty())
-        {
-            Some(brief) => format!("{}\n\n{brief}", t.prompt),
-            None => t.prompt.clone(),
+        let initial_prompt = if !shared_prefix.is_empty() {
+            format!("{shared_prefix}\n\n---\n\nYour ticket (`{}`):\n\n{}", t.name, t.prompt)
+        } else {
+            t.prompt.clone()
         };
         running.push(spawn_agent(
             cfg,
@@ -1371,6 +1500,16 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         )?);
         settings_paths.insert(t.name.clone(), settings);
         eprintln!("  started agent {} (session {sid})", t.name);
+        if warm_lead && idx == 0 {
+            let lead_log = agents_dir.join(format!("{}.0.turn1.jsonl", t.name));
+            let warm_start = Instant::now();
+            while warm_start.elapsed() < Duration::from_millis(2500) {
+                if std::fs::metadata(&lead_log).is_ok_and(|m| m.len() > 128) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
     let mut results: BTreeMap<String, AgentResult> = BTreeMap::new();
     wait_all(running, &mut results, &shared)?;

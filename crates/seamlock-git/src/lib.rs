@@ -167,6 +167,45 @@ pub fn resolve_insertion_conflicts_slid(text: &str, theirs_first: bool, slide: u
                         ImportMerge::Conflict => return None,
                         ImportMerge::NotImports => {}
                     }
+                    // Additive common-prefix / common-suffix structural merge:
+                    // When both sides preserve `base` verbatim and only append
+                    // (or prepend) disjoint new code (e.g., new class methods,
+                    // `elif` branches, routes, TS interfaces, SQL tables), keep
+                    // `base` once plus both additions. Callers still verify the
+                    // merged file with AST parse, balanced brackets, and zero
+                    // duplicate symbol definitions (`verify_union`).
+                    if !base.trim().is_empty() {
+                        if ours.starts_with(&base) && theirs.starts_with(&base) {
+                            let a = &ours[base.len()..];
+                            let b = &theirs[base.len()..];
+                            let (first, second) = if theirs_first { (b, a) } else { (a, b) };
+                            out.push_str(&base);
+                            out.push_str(first);
+                            if a != b {
+                                out.push_str(second);
+                            }
+                            ours.clear();
+                            base.clear();
+                            theirs.clear();
+                            at = At::Out;
+                            continue;
+                        }
+                        if ours.ends_with(&base) && theirs.ends_with(&base) {
+                            let a = &ours[..ours.len() - base.len()];
+                            let b = &theirs[..theirs.len() - base.len()];
+                            let (first, second) = if theirs_first { (b, a) } else { (a, b) };
+                            out.push_str(first);
+                            if a != b {
+                                out.push_str(second);
+                            }
+                            out.push_str(&base);
+                            ours.clear();
+                            base.clear();
+                            theirs.clear();
+                            at = At::Out;
+                            continue;
+                        }
+                    }
                 }
                 if !base.trim().is_empty() {
                     return None;

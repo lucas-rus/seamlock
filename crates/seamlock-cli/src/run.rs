@@ -536,6 +536,7 @@ fn spawn_opencode(
             "trim": cfg.trim_outputs.then(|| json!({
                 "output": TRIM_OUTPUT_CHARS,
                 "dir": cfg_dir.join("trimmed"),
+                "shared_cache": out_dir.join("_shared_cache"),
             })),
         }))?,
     )?;
@@ -854,11 +855,15 @@ impl OpencodeJob {
     }
 }
 
-/// Partition tasks into `(wave1, wave2)` when one or more high-fan-in consumer
-/// tasks (e.g., frontend workflows, dashboards, end-to-end orchestrators) depend
-/// on 3+ upstream producer tasks in the same run. Wave 2 branches directly from
-/// Wave 1's integrated head so consumers see finalized types, APIs, and schemas
-/// on Step 1 instead of guessing and colliding across multiple handoff turns.
+/// Partition tasks into `(wave1, wave2)` when one or more downstream consumer
+/// or composite tasks depend on upstream producer tasks in the same run.
+///
+/// Works generally across both layered full-stack apps (e.g., frontend
+/// workflows consuming backend CRUD/schema/metrics tickets) and parser/library
+/// suites (e.g., composite features like links/images consuming reference
+/// definitions and emphasis/escape utilities). Wave 2 branches directly from
+/// Wave 1's integrated head so downstream agents see finalized types, APIs,
+/// and helper functions on Step 1 instead of duplicating them and colliding.
 fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
     if tasks.len() < 4 {
         return (tasks.to_vec(), Vec::new());
@@ -890,23 +895,82 @@ fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
                 .collect()
         })
         .collect();
+    let expanded_tokens: Vec<Vec<String>> = name_tokens
+        .iter()
+        .map(|toks| {
+            let mut out = toks.clone();
+            for tok in toks {
+                if tok == "refs" || tok == "ref" {
+                    out.push("reference".into());
+                } else if tok == "defs" || tok == "def" {
+                    out.push("definition".into());
+                } else if tok == "auth" {
+                    out.push("authentication".into());
+                }
+            }
+            out
+        })
+        .collect();
 
-    let max_wave2 = (tasks.len() / 3).max(1);
+    let n = tasks.len();
+    let lower_prompts: Vec<String> = tasks.iter().map(|t| t.prompt.to_ascii_lowercase()).collect();
+
+    let mut refs = vec![vec![false; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            if i == j || expanded_tokens[j].is_empty() {
+                continue;
+            }
+            if expanded_tokens[j]
+                .iter()
+                .any(|tok| lower_prompts[i].contains(tok.as_str()))
+            {
+                refs[i][j] = true;
+            }
+        }
+    }
+
+    // Detect explicit producer-to-consumer handoff declarations in prompts
+    // (e.g., "...so that <consumer> can use them" or "...used by <consumer>").
+    let mut explicit_consumer = vec![false; n];
+    for (p, lp) in lower_prompts.iter().enumerate() {
+        for marker in ["so that ", "used by ", "consumed by "] {
+            if let Some(pos) = lp.find(marker) {
+                let tail = &lp[pos + marker.len()..];
+                let window: String = tail.chars().take(60).collect();
+                for (c, t) in tasks.iter().enumerate() {
+                    if c == p {
+                        continue;
+                    }
+                    let cname = t.name.to_ascii_lowercase();
+                    let matches_name = cname
+                        .split(|ch: char| !ch.is_ascii_alphanumeric())
+                        .filter(|w| w.len() >= 4)
+                        .any(|w| window.contains(w));
+                    if matches_name {
+                        explicit_consumer[c] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let max_wave2 = (n / 3).max(1);
+    let has_explicit = explicit_consumer.iter().any(|&v| v);
     let mut wave1 = Vec::new();
     let mut wave2 = Vec::new();
     for (i, t) in tasks.iter().enumerate() {
         let lower_name = t.name.to_ascii_lowercase();
-        let lower_prompt = t.prompt.to_ascii_lowercase();
         let has_consumer_hint = CONSUMER_HINTS
             .iter()
-            .any(|h| lower_name.contains(h) || lower_prompt.contains(h));
-        let referenced_peers = (0..tasks.len())
-            .filter(|&j| j != i)
-            .filter(|&j| {
-                !name_tokens[j].is_empty() && name_tokens[j].iter().any(|tok| lower_prompt.contains(tok.as_str()))
-            })
-            .count();
-        if has_consumer_hint && referenced_peers >= 3 && wave2.len() < max_wave2 {
+            .any(|h| lower_name.contains(h) || lower_prompts[i].contains(h));
+        let out_refs = (0..n).filter(|&j| refs[i][j]).count();
+        let in_refs = (0..n).filter(|&j| refs[j][i]).count();
+        let crit_a = has_consumer_hint && out_refs >= 3;
+        let crit_b = (explicit_consumer[i] && in_refs == 0)
+            || (out_refs >= 2 && in_refs == 0 && lower_prompts[i].contains("reference"));
+        let crit_c = has_explicit && in_refs == 0 && out_refs >= 1 && lower_prompts[i].contains("reference");
+        if (crit_a || crit_b || crit_c) && wave2.len() < max_wave2 {
             wave2.push(t.clone());
         } else {
             wave1.push(t.clone());
@@ -2364,7 +2428,7 @@ mod provider_stop_tests {
     }
 
     #[test]
-    fn consumer_wave_partition_isolates_fullstack_consumer_and_keeps_flat_parsers_parallel() {
+    fn consumer_wave_partition_handles_fullstack_composite_parsers_and_disjoint_tasks() {
         let mk = |name: &str, prompt: &str| Task {
             name: name.into(),
             prompt: prompt.into(),
@@ -2386,16 +2450,35 @@ mod provider_stop_tests {
         assert_eq!(w2.len(), 1);
         assert_eq!(w2[0].name, "frontend-workflows");
 
-        let flat = vec![
+        let parser_suite = vec![
             mk("headings", "Implement ATX and setext headings."),
             mk("lists", "Implement bullet and ordered lists."),
             mk("blockquotes", "Implement block quotes."),
+            mk(
+                "link-refs",
+                "Implement link reference definitions so that reference links can use them.",
+            ),
             mk("emphasis", "Implement emphasis and strong emphasis."),
-            mk("links", "Implement inline and reference links."),
+            mk("links", "Implement inline and reference links with nested emphasis."),
+            mk(
+                "images-autolinks",
+                "Implement images (inline and reference forms) and autolinks.",
+            ),
             mk("code-spans", "Implement inline code spans."),
         ];
-        let (fw1, fw2) = partition_consumer_waves(&flat);
-        assert_eq!(fw1.len(), 6);
-        assert!(fw2.is_empty());
+        let (pw1, pw2) = partition_consumer_waves(&parser_suite);
+        let pw2_names: Vec<&str> = pw2.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(pw1.len(), 6);
+        assert_eq!(pw2_names, vec!["links", "images-autolinks"]);
+
+        let disjoint = vec![
+            mk("billing", "Add Stripe checkout endpoint."),
+            mk("emails", "Add welcome email templates."),
+            mk("avatars", "Add avatar upload to S3."),
+            mk("logging", "Add structured JSON request logging."),
+        ];
+        let (dw1, dw2) = partition_consumer_waves(&disjoint);
+        assert_eq!(dw1.len(), 4);
+        assert!(dw2.is_empty());
     }
 }

@@ -9,7 +9,8 @@
 // (the agent's OPENCODE_CONFIG_DIR). The finish gate is driven by `seamlock run`.
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 let settings = null;
@@ -135,9 +136,23 @@ function compactTestOutput(text, tool) {
   return trimRaw(tool, text, Math.max(12000, settings.trim?.output ?? 32000));
 }
 
-function compactWebfetch(text) {
+function saveSharedUrl(url, text) {
+  const dir = settings?.trim?.shared_cache;
+  if (!dir || typeof url !== "string" || !url) return saveSpill("webfetch", text);
+  try {
+    mkdirSync(dir, { recursive: true });
+    const key = createHash("sha256").update(url).digest("hex").slice(0, 16);
+    const file = join(dir, `url-${key}.txt`);
+    if (!existsSync(file)) writeFileSync(file, text);
+    return file;
+  } catch {
+    return saveSpill("webfetch", text);
+  }
+}
+
+function compactWebfetch(text, url) {
   if (text.length <= WEBFETCH_LIMIT) return text;
-  const file = saveSpill("webfetch", text);
+  const file = saveSharedUrl(url, text);
   const lines = text.split("\n");
   const headings = [];
   for (let i = 0; i < lines.length; i++) {
@@ -150,7 +165,7 @@ function compactWebfetch(text) {
   const intro = text.slice(0, 2500);
   const toc = headings.length > 0 ? `\n\n--- Page headings (line numbers in saved file) ---\n${headings.join("\n")}` : "";
   const where = file
-    ? `\n\n[seamlock: full ${text.length}-char page saved to ${file}. Use grep/sed on that file to read only the exact section you need.]`
+    ? `\n\n[seamlock: full ${text.length}-char page cached at ${file}. Use grep/sed on that file to read only the exact section you need.]`
     : `\n\n[seamlock: truncated ${text.length}-char page.]`;
   return intro + toc + where;
 }
@@ -169,7 +184,7 @@ function trimRaw(tool, text, limit) {
 
 function trimText(event, text) {
   if (typeof text !== "string") return text;
-  if (event.tool === "webfetch") return compactWebfetch(text);
+  if (event.tool === "webfetch") return compactWebfetch(text, event.input?.url);
   if (!RAW_TRIMMED.has(event.tool)) return text;
   const cmd = event.input?.command ?? "";
   if (typeof cmd === "string" && TEST_CMD_RE.test(cmd)) {

@@ -854,6 +854,70 @@ impl OpencodeJob {
     }
 }
 
+/// Partition tasks into `(wave1, wave2)` when one or more high-fan-in consumer
+/// tasks (e.g., frontend workflows, dashboards, end-to-end orchestrators) depend
+/// on 3+ upstream producer tasks in the same run. Wave 2 branches directly from
+/// Wave 1's integrated head so consumers see finalized types, APIs, and schemas
+/// on Step 1 instead of guessing and colliding across multiple handoff turns.
+fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
+    if tasks.len() < 4 {
+        return (tasks.to_vec(), Vec::new());
+    }
+    const STOP: &[&str] = &[
+        "and", "the", "for", "with", "from", "into", "api", "app", "src", "test", "tests", "crud", "new", "add", "fix",
+        "all", "code", "html", "link", "links",
+    ];
+    const CONSUMER_HINTS: &[&str] = &[
+        "workflow",
+        "workflows",
+        "frontend",
+        "dashboard",
+        "end-to-end",
+        "e2e",
+        "orchestrat",
+        "store",
+        "overview",
+        "client",
+    ];
+    let name_tokens: Vec<Vec<String>> = tasks
+        .iter()
+        .map(|t| {
+            t.name
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| w.len() >= 3 && !STOP.contains(w))
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect();
+
+    let max_wave2 = (tasks.len() / 3).max(1);
+    let mut wave1 = Vec::new();
+    let mut wave2 = Vec::new();
+    for (i, t) in tasks.iter().enumerate() {
+        let lower_name = t.name.to_ascii_lowercase();
+        let lower_prompt = t.prompt.to_ascii_lowercase();
+        let has_consumer_hint = CONSUMER_HINTS
+            .iter()
+            .any(|h| lower_name.contains(h) || lower_prompt.contains(h));
+        let referenced_peers = (0..tasks.len())
+            .filter(|&j| j != i)
+            .filter(|&j| {
+                !name_tokens[j].is_empty() && name_tokens[j].iter().any(|tok| lower_prompt.contains(tok.as_str()))
+            })
+            .count();
+        if has_consumer_hint && referenced_peers >= 3 && wave2.len() < max_wave2 {
+            wave2.push(t.clone());
+        } else {
+            wave1.push(t.clone());
+        }
+    }
+    if wave1.len() < 2 {
+        return (tasks.to_vec(), Vec::new());
+    }
+    (wave1, wave2)
+}
+
 /// Build one byte-identical shared prefix for all parallel agents:
 /// 1) Team Scope Roster (prevents agents from duplicating peer-owned helpers/types),
 /// 2) Shared Base Repo Snapshot (inlines small/medium starter codebases ≤16 KB once
@@ -1314,8 +1378,23 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     let has_real_test_cmd = !cfg.test_cmd.trim().is_empty() && cfg.test_cmd.trim() != "true";
     let fallback_check = (!cfg.no_fallback_check && cfg.mode == Mode::Enforce && cfg.contracts && has_real_test_cmd)
         .then(|| cfg.test_cmd.clone());
+    let (wave1_tasks, wave2_tasks) = if cfg.mode == Mode::Enforce && cfg.contracts {
+        partition_consumer_waves(&cfg.tasks)
+    } else {
+        (cfg.tasks.clone(), Vec::new())
+    };
+    if !wave2_tasks.is_empty() {
+        let w1: Vec<&str> = wave1_tasks.iter().map(|t| t.name.as_str()).collect();
+        let w2: Vec<&str> = wave2_tasks.iter().map(|t| t.name.as_str()).collect();
+        eprintln!(
+            "  2-wave consumer DAG: wave 1 = [{}], wave 2 = [{}]",
+            w1.join(", "),
+            w2.join(", ")
+        );
+        state.log("wave_plan", json!({ "wave1": w1, "wave2": w2 }));
+    }
     let mut worktrees = BTreeMap::new();
-    for t in &cfg.tasks {
+    for t in &wave1_tasks {
         let branch = format!("seamlock/{run_id}/{}", t.name);
         let wt = run_dir.join("wt").join(&t.name);
         repo.worktree_add(&wt, &branch, &base)?;
@@ -1339,12 +1418,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     state.type_check = cfg.type_check;
     state.lean = cfg.lean;
     state.silent_waits = cfg.agent_cli == AgentCli::Opencode;
-    let auto_driver = if cfg.mode == Mode::Enforce {
-        cfg.merge_driver.as_deref().or(Some("auto"))
-    } else {
-        cfg.merge_driver.as_deref()
-    };
-    if let Some(cmd) = auto_driver {
+    if let Some(cmd) = &cfg.merge_driver {
         let resolved = if cmd == "auto" {
             let locator = if cfg!(windows) { "where" } else { "which" };
             Command::new(locator)
@@ -1355,7 +1429,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
                 .is_ok_and(|s| s.success())
                 .then(|| "mergiraf".to_owned())
         } else {
-            Some(cmd.to_owned())
+            Some(cmd.clone())
         };
         if let Some(bin) = resolved {
             let driver = format!("{bin} merge --git %O %A %B -s %S -x %X -y %Y -p %P -l %L");
@@ -1429,23 +1503,22 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         drop(listener);
     }
 
-    // Compute ONE byte-identical shared prefix across all parallel agents
+    // Compute ONE byte-identical shared prefix across Wave 1 parallel agents
     // (Team Scope Roster + Shared Base Repo Snapshot / Global PageRank Map)
     // placed BEFORE each agent's unique ticket prompt so cross-agent KV cache
     // prefixes align and workers skip redundant Steps 1–3 repo exploration.
     let shared_prefix = if cfg.mode == Mode::Enforce && cfg.contracts && !cfg.no_briefing {
-        build_shared_prefix(&repo, &base, &cfg.tasks)
+        build_shared_prefix(&repo, &base, &wave1_tasks)
     } else {
         String::new()
     };
 
-    // Spawn agents (with a brief 2.5s lead-agent cache warmer when launching
-    // multiple OpenCode agents in enforce mode so agents 1..N-1 inherit a warm
-    // KV cache on Step 1 instead of a cold-cache thundering herd).
+    // Spawn Wave 1 agents (with a brief 2.5s lead-agent cache warmer when
+    // launching multiple OpenCode agents in enforce mode).
     let mut running = Vec::new();
     let mut settings_paths = BTreeMap::new();
-    let warm_lead = cfg.mode == Mode::Enforce && cfg.agent_cli == AgentCli::Opencode && cfg.tasks.len() > 1;
-    for (idx, t) in cfg.tasks.iter().enumerate() {
+    let warm_lead = cfg.mode == Mode::Enforce && cfg.agent_cli == AgentCli::Opencode && wave1_tasks.len() > 1;
+    for (idx, t) in wave1_tasks.iter().enumerate() {
         let settings = agents_dir.join(format!("{}.settings.json", t.name));
         std::fs::write(
             &settings,
@@ -1586,6 +1659,109 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     let _ = crate::scratch::link_deps(&repo, &iwt);
     let allow_union = cfg.regions || (cfg.mode == Mode::Enforce && cfg.contracts);
     let mut prefix_commits = integrate_branches(&repo, &run_id, &iwt, &mut integration, allow_union)?;
+
+    // Wave 2 (downstream consumer tickets): branch directly from Wave 1's
+    // integrated head so consumers see every finalized Wave-1 type, API, and
+    // schema on Step 1 with zero duplicate symbols and zero handoff churn.
+    if !wave2_tasks.is_empty() {
+        let wave1_clean = integration.conflicts.is_empty();
+        let wave1_head = if wave1_clean {
+            Repo::open(&iwt)?.rev_parse("HEAD")?
+        } else {
+            base.clone()
+        };
+        let wave1_revs: Vec<(String, String)> = if wave1_clean {
+            wave1_tasks
+                .iter()
+                .filter_map(|t| {
+                    repo.rev_parse(&format!("seamlock/{run_id}/{}", t.name))
+                        .ok()
+                        .map(|h| (t.name.clone(), h))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let wave2_prefix = if cfg.mode == Mode::Enforce && cfg.contracts && !cfg.no_briefing {
+            build_shared_prefix(&repo, &wave1_head, &wave2_tasks)
+        } else {
+            String::new()
+        };
+        let mut wave2_running = Vec::new();
+        for t in &wave2_tasks {
+            let branch = format!("seamlock/{run_id}/{}", t.name);
+            let wt = run_dir.join("wt").join(&t.name);
+            repo.worktree_add(&wt, &branch, &wave1_head)?;
+            let _ = crate::scratch::link_deps(&repo, &wt);
+            {
+                let mut st = shared.lock().expect("state");
+                st.add_agent(&t.name, wt.clone(), branch, &t.prompt);
+                if let Some(a) = st.agents.get_mut(&t.name) {
+                    a.base = wave1_head.clone();
+                    a.check = t.check.clone().or_else(|| fallback_check.clone());
+                    for (pn, ph) in &wave1_revs {
+                        a.merged_producers.insert(pn.clone());
+                        a.merged_revs.insert(pn.clone(), ph.clone());
+                    }
+                }
+            }
+            worktrees.insert(t.name.clone(), wt);
+            let settings = agents_dir.join(format!("{}.settings.json", t.name));
+            std::fs::write(
+                &settings,
+                serde_json::to_string_pretty(&settings_json(
+                    cfg,
+                    &addr,
+                    &t.name,
+                    t.check.is_some() || fallback_check.is_some(),
+                ))?,
+            )?;
+            let sid = uuid_v4();
+            let initial_prompt = if !wave2_prefix.is_empty() {
+                format!(
+                    "{wave2_prefix}\n\n---\n\nAll upstream teammates' work is already merged in this worktree.\n\nYour ticket (`{}`):\n\n{}",
+                    t.name, t.prompt
+                )
+            } else {
+                format!(
+                    "All upstream teammates' work is already merged in this worktree.\n\n{}",
+                    t.prompt
+                )
+            };
+            wave2_running.push(spawn_agent(
+                cfg,
+                AgentCtx {
+                    name: &t.name,
+                    worktree: &worktrees[&t.name],
+                    settings: &settings,
+                    shared: &shared,
+                    addr: &addr,
+                },
+                &initial_prompt,
+                SessionArg::New(&sid),
+                &agents_dir,
+                0,
+            )?);
+            settings_paths.insert(t.name.clone(), settings);
+            eprintln!("  started wave-2 agent {} (session {sid})", t.name);
+        }
+        wait_all(wave2_running, &mut results, &shared)?;
+        for t in &wave2_tasks {
+            if let Some(wt) = worktrees.get(&t.name) {
+                Repo::commit_if_dirty(wt, &format!("agent {}: final work", t.name))?;
+            }
+        }
+        let mut wave2_int = Integration {
+            order: wave2_tasks.iter().map(|t| t.name.clone()).collect(),
+            ..Default::default()
+        };
+        let w2_commits = integrate_branches(&repo, &run_id, &iwt, &mut wave2_int, allow_union)?;
+        integration.order.extend(wave2_int.order);
+        integration.conflicts.extend(wave2_int.conflicts);
+        integration.unions.extend(wave2_int.unions);
+        integration.adopted.extend(wave2_int.adopted);
+        prefix_commits.extend(w2_commits);
+    }
 
     // Post-integration acceptance verification pass (enforce mode): once all
     // parallel features are merged together, cross-ticket dependencies are
@@ -2185,5 +2361,41 @@ mod provider_stop_tests {
         .unwrap();
         assert_eq!(provider_stop_reason(&log), None);
         assert_eq!(provider_stop_kind("tests failed: 3 errors"), None);
+    }
+
+    #[test]
+    fn consumer_wave_partition_isolates_fullstack_consumer_and_keeps_flat_parsers_parallel() {
+        let mk = |name: &str, prompt: &str| Task {
+            name: name.into(),
+            prompt: prompt.into(),
+            check: None,
+        };
+        let fullstack = vec![
+            mk("users-and-teams", "Add user and team endpoints and SQL tables."),
+            mk("issues-crud", "Add issues CRUD endpoints and status transitions."),
+            mk("comments-activity", "Add comments and activity log on issues."),
+            mk("sla-escalation", "Add SLA policies and escalation alerts."),
+            mk("search-metrics", "Add issue search and dashboard metrics."),
+            mk(
+                "frontend-workflows",
+                "Build frontend store and workflows combining users, issues, comments, SLA alerts, and metrics overview.",
+            ),
+        ];
+        let (w1, w2) = partition_consumer_waves(&fullstack);
+        assert_eq!(w1.len(), 5);
+        assert_eq!(w2.len(), 1);
+        assert_eq!(w2[0].name, "frontend-workflows");
+
+        let flat = vec![
+            mk("headings", "Implement ATX and setext headings."),
+            mk("lists", "Implement bullet and ordered lists."),
+            mk("blockquotes", "Implement block quotes."),
+            mk("emphasis", "Implement emphasis and strong emphasis."),
+            mk("links", "Implement inline and reference links."),
+            mk("code-spans", "Implement inline code spans."),
+        ];
+        let (fw1, fw2) = partition_consumer_waves(&flat);
+        assert_eq!(fw1.len(), 6);
+        assert!(fw2.is_empty());
     }
 }

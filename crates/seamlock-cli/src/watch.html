@@ -469,7 +469,7 @@ section.panel {
 <script>
 const KINDS = { "yields": "yields", "combined": "combined", "hand-off": "handoff", "merge": "merge", "negotiate": "negotiate", "fails together": "together" };
 const ICON = { shell: "$", read: "◧", edit: "✎", search: "⌕", web: "⇣", plan: "☰", say: "“", other: "•" };
-const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const mmss = t => { t = Math.max(0, Math.floor(t || 0)); return String(Math.floor(t / 60)).padStart(2, "0") + ":" + String(t % 60).padStart(2, "0"); };
 const ago = (now, ms) => mmss((now - ms) / 1000);
 const css = n => getComputedStyle(document.documentElement).getPropertyValue("--" + n).trim();
@@ -580,7 +580,7 @@ function graph(s) {
     const ly = below ? y + r + 16 : y - r - 10;
     const glow = live ? `<circle cx="${x}" cy="${y}" r="${r + 6}" fill="none" stroke="${c}" stroke-width="2" opacity="0.28" class="pulse"/>` : "";
     const ring = focus === a.name ? `<circle cx="${x}" cy="${y}" r="${r + 5}" fill="none" stroke="${css("cobalt")}" stroke-width="2.5"/>` : "";
-    out += `<g style="cursor:pointer" opacity="${op}" onclick="pick('${esc(a.name)}')">
+    out += `<g style="cursor:pointer" opacity="${op}" data-pick-agent="${esc(a.name)}">
       ${glow}${ring}
       <circle cx="${x}" cy="${y}" r="${r}" fill="${css("panel")}" stroke="${c}" stroke-width="3.2"/>
       <text x="${x}" y="${y + 4.5}" text-anchor="middle" font-size="13" font-weight="700" style="font-family:var(--mono)" fill="${c}">${esc(icon)}</text>
@@ -620,7 +620,7 @@ function cards(s) {
     const items = a.recent.length ? a.recent.map(r =>
       `<li class="${r.kind}"><span class="t">${s.done && r.t != null ? mmss(r.t) : ago(s.now_ms, r.ms)}</span><span class="k">${ICON[r.kind] || "•"}</span><span class="w" title="${esc(r.what)}">${esc(r.what)}</span></li>`).join("")
       : `<li class="empty">no actions recorded yet</li>`;
-    return `<div class="card tone-${a.tone}${focus === a.name ? " focus" : ""}" id="card-${esc(a.name)}" onclick="pick('${esc(a.name)}')">
+    return `<div class="card tone-${a.tone}${focus === a.name ? " focus" : ""}" id="card-${esc(a.name)}" data-pick-agent="${esc(a.name)}">
       <div class="top">
         <div class="name-wrap"><span class="sdot"></span><span class="name" title="${esc(a.name)}">${esc(a.name)}</span></div>
         <span class="state tone-${a.tone}" title="${esc(a.state)}">${esc(a.state)}</span>
@@ -725,6 +725,10 @@ async function tick() {
   setTimeout(tick, 1000);
 }
 tick();
+document.addEventListener("click", e => {
+  const target = e.target.closest("[data-pick-agent]");
+  if (target) pick(target.getAttribute("data-pick-agent"));
+});
 </script>
 </body>
 </html>

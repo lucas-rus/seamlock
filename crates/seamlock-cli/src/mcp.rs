@@ -582,8 +582,16 @@ fn tool_symbols(repo: &Repo, root: &Path, args: &Value) -> Result<String> {
             }
         }
     } else {
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         for p in &paths {
-            collect_source_files(&root.join(p), &mut targets);
+            let cand = root.join(p);
+            let Ok(canon) = std::fs::canonicalize(&cand) else {
+                continue;
+            };
+            if !canon.starts_with(&canon_root) {
+                anyhow::bail!("path `{p}` escapes repository root");
+            }
+            collect_source_files(&canon, &mut targets);
         }
     }
 
@@ -815,6 +823,12 @@ fn tool_ipc(root: &Path, event: &str, args: &Value) -> Result<String> {
         .map(str::to_owned)
         .or_else(|| discover_daemon_addr(root))
         .context("no active Seamlock daemon found (provide `addr` or run inside `seamlock run`)")?;
+    let sock: std::net::SocketAddr = addr
+        .parse()
+        .with_context(|| format!("invalid daemon address `{addr}`"))?;
+    if !sock.ip().is_loopback() {
+        anyhow::bail!("refusing non-loopback daemon address `{addr}`");
+    }
     let resp = crate::live::daemon_request(&addr, &agent, event, args)?;
     Ok(serde_json::to_string_pretty(&resp)?)
 }

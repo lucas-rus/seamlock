@@ -127,7 +127,10 @@ pub fn resolve_test_cmd(test_cmd: &str, affected: Option<&BTreeSet<String>>) -> 
     if files.is_empty() {
         return None;
     }
-    let joined: Vec<String> = files.iter().map(|f| format!("'{f}'")).collect();
+    let joined: Vec<String> = files
+        .iter()
+        .map(|f| format!("'{}'", f.replace('\'', "'\\''")))
+        .collect();
     Some(test_cmd.replace("{affected_tests}", &joined.join(" ")))
 }
 

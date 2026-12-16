@@ -1,6 +1,7 @@
 # Seamlock Windows installer
 # Usage: irm https://raw.githubusercontent.com/lucas-rus/seamlock/main/install.ps1 | iex
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo = "lucas-rus/seamlock"
 $Target = "x86_64-pc-windows-msvc"
@@ -15,8 +16,15 @@ $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("seamlock-install-" + [Sy
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
     $ZipPath = Join-Path $TmpDir $Archive
+    $ShaPath = "$ZipPath.sha256"
     Write-Host "Downloading Seamlock $Tag ($Target)..."
     Invoke-WebRequest -Uri $Url -OutFile $ZipPath
+    Invoke-WebRequest -Uri "$Url.sha256" -OutFile $ShaPath
+    $Expected = ((Get-Content $ShaPath -Raw).Trim() -split "\s+")[0].ToLower()
+    $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLower()
+    if (-not $Expected -or $Actual -ne $Expected) {
+        throw "SHA-256 checksum mismatch for $Archive (expected $Expected, got $Actual)"
+    }
     Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
 
     $SrcBin = Join-Path $TmpDir "seamlock-$Tag-$Target\seamlock.exe"

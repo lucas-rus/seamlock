@@ -122,28 +122,59 @@ pub fn snapshot(st: &WatchState, title: &str, run: &Path) -> Value {
 
 fn respond(mut s: TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = s.write_all(head.as_bytes());
     let _ = s.write_all(body);
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let bare = h.split(':').next().unwrap_or("");
+    matches!(bare, "127.0.0.1" | "localhost" | "[::1]")
+}
+
 fn handle(s: TcpStream, latest: &Mutex<String>) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut first = String::new();
+    let mut host_hdr: Option<String> = None;
     {
         let mut r = BufReader::new(&s);
-        if r.read_line(&mut first).is_err() {
+        if r.read_line(&mut first).is_err() || first.len() > 2048 {
             return;
         }
-        // Drain the headers.
+        // Read headers with an 8 KiB total cap (blocks slow/unbounded header DoS).
         let mut line = String::new();
+        let mut total_hdr_bytes = first.len();
         while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+            total_hdr_bytes += line.len();
+            if total_hdr_bytes > 8192 {
+                respond(s, "431 Request Header Fields Too Large", "text/plain", b"headers too large");
+                return;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("host")
+            {
+                host_hdr = Some(v.trim().to_owned());
+            }
             line.clear();
         }
     }
-    let path = first.split_whitespace().nth(1).unwrap_or("/");
+    // Block DNS rebinding from external websites.
+    if let Some(ref h) = host_hdr
+        && !is_loopback_host(h)
+    {
+        respond(s, "403 Forbidden", "text/plain", b"loopback host required");
+        return;
+    }
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+    if method != "GET" {
+        respond(s, "405 Method Not Allowed", "text/plain", b"method not allowed");
+        return;
+    }
     match path {
         "/" | "/index.html" => respond(s, "200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
         "/state" => {

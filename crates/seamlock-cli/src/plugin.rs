@@ -222,19 +222,23 @@ fn install_teams_plugin() -> Result<PathBuf> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_TEAMS_DIST_URL.to_owned());
-    let manifest_url = format!("{}/api/v1/cli/latest", dist_url.trim_end_matches('/'));
+    let dist_trimmed = dist_url.trim_end_matches('/');
+    if !dist_trimmed.starts_with("https://")
+        && !dist_trimmed.starts_with("http://127.0.0.1")
+        && !dist_trimmed.starts_with("http://localhost")
+    {
+        bail!("refusing non-HTTPS plugin distribution URL: {dist_trimmed}");
+    }
+    let manifest_url = format!("{dist_trimmed}/api/v1/cli/latest");
 
     eprintln!("Installing seamlock-teams plugin ({plat})...");
-    let manifest_out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "1",
-            "--retry-connrefused",
-            &manifest_url,
-        ])
+    let mut manifest_cmd = Command::new("curl");
+    manifest_cmd.args(["-fsSL", "--retry", "3", "--retry-delay", "1", "--retry-connrefused"]);
+    if manifest_url.starts_with("https://") {
+        manifest_cmd.args(["--proto", "=https", "--tlsv1.2"]);
+    }
+    let manifest_out = manifest_cmd
+        .args(["--", &manifest_url])
         .output()
         .with_context(|| format!("fetching {manifest_url} (is `curl` installed?)"))?;
     if !manifest_out.status.success() {
@@ -245,29 +249,32 @@ fn install_teams_plugin() -> Result<PathBuf> {
     }
     let manifest_str = String::from_utf8(manifest_out.stdout).context("non-UTF-8 plugin manifest")?;
     let (version, url, sha256) = parse_manifest_asset(&manifest_str, plat)?;
+    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") && !url.starts_with("http://localhost") {
+        bail!("refusing non-HTTPS plugin asset URL: {url}");
+    }
+    let expected = sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow::anyhow!("plugin manifest missing valid 64-char sha256 checksum"))?;
 
     let tmp = TempDirGuard::new()?;
     let archive = tmp.path().join("seamlock-teams.tar.gz");
-    let dl = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "1",
-            "--retry-connrefused",
-            &url,
-            "-o",
-        ])
+    let mut dl_cmd = Command::new("curl");
+    dl_cmd.args(["-fsSL", "--retry", "3", "--retry-delay", "1", "--retry-connrefused"]);
+    if url.starts_with("https://") {
+        dl_cmd.args(["--proto", "=https", "--tlsv1.2"]);
+    }
+    let dl = dl_cmd
+        .arg("-o")
         .arg(&archive)
+        .args(["--", &url])
         .status()
         .with_context(|| format!("downloading {url}"))?;
     if !dl.success() {
         bail!("failed to download plugin binary from {url}");
     }
-    if let Some(expected) = sha256.as_deref().filter(|s| !s.is_empty()) {
-        verify_sha256(&archive, expected)?;
-    }
+    verify_sha256(&archive, expected)?;
 
     let unpack = Command::new("tar")
         .arg("-xzf")
@@ -281,8 +288,10 @@ fn install_teams_plugin() -> Result<PathBuf> {
     }
 
     let extracted = tmp.path().join("seamlock-teams");
-    if !extracted.is_file() {
-        bail!("extracted archive did not contain `seamlock-teams` binary");
+    let meta = std::fs::symlink_metadata(&extracted)
+        .context("extracted archive did not contain `seamlock-teams` binary")?;
+    if !meta.file_type().is_file() {
+        bail!("extracted `seamlock-teams` entry is not a regular file");
     }
 
     let dest = plugin_bin_path()?;

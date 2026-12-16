@@ -1129,3 +1129,69 @@ fn lean_check_that_finds_none_of_its_tests_gets_a_turn() {
     fs::rename(wt.join("test_guests.py"), wt.join("test_rsvp.py")).unwrap();
     assert_eq!(stop(&shared, "a"), None);
 }
+
+/// When an agent finishes, a teammate still working is told what its work adds
+/// (public functions with their signatures, not private helpers) when it edits
+/// a file that work changed, and only once. An agent working elsewhere is not
+/// told: every line in an agent's context is re-read on each later step.
+#[test]
+fn a_finished_agents_work_is_announced_once_to_the_agents_editing_its_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("m.py"), BASE).unwrap();
+    fs::write(root.join("other.py"), "def z():\n    return 0\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(
+        repo.clone(),
+        base.clone(),
+        Mode::Enforce,
+        None,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    let mut wts = Vec::new();
+    for name in ["ana", "bob", "cid"] {
+        let wt = tmp.path().join("wt").join(name);
+        repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+        st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+        wts.push(wt);
+    }
+    let shared: Shared = Arc::new(Mutex::new(st));
+    let ana_m = format!(
+        "{BASE}\n\ndef total(items, tax=0.2):\n    return sum(items) * (1 + tax)\n\n\ndef _round(x):\n    return x\n"
+    );
+    edit(&shared, "ana", &wts[0], &ana_m);
+    assert_eq!(stop(&shared, "ana"), None);
+    assert!(
+        shared.lock().unwrap().agents["ana"]
+            .built
+            .iter()
+            .any(|l| l.contains("def total")),
+        "kept for status and Live Watch"
+    );
+    // bob edits m.py, which ana's work changed: told, once.
+    let out = edit(&shared, "bob", &wts[1], &BASE.replace("return 1", "return 10"));
+    assert!(
+        out.contains("Agent `ana` finished work in files you are editing"),
+        "{out}"
+    );
+    assert!(out.contains("def total(items, tax=0.2)"), "{out}");
+    assert!(!out.contains("_round"), "private helpers are not announced: {out}");
+    let again = edit(&shared, "bob", &wts[1], &BASE.replace("return 1", "return 11"));
+    assert!(!again.contains("Agent `ana`"), "told once: {again}");
+    // cid works in another file: not told.
+    fs::write(wts[2].join("other.py"), "def z():\n    return 1\n").unwrap();
+    let cid = live::handle(
+        &shared,
+        "cid",
+        "PostToolUse",
+        &json!({ "session_id": "s-cid", "tool_name": "Edit", "tool_input": { "file_path": wts[2].join("other.py").to_string_lossy() } }),
+    )
+    .0;
+    assert!(!cid.contains("Agent `ana`"), "{cid}");
+}

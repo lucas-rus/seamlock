@@ -84,8 +84,12 @@ function notify(event, hookEvent = "PostToolUse", timeout = 120000) {
 // - For huge `webfetch` pages (>12KB), save the full page to disk and return
 //   a compact heading index + opening excerpt + grep/sed pointer.
 const RAW_TRIMMED = new Set(["bash", "shell", "execute", "grep", "glob", "list"]);
-const TEST_CMD_RE = /\b(pytest|cmark-pytest|unittest|vitest|jest|cargo\s+test|go\s+test|npm\s+test|run-tests\.sh|tsc)\b/i;
-const TEST_LIMIT = 6000;
+// Test runners and project test scripts (`./scripts/test.sh`, `check.sh`, `make test`, ...).
+const TEST_CMD_RE =
+  /\b(pytest|cmark-pytest|unittest|vitest|jest|mocha|rspec|phpunit|cargo\s+test|go\s+test|(npm|pnpm|yarn|bun|deno)\s+(run\s+)?test|node\s+--test|make\s+(test|check)|(mvn|gradle|gradlew|dotnet)\s+test|run-tests\.sh|tsc)\b|\b(test|tests|check|run_tests)\.sh\b/i;
+// A passing run's per-test lines are re-read on every later step: keep only
+// the summary and every failure once the log is longer than this.
+const TEST_LIMIT = 2500;
 const WEBFETCH_LIMIT = 12000;
 let spilled = 0;
 
@@ -100,14 +104,35 @@ function saveSpill(tool, text) {
   }
 }
 
+// Lines that only say "this test passed" (or are scaffolding around one), in
+// the common runners' formats: TAP / node --test, unittest -v, pytest dots,
+// jest/vitest ticks, go -v, cargo test. Failures and summaries never match.
+const PASS_LINE_RE =
+  /^(ok \d+\b.*|# Subtest: .*|\s+---|\s+\.\.\.|\s+duration_ms: .*|\s+type: 'test'|.* \.\.\. ok|\s*[✓✔√] .*|=== RUN .*|\s*--- PASS: .*|test .* \.\.\. ok|[.sx]+\s*(\[\s*\d+%\])?|\S+\.py [.sx]+\s*(\[\s*\d+%\])?)$/;
+
+/// The log without the lines of tests that passed: what is left is the
+/// summary and every failure, verbatim.
+function dropPassingLines(text) {
+  const lines = text.split("\n");
+  const kept = lines.filter((l) => !PASS_LINE_RE.test(l));
+  const dropped = lines.length - kept.length;
+  if (dropped === 0) return text;
+  return `${kept.join("\n")}\n[seamlock: ${dropped} lines of passing tests omitted]`;
+}
+
 function compactTestOutput(text, tool) {
   if (text.length <= TEST_LIMIT) return text;
-  const lines = text.split("\n");
+  const lean = dropPassingLines(text);
+  if (lean.length <= TEST_LIMIT || lean.length < text.length * 0.6) {
+    const file = saveSpill(tool, text);
+    return file ? `${lean}\n[seamlock: full log: ${file}]` : lean;
+  }
+  const lines = lean.split("\n");
   // Keep summary/header, every failing/error/assertion block, and final 40 lines verbatim.
   const keep = new Set();
   for (let i = 0; i < Math.min(12, lines.length); i++) keep.add(i);
   for (let i = Math.max(0, lines.length - 40); i < lines.length; i++) keep.add(i);
-  const failRe = /(^FAILED\b|^ERROR\b|^FAIL\b|^E\s+|AssertionError|Traceback|error TS\d+|test result:|short test summary|=== FAILURES ===|=== ERRORS ===|^\s*✗|^\s*×)/;
+  const failRe = /(^FAILED\b|^ERROR\b|^FAIL\b|^E\s+|AssertionError|Traceback|error TS\d+|test result:|short test summary|=== FAILURES ===|=== ERRORS ===|^\s*✗|^\s*×|^\s*✖|^\s*not ok\b|^# (fail|pass|tests)\b|^Ran \d+ tests?|^(OK|FAILED)\b)/;
   for (let i = 0; i < lines.length; i++) {
     if (failRe.test(lines[i])) {
       for (let j = Math.max(0, i - 2); j <= Math.min(lines.length - 1, i + 4); j++) keep.add(j);

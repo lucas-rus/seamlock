@@ -86,6 +86,7 @@ pub fn snapshot(st: &WatchState, title: &str, run: &Path) -> Value {
                 "handoffs": a.handoffs,
                 "combined": a.combined,
                 "merges": a.merges,
+                "built": a.built,
                 "recent": recent,
             })
         })

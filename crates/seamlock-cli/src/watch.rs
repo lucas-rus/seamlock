@@ -65,6 +65,8 @@ pub struct AgentView {
     pub combined: u32,
     pub merges: u32,
     pub last: f64,
+    /// What its finished work adds (tables, routes, code), newest last.
+    pub built: Vec<String>,
 }
 
 /// Ambient sessions idle longer than this (15 minutes) are hidden from Live Watch
@@ -275,6 +277,22 @@ impl WatchState {
                 let who = s(&d, "agent");
                 self.agent(&who, t).state = AgentState::Finished;
                 self.say(t, format!("done      {who} finished"));
+            }
+            "built" => {
+                let who = s(&d, "agent");
+                let lines: Vec<String> = d["built"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default();
+                if !lines.is_empty() {
+                    self.say(t, format!("built     {who}: {}", lines.join(" | ")));
+                    let v = self.agent(&who, t);
+                    for l in lines {
+                        if !v.built.contains(&l) {
+                            v.built.push(l);
+                        }
+                    }
+                }
             }
             "resume" => {
                 let who = s(&d, "agent");
@@ -759,11 +777,18 @@ pub fn render_view(st: &WatchState, title: &str, view: &View) -> String {
             row.push_str(&" ".repeat(pad));
             row.push_str(&paint("2", &counters));
         }
-        let detail = doing(st, name).map(|(ago, what)| {
-            let lead = format!("    ⎿  {ago}  ");
-            let what = fit(&what, width.saturating_sub(lead.chars().count()));
-            format!("    {}  {}  {}", paint("2", "⎿"), paint("2", &ago), what)
-        });
+        // A finished agent's line says what its work adds; a working one's,
+        // what it is doing.
+        let detail = if a.state == AgentState::Finished && !a.built.is_empty() {
+            let what = fit(&a.built.join(" | "), width.saturating_sub(8));
+            Some(format!("    {}  {}", paint("32", "✚"), what))
+        } else {
+            doing(st, name).map(|(ago, what)| {
+                let lead = format!("    ⎿  {ago}  ");
+                let what = fit(&what, width.saturating_sub(lead.chars().count()));
+                format!("    {}  {}  {}", paint("2", "⎿"), paint("2", &ago), what)
+            })
+        };
         rows.push((row, detail, a.state == AgentState::Finished));
     }
 

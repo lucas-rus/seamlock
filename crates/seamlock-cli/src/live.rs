@@ -114,6 +114,18 @@ pub struct AgentInfo {
     pub region_notes: Vec<String>,
     /// File-level or structural notices waiting to be delivered.
     pub file_notes: Vec<String>,
+    /// What this agent's finished work adds (tables, routes, code), for
+    /// teammates and `seamlock status` / Live Watch (`built::Built::lines`).
+    pub built: Vec<String>,
+    /// Every item announced so far (only new ones are announced again).
+    pub built_items: BTreeSet<String>,
+    built_all: crate::built::Built,
+    /// Announcements of this agent's finished work, one per finish that added
+    /// something, and the files that work changed.
+    pub built_notes: Vec<String>,
+    pub built_files: BTreeSet<String>,
+    /// Teammates' announcements already given to this agent.
+    pub told_built: BTreeSet<String>,
     /// Files currently modified or read by this agent.
     pub touched_files: BTreeSet<String>,
     /// Files currently modified or renamed in `agent`'s diff (`base..snap`).
@@ -534,6 +546,12 @@ impl State {
                 snapshot: None,
                 region_notes: Vec::new(),
                 file_notes: Vec::new(),
+                built: Vec::new(),
+                built_items: BTreeSet::new(),
+                built_all: Default::default(),
+                built_notes: Vec::new(),
+                built_files: BTreeSet::new(),
+                told_built: BTreeSet::new(),
                 touched_files: BTreeSet::new(),
                 modified_files: BTreeSet::new(),
                 deleted_files: BTreeSet::new(),
@@ -1412,20 +1430,7 @@ impl State {
         if let Some(a) = self.agents.get_mut(agent) {
             a.stats.notices_delivered += notices.len() as u32;
         }
-        let mut text = String::new();
-        let gated = !self.ambient;
-        for n in &notices {
-            text.push_str(&n.render_with(gated));
-            if gated && matches!(n.kind, NoticeKind::ContractChanged { breaking: true, .. }) {
-                text.push_str(
-                    "  note  : this change is in the other agent's branch, not yet in your worktree. Seamlock merges it \
-                     into your worktree before you finish, so you can then verify it in the code.\n  \
-                     action: update your own call sites to the new contract; do not edit the definition itself \
-                     (it belongs to the other agent, and editing it would conflict with their change).\n",
-                );
-            }
-        }
-        Some(text)
+        Some(render_notices(&notices, !self.ambient))
     }
 
     pub fn needs_resume(&mut self, agent: &str) -> Option<String> {
@@ -2356,6 +2361,7 @@ fn post_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
     {
         parts.append(&mut a.region_notes);
     }
+    st.due_built_notes(agent);
     if let Some(a) = st.agents.get_mut(agent)
         && !a.file_notes.is_empty()
     {
@@ -2701,6 +2707,89 @@ fn check_gate<'a>(
         assertion_excerpt(&text, 35)
     ));
     (st, Some(reason))
+}
+
+/// The table a column symbol belongs to (`db.dishes.diet` -> `db.dishes`).
+fn table_of(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("db.")?;
+    let (table, col) = rest.split_once('.')?;
+    (!table.is_empty() && !col.is_empty() && !col.contains('.')).then(|| &id[..3 + table.len()])
+}
+
+/// Render a batch of notices for an agent, compactly: every line is re-sent to
+/// the model on each later step, so repetition costs on every turn. Heads-ups
+/// (provisional, nothing to do yet) are one line per teammate; a column's
+/// notice is folded into its table's notice of the same kind (which shows the
+/// columns); identical notices are said once; the note on breaking changes is
+/// said once per batch. Published contract changes keep their full detail.
+pub(crate) fn render_notices(notices: &[Notice], gated: bool) -> String {
+    let mut out = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut heads: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut any_breaking = false;
+    for n in notices {
+        if let NoticeKind::HeadsUp { by, .. } = &n.kind {
+            heads.entry(by.0.clone()).or_default().push(n.symbol.0.clone());
+            continue;
+        }
+        if let Some(table) = table_of(&n.symbol.0)
+            && notices
+                .iter()
+                .any(|m| m.symbol.0 == table && std::mem::discriminant(&m.kind) == std::mem::discriminant(&n.kind))
+        {
+            continue;
+        }
+        let r = n.render_with(gated);
+        if seen.insert(r.clone()) {
+            out.push_str(&r);
+        }
+        any_breaking |= matches!(n.kind, NoticeKind::ContractChanged { breaking: true, .. });
+    }
+    for (by, syms) in heads {
+        // Fold columns into their table: `db.dishes (+7 columns)`.
+        let mut cols: BTreeMap<String, usize> = BTreeMap::new();
+        let mut plain: Vec<String> = Vec::new();
+        for s in &syms {
+            match table_of(s) {
+                Some(t) => *cols.entry(t.to_owned()).or_default() += 1,
+                None => {
+                    if !plain.contains(s) {
+                        plain.push(s.clone());
+                    }
+                }
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for p in plain {
+            match cols.remove(&p) {
+                Some(n) => parts.push(format!("{p} (+{n} column{})", if n == 1 { "" } else { "s" })),
+                None => parts.push(p),
+            }
+        }
+        for (t, n) in cols {
+            parts.push(format!("{t} ({n} column{})", if n == 1 { "" } else { "s" }));
+        }
+        let shown: Vec<String> = parts.iter().take(8).cloned().collect();
+        let more = if parts.len() > 8 {
+            format!(" and {} more", parts.len() - 8)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "[seamlock] heads-up: {by} is changing {}{more}. Nothing to do yet: a notice with the final contract \
+             follows when they publish it.\n",
+            shown.join(", ")
+        ));
+    }
+    if any_breaking && gated {
+        out.push_str(
+            "  note  : these changes are in the other agent's branch, not yet in your worktree. Seamlock merges them \
+             into your worktree before you finish, so you can then verify them in the code.\n  \
+             action: update your own call sites to the new contracts; do not edit the definitions themselves \
+             (they belong to the other agent, and editing them would conflict with their change).\n",
+        );
+    }
+    out
 }
 
 /// A check's output with what differs between runs of the same result removed
@@ -3075,6 +3164,69 @@ fn finish(st: &mut State, agent: &str) {
     st.file_owners.retain(|_, owner| owner != agent);
     st.dir.release(&AgentId::new(agent));
     st.log("finished", json!({ "agent": agent }));
+    announce_built(st, agent);
+}
+
+/// Tell the other agents what `agent`'s finished work adds (tables, routes,
+/// public functions with signatures), so they reuse it instead of writing
+/// their own copies, and keep it for `seamlock status` and Live Watch. Only
+/// what is new: not announced by this agent before (an interactive session
+/// finishes every turn) and not built by a teammate that finished earlier
+/// (combines bring their work into this tree).
+fn announce_built(st: &mut State, agent: &str) {
+    let Some(a) = st.agents.get(agent) else { return };
+    let Some(head) = a.snapshot.clone() else { return };
+    let base = a.base.clone();
+    let earlier: BTreeSet<String> = st.agents.values().flat_map(|o| o.built_items.iter().cloned()).collect();
+    let built = crate::built::built_between(&st.repo, &base, &head).without(&earlier);
+    if built.is_empty() {
+        return;
+    }
+    let lines = built.lines(6);
+    let note = format!(
+        "[seamlock] Agent `{agent}` finished work in files you are editing. It adds:\n  {}\nUse these instead of \
+         writing your own versions; if your feature needs one changed, change it on top of theirs.",
+        lines.join("\n  ")
+    );
+    if let Some(a) = st.agents.get_mut(agent) {
+        a.built_items.extend(built.items());
+        a.built_all.extend(&built);
+        a.built = a.built_all.lines(12);
+        a.built_notes.push(note);
+        a.built_files.extend(built.files.iter().cloned());
+    }
+    st.log("built", json!({ "agent": agent, "built": lines }));
+}
+
+impl State {
+    /// Just in time: a teammate's announcement reaches an agent when the agent
+    /// edits a file that teammate's finished work changed, once. Agents working
+    /// elsewhere are not told (every line in an agent's context is re-read on
+    /// each later step).
+    fn due_built_notes(&mut self, agent: &str) {
+        let Some(me) = self.agents.get(agent) else { return };
+        if me.status != Status::Running {
+            return;
+        }
+        let editing: BTreeSet<&String> = me.modified_files.iter().chain(&me.added_files).collect();
+        if editing.is_empty() {
+            return;
+        }
+        let due: Vec<String> = self
+            .agents
+            .values()
+            .filter(|o| o.name != agent && !o.built_notes.is_empty() && !self.same_workspace(agent, &o.name))
+            .filter(|o| o.built_files.iter().any(|f| editing.contains(f)))
+            .flat_map(|o| o.built_notes.iter().cloned())
+            .filter(|n| !me.told_built.contains(n))
+            .collect();
+        if let Some(a) = self.agents.get_mut(agent) {
+            for n in due {
+                a.told_built.insert(n.clone());
+                a.file_notes.push(n);
+            }
+        }
+    }
 }
 
 fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
@@ -4633,6 +4785,76 @@ mod tests {
         assert!(
             probs.is_empty(),
             "expected clean survival after agent commit, got: {probs:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod compact_notice_tests {
+    use super::render_notices;
+    use seamlock_core::{AgentId, Notice, NoticeKind, SymbolId};
+
+    fn heads_up(sym: &str) -> Notice {
+        Notice {
+            to: AgentId::new("ana"),
+            symbol: SymbolId::new(sym),
+            kind: NoticeKind::HeadsUp {
+                by: AgentId::new("bob"),
+                before: None,
+                pending: None,
+                breaking: true,
+            },
+            sites: Vec::new(),
+        }
+    }
+
+    fn dup(sym: &str) -> Notice {
+        Notice {
+            to: AgentId::new("ana"),
+            symbol: SymbolId::new(sym),
+            kind: NoticeKind::DuplicateSymbol {
+                owner: AgentId::new("bob"),
+                existing: None,
+            },
+            sites: Vec::new(),
+        }
+    }
+
+    /// A teammate rewriting a table sent one four-line heads-up per column; it
+    /// is one line now, and column notices fold into their table's.
+    #[test]
+    fn a_table_change_is_one_line_not_one_notice_per_column() {
+        let mut batch = vec![heads_up("db.dishes")];
+        for c in ["id", "event_id", "name", "category", "brought_by", "created_at", "diet"] {
+            batch.push(heads_up(&format!("db.dishes.{c}")));
+        }
+        batch.push(heads_up("web.js.api.listDishes"));
+        let text = render_notices(&batch, true);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("db.dishes (+7 columns)"), "{text}");
+        assert!(text.contains("web.js.api.listDishes"), "{text}");
+
+        let dups = vec![
+            dup("db.dishes"),
+            dup("db.dishes.name"),
+            dup("db.dishes.diet"),
+            dup("db.guests.email"),
+        ];
+        let text = render_notices(&dups, true);
+        assert!(text.contains("db.dishes"), "{text}");
+        assert!(
+            !text.contains("db.dishes.name") && !text.contains("db.dishes.diet"),
+            "{text}"
+        );
+        assert!(
+            text.contains("db.guests.email"),
+            "a column without its table's notice stays: {text}"
+        );
+        assert_eq!(
+            render_notices(&[dup("m.f"), dup("m.f")], true)
+                .matches("[seamlock]")
+                .count(),
+            1
         );
     }
 }

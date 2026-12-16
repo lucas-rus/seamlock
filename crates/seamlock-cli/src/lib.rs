@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod ambient;
+pub mod built;
 pub mod hub;
 pub mod live;
 pub mod mcp;
@@ -51,7 +52,7 @@ pub struct Analysis {
 
 /// Index one source file with the front-end for its extension. Callers
 /// filter with [`seamlock_lang::is_supported_path`] first.
-fn index_source(path: &str, src: &str) -> Result<FileIndex, LangError> {
+pub(crate) fn index_source(path: &str, src: &str) -> Result<FileIndex, LangError> {
     seamlock_lang::index_file(path, src)
         .unwrap_or_else(|| Err(LangError::Parse(format!("{path}: unsupported language"))))
 }

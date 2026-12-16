@@ -310,6 +310,8 @@ section.panel {
   grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
   gap: 14px;
 }
+.card .built { font-size: 11.5px; color: var(--done, #1d9a54); margin: 2px 0 8px; line-height: 1.45; }
+.card .built div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -624,6 +626,7 @@ function cards(s) {
         <span class="state tone-${a.tone}" title="${esc(a.state)}">${esc(a.state)}</span>
       </div>
       <div class="nums">${chips || `<span class="chip">idle</span>`}</div>
+      ${(a.built || []).length ? `<div class="built" title="What this agent's finished work adds">${a.built.map(b => `<div>✚ ${esc(b)}</div>`).join("")}</div>` : ""}
       <ol>${items}</ol>
     </div>`;
   }).join("");
@@ -632,6 +635,7 @@ function cards(s) {
 function classifyFeed(text, isWarn) {
   if (isWarn) return "warn";
   const l = text.toLowerCase();
+  if (l.startsWith("built")) return "built";
   if (l.includes("merge")) return "merge";
   if (l.includes("yield")) return "yield";
   if (l.includes("hand-off") || l.includes("handoff")) return "handoff";

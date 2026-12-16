@@ -3111,13 +3111,13 @@ impl App {
                         "○",
                         C_MUTE,
                         "No, MCP & hooks only",
-                        "Keep my prompt files untouched (default)",
+                        "Prompt files untouched — ask your agent to use Seamlock manually",
                     ),
                     (
                         "●",
                         C_GREEN,
                         "Yes, auto-use Seamlock",
-                        "Tell the agent to use seamlock_run for parallel agents",
+                        "Automatically use seamlock_run when you ask for parallel agents",
                     ),
                 ];
                 let list_focused = self.input.is_empty();

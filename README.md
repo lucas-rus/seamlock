@@ -200,23 +200,28 @@ seamlock statusline                      # compact live badge for editor/shell s
 
 All suites are open and reproducible in [`seamlock-bench`](https://github.com/lucas-rus/seamlock-bench) ([protocol](https://github.com/lucas-rus/seamlock-bench/blob/main/PROTOCOL.md)). On 12-agent CommonMark (652 official spec examples), **uncoordinated parallel agents (`parallel-off`) collapse to 199/652** (~9 merge conflicts), while a **single sequential agent takes 60.1 min** on the same model (`hy4-flash`, n=3, `3.7×` slower than Seamlock).
 
-### Head-to-Head Results (`v0.4.x` vs. AI Merge Integrator & Baselines)
+### Head-to-Head Results (`v0.4.41` vs. AI Merge Integrator & Baselines)
 
-| Benchmark Suite | Condition | Tests Passed | Conflicts | Wall Time | Total Tokens | List Cost |
-|---|---|---:|---:|---:|---:|---:|
-| **6-agent Polyglot Full-Stack**<br/>*(SQL + Python + TS `@/`, 30 live E2E)* | **Seamlock `v0.4`** (`deepseek-v4.1-flash`) | **30/30** | **0** | **10.9 min** | **6.18M** | **$0.40** |
-| | `parallel-integrator` (n=3) | 30/30 | 5–6 resolved | 13.8 min | 8.20M | $0.33 |
-| **12-agent Python CommonMark**<br/>*(652 official spec examples)* | **Seamlock `v0.4`** (`deepseek-v4.1-flash`) | **652/652** | **0** | 25.8 min | **37.17M** | **$1.10** |
-| | **Seamlock** (`hy4-flash`, n=3) | **652/652** | **0** | **16.3 min** | 55.3M | **$0.41** |
-| | `parallel-integrator` (`deepseek`, n=4) | 652/652 | ~9 resolved | 31.7 min | 43.8M | $1.15 |
-| | `sequential` (1 agent, `hy4-flash`, n=3) | 652/652 | 0 | 60.1 min *(3.7× slower)* | 32.0M | $0.28 |
-| | `parallel-off` (uncoordinated, `hy4`, n=5) | 199/652 *(broken)* | ~9 unresolved | 13.7 min | 48.0M | — |
-| **6-agent TypeScript Dispatch App**<br/>*(48 integration tests)* | **Seamlock** (n=2) | **48/48** | **0** | **3.7 min** | **2.1M** | **$0.16** |
-| | `parallel-integrator` (n=2) | 48/48 | 2–3 resolved | 6.8 min | 4.0M | $0.21 |
-| **5-agent Product Sprint**<br/>*(Next.js + Postgres)* | **Seamlock** (n=2) | Matched | **0** | **16.7 min** | **31.5M** | **$0.69** |
-| | `parallel-integrator` (n=3) | Matched | 1–3 resolved | 19.1 min | 33.6M | $0.76 |
+Full per-run data and multi-model study: [`docs/research/benchmarks-v0.4.41.md`](docs/research/benchmarks-v0.4.41.md). All `v0.4.41` runs use **100% full model capability** (no reasoning throttling, no weaker gate/repair models).
 
-On the 6-agent polyglot full-stack suite, Seamlock `v0.4` achieves **30/30** with **0 conflicts**, **1.0% serialisation**, and **25% fewer tokens** than an AI merge integrator (`6.18M` vs. `8.20M`), while reaching **100.0% notice precision** (`161/161`) on 12-agent CommonMark.
+| Benchmark Suite | Condition | Tests Passed | Conflicts | Wall Time | Total Tokens | Coord Tokens | List Cost |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **6-agent Polyglot Full-Stack**<br/>*(SQL + Python + TS `@/`, 30 live E2E)* | **Seamlock `v0.4.41`** (`deepseek-v4.1-flash`, n=3) | **30.0/30** *(3/3)* | **0.0** | **6.9 min** *(2.0× faster)* | **1.54M** *(−30%)* | **0.34M** *(−78%)* | **$0.144** *(−27%)* |
+| | `parallel-integrator` (`deepseek-v4.1-flash`, n=3) | 28.3/30 | 5.0 resolved | 13.5 min | 2.19M | 1.55M | $0.197 |
+| | **Seamlock `v0.4.41`** (`subq-savant-1.4#max`) | **30/30** | **0** | 23.6 min | **4.76M** *(−35%)* | **1.21M** *(−70%)* | — |
+| | `parallel-integrator` (`subq-savant-1.4#max`) | 28/30 | 5 resolved | 21.0 min | 7.32M | 4.05M | — |
+| | **Seamlock `v0.4.41`** (`hy4`) | 27/30 | **0** | 18.5 min | **5.72M** *(−27%)* | **0.75M** *(−68%)* | — |
+| | `parallel-integrator` (`hy4`) | 30/30 | 5 resolved | 14.2 min | 7.83M | 2.33M | — |
+| **12-agent Python CommonMark**<br/>*(652 official spec examples)* | **Seamlock `v0.4.41`** (`deepseek-v4.1-flash`, n=3) | **652/652** *(3/3)* | **0.0** | **17.2 min** *(−23%)* | **8.88M** *(−37%)* | **2.00M** *(−75%)* | **$0.620** *(−8.3%)* |
+| | `parallel-integrator` (`deepseek-v4.1-flash`, n=3) | 652/652 | 9.0 resolved | 22.3 min | 14.19M | 8.03M | $0.676 |
+| | `sequential` (1 agent, `hy4-flash`, n=3) | 652/652 | 0 | 60.1 min *(3.5× slower)* | 32.0M | — | $0.28 |
+| | `parallel-off` (uncoordinated, `hy4`, n=5) | 199/652 *(broken)* | ~9 unresolved | 13.7 min | 48.0M | — | — |
+| **6-agent TypeScript Dispatch App**<br/>*(48 integration tests)* | **Seamlock** (n=2) | **48/48** | **0** | **3.7 min** | **2.1M** | — | **$0.16** |
+| | `parallel-integrator` (n=2) | 48/48 | 2–3 resolved | 6.8 min | 4.0M | — | $0.21 |
+| **5-agent Product Sprint**<br/>*(Next.js + Postgres)* | **Seamlock** (n=2) | Matched | **0** | **16.7 min** | **31.5M** | — | **$0.69** |
+| | `parallel-integrator` (n=3) | Matched | 1–3 resolved | 19.1 min | 33.6M | — | $0.76 |
+
+Across all 3 models tested in `v0.4.41`, Seamlock cuts total tokens by **27–37%** and coordination tokens by **68–78%** vs. an AI merge integrator with **0 merge conflicts**, hitting **30.0/30** (3/3) on Full-Stack (`6.9 min`, **$0.144**, **27% cheaper** and **2.0× faster**) and **652/652** (3/3) on 12-agent CommonMark (`17.2 min`, **$0.620**, **8.3% cheaper** and **23% faster**).
 
 ### Why Every Layer Matters (21-Run Controlled Ablation Study)
 

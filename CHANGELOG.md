@@ -2,6 +2,19 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.41] - 2026-12-16
+
+### Added
+- **Automatic 2-wave consumer DAG scheduling (`partition_consumer_waves` in `seamlock run`):** detects high-fan-in downstream consumers (such as frontend workflows/dashboards consuming backend CRUD/schema/metrics tickets) and composite parser/library modules referencing upstream producer tickets, branching Wave 2 worktrees directly off Wave 1's integrated head so consumers see finalized types, APIs, and helpers on Step 1 with zero duplicate symbols and zero handoff churn.
+- **Byte-identical Shared-Prefix Base Snapshot + Team Scope Roster + 2.5s lead-agent cache warmer:** replaces per-agent Turn-1 briefings with a single byte-identical shared prefix (team scope roster + compact base repository snapshot or global PageRank RepoMap) placed before each agent's unique ticket prompt so parallel workers skip redundant Steps 1–3 repo exploration and align prefix caches.
+- **Additive common-prefix / common-suffix structural merge (`seamlock-git`):** resolves diff3 conflicts where both branches preserve the base lines verbatim and only append or prepend disjoint code (such as new methods, routes, `elif` branches, TypeScript interfaces, or SQL tables), guarded by full `verify_union` AST parse, balanced-bracket, and zero-duplicate-symbol checks.
+- **Lossless runner-aware output compaction & shared URL cache blackboard (`opencode_plugin.js`):** replaces blind 8 KB shell truncation (which sliced file reads and inflated diagnostic turns) with a 32 KB raw shell cap, lossless test/typecheck log compaction preserving 100% of failures and tracebacks, and a shared run-level `webfetch` URL cache returning compact heading indexes for large web pages.
+- **Published `v0.4.41` multi-model benchmark study (`docs/research/benchmarks-v0.4.41.md`):** full `n = 3` DeepSeek V4.1 Flash results (Full-Stack + CommonMark) plus `opencode-go/hy4` and `SubQ Savant 1.4 (Max)` head-to-head evaluations against `parallel-integrator` at 100% max model capability.
+
+### Changed
+- **Non-destructive `PreToolUse` in OpenCode:** hard-block writes in `execute.before` only on irreversible file hazards (`deleted`, `added`, `file_lease`), delivering soft advisories cleanly without aborting valid edits mid-stream.
+- **Worktree isolation fairness:** moved the `"never inspect sibling worktrees (../)"` guardrail into `COMMON_NOTE` so it applies uniformly across all run modes.
+
 ## [0.4.40] - 2026-12-15
 
 ### Added

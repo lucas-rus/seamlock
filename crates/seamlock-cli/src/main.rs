@@ -176,6 +176,10 @@ enum Command {
         /// Claude Code and OpenCode sessions (zero files written inside repositories).
         #[arg(long)]
         hooks: bool,
+        /// Opt in to adding a concise auto-swarm instruction to CLAUDE.md / AGENTS.md /
+        /// Cursor rules so agents automatically use `seamlock_run` for parallel tasks.
+        #[arg(long)]
+        swarm_rule: bool,
     },
     /// Manage the ambient repo-scoped coordination daemon (`~/.seamlock/daemons/`).
     Daemon {
@@ -868,6 +872,7 @@ fn run_main() -> Result<()> {
             model,
             project,
             hooks,
+            swarm_rule,
         } => {
             let target = client.parse()?;
             let actions = seamlock_cli::setup::run_setup(&seamlock_cli::setup::SetupOptions {
@@ -875,6 +880,7 @@ fn run_main() -> Result<()> {
                 model,
                 project_local: project,
                 install_hooks: hooks,
+                install_swarm_rule: swarm_rule,
                 seamlock_exe: std::env::current_exe()?,
             })?;
             for a in actions {

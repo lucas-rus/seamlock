@@ -1204,6 +1204,7 @@ pub fn pair_local_agents_with_options(
                 model: None,
                 project_local: false,
                 install_hooks: true,
+                install_swarm_rule: false,
                 seamlock_exe: exe.to_path_buf(),
             });
         }
@@ -1372,6 +1373,7 @@ struct App {
     repos: Vec<RepoEntry>,
     pair: PairBuilder,
     paired: Vec<ambient::PairWorktreeInfo>,
+    setup_swarm_rule: bool,
     last_poll: Instant,
     watch_dir: Option<PathBuf>,
     watch_follower: Option<crate::watch::Follower>,
@@ -1411,6 +1413,7 @@ impl App {
             repos: Vec::new(),
             pair,
             paired: Vec::new(),
+            setup_swarm_rule: false,
             last_poll: Instant::now(),
             watch_dir: None,
             watch_follower: None,
@@ -1583,7 +1586,7 @@ impl App {
             (daemon_title, daemon_label),
             (
                 "Setup all detected editors",
-                "Wire MCP + hooks + auto-swarm rules across every detected client (/setup)".into(),
+                "Wire MCP + hooks across every detected client (/setup; opt-in swarm rule in /editors)".into(),
             ),
             (
                 "Choose editor to setup",
@@ -1605,7 +1608,7 @@ impl App {
             View::Launch => self.snap.editors.len() + 2, // +2 for Live Watch & Switch to repo (Home)
             View::Pair => self.snap.editors.len() + 4,   // Launch + 3 settings + editors
             View::Pairs => self.paired.len().max(1),
-            View::Editors => self.snap.editors.len() + 1, // +1 for "All detected editors"
+            View::Editors => self.snap.editors.len() + 2, // +1 for auto-swarm toggle, +1 for "All detected editors"
             View::Watch | View::Help => 1,
         }
     }
@@ -1616,6 +1619,7 @@ impl App {
             model: None,
             project_local: false,
             install_hooks: true,
+            install_swarm_rule: self.setup_swarm_rule,
             seamlock_exe: self.exe.clone(),
         }) {
             Ok(actions) => {
@@ -1752,8 +1756,16 @@ impl App {
             View::Pairs => self.unpair_selected(false),
             View::Editors => {
                 if self.selected == 0 {
+                    self.setup_swarm_rule = !self.setup_swarm_rule;
+                    let state = if self.setup_swarm_rule {
+                        "ON (will add concise seamlock_run rule to CLAUDE.md / AGENTS.md / Cursor)"
+                    } else {
+                        "OFF (MCP + hooks only; prompt files untouched)"
+                    };
+                    self.push_log(true, format!("Auto-swarm rule: {state}"));
+                } else if self.selected == 1 {
                     self.run_setup_client(setup::ClientTarget::All);
-                } else if let Some(ed) = self.snap.editors.get(self.selected - 1).cloned() {
+                } else if let Some(ed) = self.snap.editors.get(self.selected - 2).cloned() {
                     self.run_setup_client(ed.target);
                 }
             }
@@ -2224,6 +2236,11 @@ impl App {
             }
             KeyCode::Right if self.input.is_empty() && self.view == View::Pair => {
                 self.pair_adjust_or_activate(1);
+            }
+            KeyCode::Left | KeyCode::Right
+                if self.input.is_empty() && self.view == View::Editors && self.selected == 0 =>
+            {
+                self.execute_selected();
             }
             KeyCode::Tab => {
                 if in_slash {
@@ -2915,7 +2932,7 @@ impl App {
                     crossterm::style::Print("  SETUP EDITORS  "),
                     SetAttribute(Attribute::Reset),
                     SetForegroundColor(C_MUTE),
-                    crossterm::style::Print("(↑/↓ select · Enter install MCP + hooks · press Esc to go back)\r\n\r\n"),
+                    crossterm::style::Print("(↑/↓ select · Enter toggle/install · press Esc to go back)\r\n\r\n"),
                 )?;
                 let detail_max = width.saturating_sub(27).max(12);
                 let render_row = |out: &mut io::Stdout,
@@ -2961,9 +2978,37 @@ impl App {
                     Ok(())
                 };
                 let list_focused = self.input.is_empty();
+                let (rule_badge, rule_col, rule_detail) = if self.setup_swarm_rule {
+                    (
+                        "●",
+                        C_GREEN,
+                        "[ON]  Opt-in: write concise seamlock_run rule to CLAUDE.md / AGENTS.md / Cursor",
+                    )
+                } else {
+                    (
+                        "○",
+                        C_MUTE,
+                        "[OFF] Optional: press Enter or ←/→ to add auto-swarm rule on setup",
+                    )
+                };
                 render_row(
                     &mut out,
                     list_focused && self.selected == 0,
+                    rule_badge,
+                    rule_col,
+                    "Auto-swarm rule",
+                    rule_detail,
+                )?;
+                let sep_w = width.saturating_sub(4).min(76);
+                queue!(
+                    out,
+                    SetForegroundColor(C_BORDER),
+                    crossterm::style::Print(format!("  {}\r\n", "─".repeat(sep_w))),
+                    ResetColor,
+                )?;
+                render_row(
+                    &mut out,
+                    list_focused && self.selected == 1,
                     "★",
                     C_COBALT,
                     "All detected",
@@ -2979,7 +3024,7 @@ impl App {
                     };
                     render_row(
                         &mut out,
-                        list_focused && self.selected == idx + 1,
+                        list_focused && self.selected == idx + 2,
                         badge,
                         col,
                         ed.name,

@@ -47,6 +47,9 @@ pub struct SetupOptions {
     pub model: Option<String>,
     pub project_local: bool,
     pub install_hooks: bool,
+    /// Opt-in: write a concise auto-swarm instruction into CLAUDE.md / AGENTS.md /
+    /// Cursor rules so agents automatically use `seamlock_run` for parallel tasks.
+    pub install_swarm_rule: bool,
     pub seamlock_exe: PathBuf,
 }
 
@@ -92,10 +95,12 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {
                 &exe,
             )?);
         }
-        actions.push(upsert_agent_rule(
-            &home.join(".config").join("opencode").join("AGENTS.md"),
-            "OpenCode",
-        )?);
+        if opts.install_swarm_rule {
+            actions.push(upsert_agent_rule(
+                &home.join(".config").join("opencode").join("AGENTS.md"),
+                "OpenCode",
+            )?);
+        }
     }
 
     if want_claude && (opts.client == ClientTarget::Claude || has_bin("claude")) {
@@ -108,10 +113,12 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {
             };
             actions.push(write_claude_ambient_hooks(&settings_path, &exe)?);
         }
-        actions.push(upsert_agent_rule(
-            &home.join(".claude").join("CLAUDE.md"),
-            "Claude Code",
-        )?);
+        if opts.install_swarm_rule {
+            actions.push(upsert_agent_rule(
+                &home.join(".claude").join("CLAUDE.md"),
+                "Claude Code",
+            )?);
+        }
     }
 
     let codex_dir = home.join(".codex");
@@ -122,7 +129,9 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {
             opts.model.as_deref(),
             opts.project_local,
         )?);
-        actions.push(upsert_agent_rule(&codex_dir.join("AGENTS.md"), "Codex")?);
+        if opts.install_swarm_rule {
+            actions.push(upsert_agent_rule(&codex_dir.join("AGENTS.md"), "Codex")?);
+        }
     }
 
     let cursor_dir = home.join(".cursor");
@@ -131,7 +140,9 @@ pub fn run_setup(opts: &SetupOptions) -> Result<Vec<String>> {
         if opts.install_hooks {
             actions.push(write_cursor_ambient_hooks(&cursor_dir.join("hooks.json"), &exe)?);
         }
-        actions.push(write_cursor_rule(&cursor_dir.join("rules").join("seamlock.mdc"))?);
+        if opts.install_swarm_rule {
+            actions.push(write_cursor_rule(&cursor_dir.join("rules").join("seamlock.mdc"))?);
+        }
     }
 
     let windsurf_dir = home.join(".codeium").join("windsurf");

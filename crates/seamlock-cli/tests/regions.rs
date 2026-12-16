@@ -1083,3 +1083,49 @@ fn peer_hunk_survival_gate_blocks_keep_ours_and_dropped_peer_symbols() {
     fs::write(yielder_wt.join("m.py"), &combined).unwrap();
     assert_eq!(stop(&shared, "yielder"), None);
 }
+
+/// Lean: a check that fails exactly as on the base commit because the tests it
+/// runs do not exist (the agent wrote its tests under another name) is not a
+/// teammate's unfinished feature: the agent gets a turn, and once its check
+/// finds its tests it finishes.
+#[test]
+fn lean_check_that_finds_none_of_its_tests_gets_a_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("m.py"), BASE).unwrap();
+    fs::write(
+        root.join("check.sh"),
+        "[ -f test_rsvp.py ] && exit 0\necho 'ImportError: Failed to import test module: test_rsvp'\necho 'ERROR tests::test_rsvp - not found'\nexit 1\n",
+    )
+    .unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(
+        repo.clone(),
+        base.clone(),
+        Mode::Enforce,
+        None,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    st.lean = true;
+    let wt = tmp.path().join("wt").join("a");
+    repo.worktree_add(&wt, "b/a", &base).unwrap();
+    st.add_agent("a", wt.clone(), "b/a".into(), "task");
+    st.agents.get_mut("a").unwrap().check = Some("sh check.sh".into());
+    let shared: Shared = Arc::new(Mutex::new(st));
+    // The agent's tests went into test_guests.py, not the test_rsvp.py its check runs.
+    fs::write(wt.join("test_guests.py"), "def test_ok():\n    pass\n").unwrap();
+    edit(&shared, "a", &wt, &BASE.replace("return 1", "return 10"));
+    let reason = stop(&shared, "a").expect("a check that runs none of the agent's tests holds it");
+    assert!(
+        reason.contains("fails exactly as it did before you started"),
+        "{reason}"
+    );
+    fs::rename(wt.join("test_guests.py"), wt.join("test_rsvp.py")).unwrap();
+    assert_eq!(stop(&shared, "a"), None);
+}

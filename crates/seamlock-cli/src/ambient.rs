@@ -646,6 +646,12 @@ pub fn status_daemon(repo_path: &Path) -> Result<Value> {
 /// Discovers the repo's ambient daemon from `input.cwd` / `file_path` / process
 /// cwd, auto-starts it lazily on first use (unless `SEAMLOCK_AMBIENT_AUTOSTART=0`),
 /// and forwards the hook payload. Always exits `0` on any transport or setup error.
+/// True when `worktree_root` belongs to a Seamlock Teams team (`seamlock teams
+/// init`/`join` or a team swarm worktree wrote `.seamlock/team/team.json`).
+pub(crate) fn coordinated_by_a_team(worktree_root: &Path) -> bool {
+    worktree_root.join(".seamlock").join("team").join("team.json").is_file()
+}
+
 pub fn auto_hook_client(event: &str, explicit_agent: Option<&str>) -> i32 {
     let mut raw = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw);
@@ -669,6 +675,11 @@ pub fn auto_hook_client(event: &str, explicit_agent: Option<&str>) -> i32 {
     let Some((repo_key, worktree_root, _)) = repo_identity(&cwd) else {
         return 0;
     };
+    // A Seamlock Teams checkout is coordinated by its team's coordinator; a
+    // second, local coordination would send the same agent conflicting notices.
+    if coordinated_by_a_team(&worktree_root) {
+        return 0;
+    }
 
     let info = match read_live_daemon(&repo_key) {
         Some(i) => i,
@@ -938,5 +949,20 @@ mod tests {
         let forced = unpair_worktree(dir.path(), "dirty-slot", true, false).expect("force unpair");
         assert!(forced.contains("dirty-slot"), "{forced}");
         assert!(!wt_dirty.exists());
+    }
+}
+
+#[cfg(test)]
+mod team_checkout_tests {
+    use super::coordinated_by_a_team;
+
+    #[test]
+    fn ambient_mode_stays_out_of_a_teams_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!coordinated_by_a_team(dir.path()));
+        std::fs::create_dir_all(dir.path().join(".seamlock/team")).unwrap();
+        assert!(!coordinated_by_a_team(dir.path()), "a bare folder is not a team");
+        std::fs::write(dir.path().join(".seamlock/team/team.json"), "{}").unwrap();
+        assert!(coordinated_by_a_team(dir.path()));
     }
 }

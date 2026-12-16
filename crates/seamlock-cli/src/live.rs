@@ -411,6 +411,8 @@ pub struct State {
     /// Tests each acceptance check already fails on the base commit (lean): failures an agent did not cause, so the
     /// gate does not send it back for them. Keyed by the check command; None when the output names no tests.
     base_failures: HashMap<String, Option<BTreeSet<String>>>,
+    /// The check's output on the base commit, normalised (`check_fingerprint`).
+    base_outputs: HashMap<String, String>,
     /// Ambient interactive mode: dynamically register unknown agent sessions
     /// from hook payloads (`cwd` / `file_path`) so standalone terminals & IDE
     /// agents coordinate without `seamlock run`.
@@ -472,6 +474,7 @@ impl State {
             max_wait,
             silent_waits: false,
             base_failures: HashMap::new(),
+            base_outputs: HashMap::new(),
             peer_merge: false,
             contracts: true,
             regions: false,
@@ -2562,12 +2565,19 @@ fn base_failures<'a>(
     }
     let (repo, base) = (st.repo.clone(), st.base.clone());
     drop(st);
+    let mut base_out = None;
     let v = match crate::together::test_at(&repo, &base, cmd) {
         Ok((true, _)) => Some(BTreeSet::new()),
-        Ok((false, out)) => Some(crate::together::failing_tests(&out)).filter(|f| !f.is_empty()),
+        Ok((false, out)) => {
+            base_out = Some(check_fingerprint(&out));
+            Some(crate::together::failing_tests(&out)).filter(|f| !f.is_empty())
+        }
         Err(_) => None,
     };
     let mut st = shared.lock().expect("state");
+    if let Some(o) = base_out {
+        st.base_outputs.insert(cmd.to_owned(), o);
+    }
     st.log(
         "base_check",
         json!({ "check": cmd, "failing": v.as_ref().map(BTreeSet::len) }),
@@ -2609,6 +2619,11 @@ fn check_gate<'a>(
     }
     let failing = crate::together::failing_tests(&text);
     let failures = failing.len().max(1);
+    // The check fails exactly as it did on the base commit because the tests it
+    // runs do not exist (the agent wrote its tests under other names, or none):
+    // that is not a teammate's unfinished feature, so the exemption below does
+    // not apply and the agent gets a turn to make its check test its work.
+    let mut unchanged = false;
     // Lean: send an agent back only for failures it caused. Tests its check already failed on the base commit (a
     // feature a teammate is building, work not done yet anywhere) are no reason for a turn: the agent cannot fix
     // them now, and the repair pass after integration reruns every check with everyone's code. A timeout, or output
@@ -2616,8 +2631,10 @@ fn check_gate<'a>(
     if st.lean && st.mode == Mode::Enforce && !timed_out && !failing.is_empty() {
         let (s2, base) = base_failures(shared, st, &cmd);
         st = s2;
+        unchanged = check_found_no_tests(&text) && st.base_outputs.get(&cmd) == Some(&check_fingerprint(&text));
         if let Some(base) = base
             && failing.is_subset(&base)
+            && !unchanged
         {
             if let Some(a) = st.agents.get_mut(agent) {
                 a.check_baseline = Some((false, failing));
@@ -2658,7 +2675,13 @@ fn check_gate<'a>(
         "check",
         json!({ "agent": agent, "passed": false, "timed_out": timed_out, "failures": failures, "decision": "block" }),
     );
-    let mut reason = if timed_out {
+    let mut reason = if unchanged {
+        format!(
+            "[seamlock] Your ticket's acceptance check (`{cmd}`) fails exactly as it did before you started, so it \
+             does not test your work yet. Make sure the tests it runs exist under the names it expects (create \
+             or rename them) and pass, then finish. Failing ({failures}):\n"
+        )
+    } else if timed_out {
         format!(
             "[seamlock] Your ticket's acceptance check (`{cmd}`) TIMED OUT after {}s — your implementation likely has an infinite loop or runaway recursion:\n",
             crate::shell::check_timeout().as_secs()
@@ -2678,6 +2701,89 @@ fn check_gate<'a>(
         assertion_excerpt(&text, 35)
     ));
     (st, Some(reason))
+}
+
+/// A check's output with what differs between runs of the same result removed
+/// (paths, durations, counts of milliseconds), to tell "fails the same way as
+/// on the base commit" from "fails differently".
+pub(crate) fn check_fingerprint(out: &str) -> String {
+    let mut lines = Vec::new();
+    for line in out.lines() {
+        let mut words = Vec::new();
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let mut i = 0;
+        while i < toks.len() {
+            let t = toks[i];
+            let digits = t.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            let is_num = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '.');
+            let unit = |u: &str| {
+                matches!(
+                    u.trim_matches(|c: char| !c.is_ascii_alphabetic()),
+                    "s" | "ms" | "sec" | "seconds"
+                )
+            };
+            if t.contains('/') {
+                words.push("<path>");
+            } else if is_num && t.trim_start_matches(|c: char| !c.is_ascii_digit()).ends_with("ms")
+                || is_num
+                    && t.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()).ends_with('s')
+                    && t.chars().any(|c| c == '.')
+            {
+                words.push("<t>");
+            } else if (is_num && toks.get(i + 1).is_some_and(|u| unit(u))) || t == "duration_ms" {
+                words.push("<t>");
+                i += 1;
+            } else {
+                words.push(t);
+            }
+            i += 1;
+        }
+        if !words.is_empty() {
+            lines.push(words.join(" "));
+        }
+    }
+    lines.join("\n")
+}
+
+/// The check's output says the tests it was asked to run do not exist (a test
+/// module or file not found, nothing collected), as opposed to tests that ran
+/// and failed.
+pub(crate) fn check_found_no_tests(out: &str) -> bool {
+    let o = out.to_ascii_lowercase();
+    [
+        "failed to import test module",
+        "unittest.loader._failedtest",
+        "could not find '",
+        "cannot find module",
+        "err_module_not_found",
+        "file or directory not found",
+        "no tests ran",
+        "collected 0 items",
+        "no test files",
+        "no test target named",
+        "0 tests, 0 assertions",
+    ]
+    .iter()
+    .any(|p| o.contains(p))
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::check_fingerprint;
+
+    #[test]
+    fn same_failure_in_another_checkout_has_the_same_fingerprint() {
+        let base = "ERROR: test_rsvp (unittest.loader._FailedTest.test_rsvp)\n  File \"/tmp/base-x1/tests/x.py\", line 3\nModuleNotFoundError: No module named 'tests.test_rsvp'\nRan 1 test in 0.000s\n# duration_ms 41.2\n";
+        let mine = "ERROR: test_rsvp (unittest.loader._FailedTest.test_rsvp)\n  File \"/Users/a/wt/rsvp/tests/x.py\", line 3\nModuleNotFoundError: No module named 'tests.test_rsvp'\nRan 1 test in 0.002s\n# duration_ms 39.9\n";
+        assert_eq!(check_fingerprint(base), check_fingerprint(mine));
+    }
+
+    #[test]
+    fn a_different_failure_has_a_different_fingerprint() {
+        let base = "ModuleNotFoundError: No module named 'tests.test_summary'\nRan 1 test in 0.000s\n";
+        let mine = "ModuleNotFoundError: No module named 'server.guests'\nRan 1 test in 0.000s\n";
+        assert_ne!(check_fingerprint(base), check_fingerprint(mine));
+    }
 }
 
 struct PeerSpec {

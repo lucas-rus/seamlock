@@ -2,6 +2,12 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.42] - 2026-12-16
+
+### Changed
+- **Strictly opt-in auto-swarm rule during setup (`--swarm-rule` + interactive TUI prompt):** `seamlock setup` now registers MCP and hooks only by default, leaving `CLAUDE.md`, `AGENTS.md`, and `.cursor/rules/seamlock.mdc` untouched unless you explicitly pass `--swarm-rule` on the CLI or confirm the interactive TUI setup prompt ("Do you want to tell your agent to automatically use Seamlock when running parallel agents?").
+- **Updated README benchmark graphic (`docs/assets/benchmarks.png`):** refreshed with the full `v0.4.41` multi-model study results across DeepSeek V4.1 Flash (`n = 3`), `opencode-go/hy4`, and `SubQ Savant 1.4 (Max)`.
+
 ## [0.4.41] - 2026-12-16
 
 ### Added

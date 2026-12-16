@@ -330,15 +330,17 @@ fn ensure_revision_unlocked(shared: &Shared, rev: &str) {
     }
 }
 
-fn refresh_unlocked(shared: &Shared, agent: &str, force_publish: bool) -> Result<()> {
-    let inputs = {
+fn refresh_unlocked(shared: &Shared, agent: &str, force_publish: bool) -> Result<bool> {
+    let (inputs, prev_snap) = {
         let st = shared.lock().expect("state");
-        st.collect_refresh_inputs(agent)?
+        let prev = st.agents.get(agent).and_then(|a| a.snapshot.clone());
+        (st.collect_refresh_inputs(agent)?, prev)
     };
     let computed = compute_refresh(inputs)?;
     let mut st = shared.lock().expect("state");
     st.apply_computed_refresh(agent, force_publish, computed);
-    Ok(())
+    let new_snap = st.agents.get(agent).and_then(|a| a.snapshot.clone());
+    Ok(new_snap != prev_snap)
 }
 
 pub struct State {
@@ -2329,10 +2331,10 @@ fn post_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                     let mut st = shared.lock().expect("state");
                     st.log("error", json!({ "agent": agent, "error": e.to_string() }));
                 }
-                Ok(()) if run_regions => {
+                Ok(true) if run_regions => {
                     crate::regions::after_edit_unlocked(shared, agent);
                 }
-                Ok(()) => {}
+                Ok(_) => {}
             }
         }
         _ => {}

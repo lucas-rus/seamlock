@@ -855,16 +855,16 @@ impl OpencodeJob {
     }
 }
 
-/// Partition tasks into `(wave1, wave2)` when one or more downstream consumer
-/// or composite tasks depend on upstream producer tasks in the same run.
+/// Partition tasks into `(wave1, wave2)` where each Wave-2 entry carries the
+/// exact Wave-1 dependency names `(task, deps)` it references.
 ///
 /// Works generally across both layered full-stack apps (e.g., frontend
 /// workflows consuming backend CRUD/schema/metrics tickets) and parser/library
 /// suites (e.g., composite features like links/images consuming reference
-/// definitions and emphasis/escape utilities). Wave 2 branches directly from
-/// Wave 1's integrated head so downstream agents see finalized types, APIs,
-/// and helper functions on Step 1 instead of duplicating them and colliding.
-fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
+/// definitions and emphasis/escape utilities). Each Wave-2 agent launches the
+/// moment its specific `deps` finish — overlapping with unrelated Wave-1
+/// stragglers instead of blocking on a global Wave-1 barrier.
+fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<(Task, Vec<String>)>) {
     if tasks.len() < 4 {
         return (tasks.to_vec(), Vec::new());
     }
@@ -932,7 +932,7 @@ fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
 
     // Detect explicit producer-to-consumer handoff declarations in prompts
     // (e.g., "...so that <consumer> can use them" or "...used by <consumer>").
-    let mut explicit_consumer = vec![false; n];
+    let mut explicit_producers: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (p, lp) in lower_prompts.iter().enumerate() {
         for marker in ["so that ", "used by ", "consumed by "] {
             if let Some(pos) = lp.find(marker) {
@@ -947,8 +947,8 @@ fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
                         .split(|ch: char| !ch.is_ascii_alphanumeric())
                         .filter(|w| w.len() >= 4)
                         .any(|w| window.contains(w));
-                    if matches_name {
-                        explicit_consumer[c] = true;
+                    if matches_name && !explicit_producers[c].contains(&p) {
+                        explicit_producers[c].push(p);
                     }
                 }
             }
@@ -956,9 +956,9 @@ fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
     }
 
     let max_wave2 = (n / 3).max(1);
-    let has_explicit = explicit_consumer.iter().any(|&v| v);
-    let mut wave1 = Vec::new();
-    let mut wave2 = Vec::new();
+    let has_explicit = explicit_producers.iter().any(|v| !v.is_empty());
+    let mut wave1_indices = Vec::new();
+    let mut wave2_indices = Vec::new();
     for (i, t) in tasks.iter().enumerate() {
         let lower_name = t.name.to_ascii_lowercase();
         let has_consumer_hint = CONSUMER_HINTS
@@ -967,18 +967,33 @@ fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
         let out_refs = (0..n).filter(|&j| refs[i][j]).count();
         let in_refs = (0..n).filter(|&j| refs[j][i]).count();
         let crit_a = has_consumer_hint && out_refs >= 3;
-        let crit_b = (explicit_consumer[i] && in_refs == 0)
+        let crit_b = (!explicit_producers[i].is_empty() && in_refs == 0)
             || (out_refs >= 2 && in_refs == 0 && lower_prompts[i].contains("reference"));
         let crit_c = has_explicit && in_refs == 0 && out_refs >= 1 && lower_prompts[i].contains("reference");
-        if (crit_a || crit_b || crit_c) && wave2.len() < max_wave2 {
-            wave2.push(t.clone());
+        if (crit_a || crit_b || crit_c) && wave2_indices.len() < max_wave2 {
+            wave2_indices.push(i);
         } else {
-            wave1.push(t.clone());
+            wave1_indices.push(i);
         }
     }
-    if wave1.len() < 2 {
+    if wave1_indices.len() < 2 {
         return (tasks.to_vec(), Vec::new());
     }
+    let wave1: Vec<Task> = wave1_indices.iter().map(|&i| tasks[i].clone()).collect();
+    let wave2: Vec<(Task, Vec<String>)> = wave2_indices
+        .iter()
+        .map(|&i| {
+            let mut deps: Vec<String> = wave1_indices
+                .iter()
+                .filter(|&&j| refs[i][j] || explicit_producers[i].contains(&j))
+                .map(|&j| tasks[j].name.clone())
+                .collect();
+            if deps.is_empty() {
+                deps = wave1.iter().map(|t| t.name.clone()).collect();
+            }
+            (tasks[i].clone(), deps)
+        })
+        .collect();
     (wave1, wave2)
 }
 
@@ -1153,17 +1168,30 @@ enum SessionArg<'a> {
 }
 
 fn wait_all(running: Vec<Running>, results: &mut BTreeMap<String, AgentResult>, shared: &Shared) -> Result<()> {
-    // Poll all agents so each one's time is its own, not the time until the
-    // agents before it in the list have finished.
+    wait_all_with_hook(running, results, shared, &mut |_, _, _| Ok(Vec::new()))
+}
+
+/// Like [`wait_all`], invoking `on_agent_done(name, had_error, finished_set)`
+/// whenever an agent finishes so dependent Wave-2 agents can launch the moment
+/// their specific upstream producers finish (without waiting for unrelated
+/// Wave-1 stragglers).
+type OnAgentDone<'a> = &'a mut dyn FnMut(&str, bool, &std::collections::BTreeSet<String>) -> Result<Vec<Running>>;
+
+fn wait_all_with_hook(
+    running: Vec<Running>,
+    results: &mut BTreeMap<String, AgentResult>,
+    shared: &Shared,
+    on_agent_done: OnAgentDone<'_>,
+) -> Result<()> {
     let mut pending = running;
     let mut done: Vec<(Running, f64)> = Vec::new();
+    let mut finished_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     while !pending.is_empty() {
         let mut still = Vec::new();
+        let mut newly_finished: Vec<(String, bool)> = Vec::new();
         for mut r in pending {
             if r.proc.finished()? {
                 let secs = r.started.elapsed().as_secs_f64();
-                // Report the exit at once, so a crashed or failed agent is
-                // visible while the others are still working.
                 let v: Value = std::fs::read_to_string(&r.out)
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
@@ -1177,8 +1205,6 @@ fn wait_all(running: Vec<Running>, results: &mut BTreeMap<String, AgentResult>, 
                     .take(200)
                     .collect();
                 if let Ok(mut st) = shared.lock() {
-                    // A process that ended without passing the gate will not
-                    // change its work again: nobody should wait for it.
                     if let Some(a) = st.agents.get_mut(&r.name)
                         && a.status == Status::Running
                     {
@@ -1190,10 +1216,16 @@ fn wait_all(running: Vec<Running>, results: &mut BTreeMap<String, AgentResult>, 
                                 "stop_reason": v.get("stop_reason") }),
                     );
                 }
+                finished_set.insert(r.name.clone());
+                newly_finished.push((r.name.clone(), error));
                 done.push((r, secs));
             } else {
                 still.push(r);
             }
+        }
+        for (name, err) in newly_finished {
+            let spawned = on_agent_done(&name, err, &finished_set)?;
+            still.extend(spawned);
         }
         pending = still;
         if !pending.is_empty() {
@@ -1442,20 +1474,29 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     let has_real_test_cmd = !cfg.test_cmd.trim().is_empty() && cfg.test_cmd.trim() != "true";
     let fallback_check = (!cfg.no_fallback_check && cfg.mode == Mode::Enforce && cfg.contracts && has_real_test_cmd)
         .then(|| cfg.test_cmd.clone());
-    let (wave1_tasks, wave2_tasks) = if cfg.mode == Mode::Enforce && cfg.contracts {
+    let (wave1_tasks, mut pending_wave2) = if cfg.mode == Mode::Enforce && cfg.contracts {
         partition_consumer_waves(&cfg.tasks)
     } else {
         (cfg.tasks.clone(), Vec::new())
     };
-    if !wave2_tasks.is_empty() {
+    if !pending_wave2.is_empty() {
         let w1: Vec<&str> = wave1_tasks.iter().map(|t| t.name.as_str()).collect();
-        let w2: Vec<&str> = wave2_tasks.iter().map(|t| t.name.as_str()).collect();
+        let w2: Vec<String> = pending_wave2
+            .iter()
+            .map(|(t, deps)| format!("{}(after:{})", t.name, deps.join("+")))
+            .collect();
         eprintln!(
-            "  2-wave consumer DAG: wave 1 = [{}], wave 2 = [{}]",
+            "  per-dependency 2-wave DAG: wave 1 = [{}], wave 2 = [{}]",
             w1.join(", "),
             w2.join(", ")
         );
-        state.log("wave_plan", json!({ "wave1": w1, "wave2": w2 }));
+        state.log(
+            "wave_plan",
+            json!({
+                "wave1": w1,
+                "wave2": pending_wave2.iter().map(|(t, deps)| json!({ "task": t.name, "deps": deps })).collect::<Vec<_>>()
+            }),
+        );
     }
     let mut worktrees = BTreeMap::new();
     for t in &wave1_tasks {
@@ -1627,7 +1668,124 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         }
     }
     let mut results: BTreeMap<String, AgentResult> = BTreeMap::new();
-    wait_all(running, &mut results, &shared)?;
+    let allow_union = cfg.regions || (cfg.mode == Mode::Enforce && cfg.contracts);
+    wait_all_with_hook(
+        running,
+        &mut results,
+        &shared,
+        &mut |finished_name, _had_err, finished_set| {
+            if let Some(wt) = worktrees.get(finished_name) {
+                let _ = Repo::commit_if_dirty(wt, &format!("agent {finished_name}: final work"));
+            }
+            if pending_wave2.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut ready = Vec::new();
+            let mut still_waiting = Vec::new();
+            for (t, deps) in std::mem::take(&mut pending_wave2) {
+                if deps.iter().all(|d| finished_set.contains(d)) {
+                    ready.push((t, deps));
+                } else {
+                    still_waiting.push((t, deps));
+                }
+            }
+            pending_wave2 = still_waiting;
+            let mut spawned = Vec::new();
+            for (t, deps) in ready {
+                let branch = format!("seamlock/{run_id}/{}", t.name);
+                let wt = run_dir.join("wt").join(&t.name);
+                repo.worktree_add(&wt, &branch, &base)?;
+                let _ = crate::scratch::link_deps(&repo, &wt);
+                // Merge each finished upstream dependency into this Wave-2 worktree
+                // so the agent sees finalized upstream types/APIs/helpers on Step 1.
+                let mut merged_deps: Vec<(String, String)> = Vec::new();
+                for dep in &deps {
+                    let Ok(dep_head) = repo.rev_parse(&format!("seamlock/{run_id}/{dep}")) else {
+                        continue;
+                    };
+                    let msg = format!("seamlock: seed wave-2 {} with finished upstream {dep}", t.name);
+                    let mut m = Repo::merge_into(&wt, &dep_head, &msg)?;
+                    if !m.clean && allow_union {
+                        let files = m.conflicted_files.clone();
+                        m = Repo::merge_into_union(&wt, &dep_head, &msg, &files, false, &crate::regions::verify_union)?;
+                    }
+                    if m.clean {
+                        merged_deps.push((dep.clone(), dep_head));
+                    }
+                }
+                let start_head = Repo::open(&wt)
+                    .and_then(|r| r.rev_parse("HEAD"))
+                    .unwrap_or_else(|_| base.clone());
+                {
+                    let mut st = shared.lock().expect("state");
+                    st.add_agent(&t.name, wt.clone(), branch, &t.prompt);
+                    if let Some(a) = st.agents.get_mut(&t.name) {
+                        a.base = start_head.clone();
+                        a.check = t.check.clone().or_else(|| fallback_check.clone());
+                        for (pn, ph) in &merged_deps {
+                            a.merged_producers.insert(pn.clone());
+                            a.merged_revs.insert(pn.clone(), ph.clone());
+                        }
+                    }
+                }
+                worktrees.insert(t.name.clone(), wt);
+                let settings = agents_dir.join(format!("{}.settings.json", t.name));
+                std::fs::write(
+                    &settings,
+                    serde_json::to_string_pretty(&settings_json(
+                        cfg,
+                        &addr,
+                        &t.name,
+                        t.check.is_some() || fallback_check.is_some(),
+                    ))?,
+                )?;
+                let sid = uuid_v4();
+                let dep_list: Vec<&str> = merged_deps.iter().map(|(n, _)| n.as_str()).collect();
+                let w2_prefix = if cfg.mode == Mode::Enforce && cfg.contracts && !cfg.no_briefing {
+                    build_shared_prefix(&repo, &start_head, std::slice::from_ref(&t))
+                } else {
+                    String::new()
+                };
+                let upstream_note = if dep_list.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "Upstream teammates [{}] have already finished and been merged into this worktree.\n\n",
+                        dep_list.join(", ")
+                    )
+                };
+                let initial_prompt = if !w2_prefix.is_empty() {
+                    format!(
+                        "{w2_prefix}\n\n---\n\n{upstream_note}Your ticket (`{}`):\n\n{}",
+                        t.name, t.prompt
+                    )
+                } else {
+                    format!("{upstream_note}{}", t.prompt)
+                };
+                spawned.push(spawn_agent(
+                    cfg,
+                    AgentCtx {
+                        name: &t.name,
+                        worktree: &worktrees[&t.name],
+                        settings: &settings,
+                        shared: &shared,
+                        addr: &addr,
+                    },
+                    &initial_prompt,
+                    SessionArg::New(&sid),
+                    &agents_dir,
+                    0,
+                )?);
+                settings_paths.insert(t.name.clone(), settings);
+                eprintln!(
+                    "  started wave-2 agent {} early (after [{}], session {sid})",
+                    t.name,
+                    dep_list.join(", ")
+                );
+            }
+            Ok(spawned)
+        },
+    )?;
     eprintln!("  all agents finished their first turn");
 
     // Coherence pass: resume agents that became stale after they finished.
@@ -1721,111 +1879,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
     let iwt = run_dir.join("wt").join("_integration");
     repo.worktree_add(&iwt, &format!("seamlock/{run_id}/integration"), &base)?;
     let _ = crate::scratch::link_deps(&repo, &iwt);
-    let allow_union = cfg.regions || (cfg.mode == Mode::Enforce && cfg.contracts);
     let mut prefix_commits = integrate_branches(&repo, &run_id, &iwt, &mut integration, allow_union)?;
-
-    // Wave 2 (downstream consumer tickets): branch directly from Wave 1's
-    // integrated head so consumers see every finalized Wave-1 type, API, and
-    // schema on Step 1 with zero duplicate symbols and zero handoff churn.
-    if !wave2_tasks.is_empty() {
-        let wave1_clean = integration.conflicts.is_empty();
-        let wave1_head = if wave1_clean {
-            Repo::open(&iwt)?.rev_parse("HEAD")?
-        } else {
-            base.clone()
-        };
-        let wave1_revs: Vec<(String, String)> = if wave1_clean {
-            wave1_tasks
-                .iter()
-                .filter_map(|t| {
-                    repo.rev_parse(&format!("seamlock/{run_id}/{}", t.name))
-                        .ok()
-                        .map(|h| (t.name.clone(), h))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let wave2_prefix = if cfg.mode == Mode::Enforce && cfg.contracts && !cfg.no_briefing {
-            build_shared_prefix(&repo, &wave1_head, &wave2_tasks)
-        } else {
-            String::new()
-        };
-        let mut wave2_running = Vec::new();
-        for t in &wave2_tasks {
-            let branch = format!("seamlock/{run_id}/{}", t.name);
-            let wt = run_dir.join("wt").join(&t.name);
-            repo.worktree_add(&wt, &branch, &wave1_head)?;
-            let _ = crate::scratch::link_deps(&repo, &wt);
-            {
-                let mut st = shared.lock().expect("state");
-                st.add_agent(&t.name, wt.clone(), branch, &t.prompt);
-                if let Some(a) = st.agents.get_mut(&t.name) {
-                    a.base = wave1_head.clone();
-                    a.check = t.check.clone().or_else(|| fallback_check.clone());
-                    for (pn, ph) in &wave1_revs {
-                        a.merged_producers.insert(pn.clone());
-                        a.merged_revs.insert(pn.clone(), ph.clone());
-                    }
-                }
-            }
-            worktrees.insert(t.name.clone(), wt);
-            let settings = agents_dir.join(format!("{}.settings.json", t.name));
-            std::fs::write(
-                &settings,
-                serde_json::to_string_pretty(&settings_json(
-                    cfg,
-                    &addr,
-                    &t.name,
-                    t.check.is_some() || fallback_check.is_some(),
-                ))?,
-            )?;
-            let sid = uuid_v4();
-            let initial_prompt = if !wave2_prefix.is_empty() {
-                format!(
-                    "{wave2_prefix}\n\n---\n\nAll upstream teammates' work is already merged in this worktree.\n\nYour ticket (`{}`):\n\n{}",
-                    t.name, t.prompt
-                )
-            } else {
-                format!(
-                    "All upstream teammates' work is already merged in this worktree.\n\n{}",
-                    t.prompt
-                )
-            };
-            wave2_running.push(spawn_agent(
-                cfg,
-                AgentCtx {
-                    name: &t.name,
-                    worktree: &worktrees[&t.name],
-                    settings: &settings,
-                    shared: &shared,
-                    addr: &addr,
-                },
-                &initial_prompt,
-                SessionArg::New(&sid),
-                &agents_dir,
-                0,
-            )?);
-            settings_paths.insert(t.name.clone(), settings);
-            eprintln!("  started wave-2 agent {} (session {sid})", t.name);
-        }
-        wait_all(wave2_running, &mut results, &shared)?;
-        for t in &wave2_tasks {
-            if let Some(wt) = worktrees.get(&t.name) {
-                Repo::commit_if_dirty(wt, &format!("agent {}: final work", t.name))?;
-            }
-        }
-        let mut wave2_int = Integration {
-            order: wave2_tasks.iter().map(|t| t.name.clone()).collect(),
-            ..Default::default()
-        };
-        let w2_commits = integrate_branches(&repo, &run_id, &iwt, &mut wave2_int, allow_union)?;
-        integration.order.extend(wave2_int.order);
-        integration.conflicts.extend(wave2_int.conflicts);
-        integration.unions.extend(wave2_int.unions);
-        integration.adopted.extend(wave2_int.adopted);
-        prefix_commits.extend(w2_commits);
-    }
 
     // Post-integration acceptance verification pass (enforce mode): once all
     // parallel features are merged together, cross-ticket dependencies are
@@ -2448,7 +2502,9 @@ mod provider_stop_tests {
         let (w1, w2) = partition_consumer_waves(&fullstack);
         assert_eq!(w1.len(), 5);
         assert_eq!(w2.len(), 1);
-        assert_eq!(w2[0].name, "frontend-workflows");
+        assert_eq!(w2[0].0.name, "frontend-workflows");
+        assert!(w2[0].1.contains(&"users-and-teams".to_owned()));
+        assert!(w2[0].1.contains(&"issues-crud".to_owned()));
 
         let parser_suite = vec![
             mk("headings", "Implement ATX and setext headings."),
@@ -2467,9 +2523,13 @@ mod provider_stop_tests {
             mk("code-spans", "Implement inline code spans."),
         ];
         let (pw1, pw2) = partition_consumer_waves(&parser_suite);
-        let pw2_names: Vec<&str> = pw2.iter().map(|t| t.name.as_str()).collect();
+        let pw2_names: Vec<&str> = pw2.iter().map(|(t, _)| t.name.as_str()).collect();
         assert_eq!(pw1.len(), 6);
         assert_eq!(pw2_names, vec!["links", "images-autolinks"]);
+        assert!(pw2[0].1.contains(&"link-refs".to_owned()));
+        assert!(pw2[0].1.contains(&"emphasis".to_owned()));
+        assert!(!pw2[0].1.contains(&"lists".to_owned()));
+        assert_eq!(pw2[1].1, vec!["link-refs"]);
 
         let disjoint = vec![
             mk("billing", "Add Stripe checkout endpoint."),

@@ -1266,6 +1266,7 @@ enum View {
     Pair,
     Pairs,
     Editors,
+    SetupPrompt,
     Watch,
     Help,
 }
@@ -1373,7 +1374,7 @@ struct App {
     repos: Vec<RepoEntry>,
     pair: PairBuilder,
     paired: Vec<ambient::PairWorktreeInfo>,
-    setup_swarm_rule: bool,
+    pending_setup: Option<(setup::ClientTarget, View)>,
     last_poll: Instant,
     watch_dir: Option<PathBuf>,
     watch_follower: Option<crate::watch::Follower>,
@@ -1413,7 +1414,7 @@ impl App {
             repos: Vec::new(),
             pair,
             paired: Vec::new(),
-            setup_swarm_rule: false,
+            pending_setup: None,
             last_poll: Instant::now(),
             watch_dir: None,
             watch_follower: None,
@@ -1496,7 +1497,7 @@ impl App {
         let mut ed = self.snap.editors.iter().find(|e| e.target == target).cloned();
         if ed.as_ref().is_some_and(|e| !e.configured) {
             self.push_log(true, format!("Setting up {} first...", ed.as_ref().unwrap().name));
-            self.run_setup_client(target);
+            self.run_setup_client(target, false);
             ed = self.snap.editors.iter().find(|e| e.target == target).cloned();
         }
         // Ensure Seamlock is running for this repo before opening the agent.
@@ -1586,7 +1587,7 @@ impl App {
             (daemon_title, daemon_label),
             (
                 "Setup all detected editors",
-                "Wire MCP + hooks across every detected client (/setup; opt-in swarm rule in /editors)".into(),
+                "Wire MCP + hooks across every detected client (/setup)".into(),
             ),
             (
                 "Choose editor to setup",
@@ -1608,18 +1609,89 @@ impl App {
             View::Launch => self.snap.editors.len() + 2, // +2 for Live Watch & Switch to repo (Home)
             View::Pair => self.snap.editors.len() + 4,   // Launch + 3 settings + editors
             View::Pairs => self.paired.len().max(1),
-            View::Editors => self.snap.editors.len() + 2, // +1 for auto-swarm toggle, +1 for "All detected editors"
+            View::Editors => self.snap.editors.len() + 1, // +1 for "All detected editors"
+            View::SetupPrompt => 2,
             View::Watch | View::Help => 1,
         }
     }
 
-    fn run_setup_client(&mut self, client: setup::ClientTarget) {
+    fn supports_swarm_rule(client: setup::ClientTarget) -> bool {
+        matches!(
+            client,
+            setup::ClientTarget::All
+                | setup::ClientTarget::Claude
+                | setup::ClientTarget::Opencode
+                | setup::ClientTarget::Codex
+                | setup::ClientTarget::Cursor
+        )
+    }
+
+    fn setup_client_label(client: setup::ClientTarget) -> &'static str {
+        match client {
+            setup::ClientTarget::All => "ALL DETECTED EDITORS",
+            setup::ClientTarget::Claude => "CLAUDE CODE",
+            setup::ClientTarget::Opencode => "OPENCODE",
+            setup::ClientTarget::Cursor => "CURSOR",
+            setup::ClientTarget::Antigravity => "ANTIGRAVITY",
+            setup::ClientTarget::Codex => "CODEX",
+            setup::ClientTarget::Windsurf => "WINDSURF",
+            setup::ClientTarget::GeminiCli => "GEMINI CLI",
+            setup::ClientTarget::Vscode => "VS CODE",
+        }
+    }
+
+    fn setup_rule_files_hint(client: setup::ClientTarget) -> &'static str {
+        match client {
+            setup::ClientTarget::All => "CLAUDE.md, AGENTS.md, and .cursor/rules/seamlock.mdc",
+            setup::ClientTarget::Claude => "~/.claude/CLAUDE.md",
+            setup::ClientTarget::Opencode => "~/.config/opencode/AGENTS.md",
+            setup::ClientTarget::Codex => "~/.codex/AGENTS.md",
+            setup::ClientTarget::Cursor => ".cursor/rules/seamlock.mdc",
+            _ => "agent prompt files",
+        }
+    }
+
+    fn begin_setup_client(&mut self, client: setup::ClientTarget) {
+        if Self::supports_swarm_rule(client) {
+            let return_to = match self.view {
+                View::Editors => View::Editors,
+                _ => View::Home,
+            };
+            self.pending_setup = Some((client, return_to));
+            self.view = View::SetupPrompt;
+            self.selected = 0;
+        } else {
+            self.run_setup_client(client, false);
+        }
+    }
+
+    fn complete_setup_prompt(&mut self, install_swarm_rule: bool) {
+        if let Some((client, return_to)) = self.pending_setup.take() {
+            self.view = return_to;
+            self.selected = 0;
+            self.run_setup_client(client, install_swarm_rule);
+        } else {
+            self.view = View::Home;
+            self.selected = 0;
+        }
+    }
+
+    fn cancel_setup_prompt(&mut self) {
+        if let Some((_, return_to)) = self.pending_setup.take() {
+            self.view = return_to;
+        } else {
+            self.view = View::Home;
+        }
+        self.selected = 0;
+    }
+
+    fn run_setup_client(&mut self, client: setup::ClientTarget, install_swarm_rule: bool) {
         match setup::run_setup(&setup::SetupOptions {
             client,
             model: None,
             project_local: false,
             install_hooks: true,
-            install_swarm_rule: self.setup_swarm_rule,
+            install_swarm_rule,
             seamlock_exe: self.exe.clone(),
         }) {
             Ok(actions) => {
@@ -1707,7 +1779,7 @@ impl App {
                     }
                 }
                 5 => self.toggle_daemon(),
-                6 => self.run_setup_client(setup::ClientTarget::All),
+                6 => self.begin_setup_client(setup::ClientTarget::All),
                 7 => {
                     self.view = View::Editors;
                     self.selected = 0;
@@ -1756,18 +1828,13 @@ impl App {
             View::Pairs => self.unpair_selected(false),
             View::Editors => {
                 if self.selected == 0 {
-                    self.setup_swarm_rule = !self.setup_swarm_rule;
-                    let state = if self.setup_swarm_rule {
-                        "ON (will add concise seamlock_run rule to CLAUDE.md / AGENTS.md / Cursor)"
-                    } else {
-                        "OFF (MCP + hooks only; prompt files untouched)"
-                    };
-                    self.push_log(true, format!("Auto-swarm rule: {state}"));
-                } else if self.selected == 1 {
-                    self.run_setup_client(setup::ClientTarget::All);
-                } else if let Some(ed) = self.snap.editors.get(self.selected - 2).cloned() {
-                    self.run_setup_client(ed.target);
+                    self.begin_setup_client(setup::ClientTarget::All);
+                } else if let Some(ed) = self.snap.editors.get(self.selected - 1).cloned() {
+                    self.begin_setup_client(ed.target);
                 }
+            }
+            View::SetupPrompt => {
+                self.complete_setup_prompt(self.selected == 1);
             }
             View::Watch | View::Help => {
                 self.view = View::Home;
@@ -2056,13 +2123,22 @@ impl App {
                 self.selected = 0;
             }
             "setup" => {
-                if let Some(arg) = parts.get(1) {
-                    match arg.parse::<setup::ClientTarget>() {
-                        Ok(target) => self.run_setup_client(target),
-                        Err(e) => self.push_log(false, e.to_string()),
-                    }
+                let explicit_swarm = parts.contains(&"--swarm-rule");
+                let target_arg = parts.iter().skip(1).find(|p| !p.starts_with("--")).copied();
+                let target = match target_arg {
+                    Some(arg) => match arg.parse::<setup::ClientTarget>() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.push_log(false, e.to_string());
+                            return;
+                        }
+                    },
+                    None => setup::ClientTarget::All,
+                };
+                if explicit_swarm {
+                    self.run_setup_client(target, true);
                 } else {
-                    self.run_setup_client(setup::ClientTarget::All);
+                    self.begin_setup_client(target);
                 }
             }
             "up" | "start" => {
@@ -2237,11 +2313,6 @@ impl App {
             KeyCode::Right if self.input.is_empty() && self.view == View::Pair => {
                 self.pair_adjust_or_activate(1);
             }
-            KeyCode::Left | KeyCode::Right
-                if self.input.is_empty() && self.view == View::Editors && self.selected == 0 =>
-            {
-                self.execute_selected();
-            }
             KeyCode::Tab => {
                 if in_slash {
                     let idx = self.slash_selected.min(slash_matches.len() - 1);
@@ -2253,6 +2324,8 @@ impl App {
                 if !self.input.is_empty() {
                     self.input.clear();
                     self.slash_selected = 0;
+                } else if self.view == View::SetupPrompt {
+                    self.cancel_setup_prompt();
                 } else if self.view != View::Home {
                     self.view = View::Home;
                     self.selected = 0;
@@ -2299,6 +2372,14 @@ impl App {
                         }
                         'F' if self.view == View::Pairs => {
                             self.unpair_selected(true);
+                            return;
+                        }
+                        'y' | 'Y' if self.view == View::SetupPrompt => {
+                            self.complete_setup_prompt(true);
+                            return;
+                        }
+                        'n' | 'N' if self.view == View::SetupPrompt => {
+                            self.complete_setup_prompt(false);
                             return;
                         }
                         'r' if self.view == View::Pairs => {
@@ -2932,7 +3013,7 @@ impl App {
                     crossterm::style::Print("  SETUP EDITORS  "),
                     SetAttribute(Attribute::Reset),
                     SetForegroundColor(C_MUTE),
-                    crossterm::style::Print("(↑/↓ select · Enter toggle/install · press Esc to go back)\r\n\r\n"),
+                    crossterm::style::Print("(↑/↓ select · Enter install · press Esc to go back)\r\n\r\n"),
                 )?;
                 let detail_max = width.saturating_sub(27).max(12);
                 let render_row = |out: &mut io::Stdout,
@@ -2978,37 +3059,9 @@ impl App {
                     Ok(())
                 };
                 let list_focused = self.input.is_empty();
-                let (rule_badge, rule_col, rule_detail) = if self.setup_swarm_rule {
-                    (
-                        "●",
-                        C_GREEN,
-                        "[ON]  Opt-in: write concise seamlock_run rule to CLAUDE.md / AGENTS.md / Cursor",
-                    )
-                } else {
-                    (
-                        "○",
-                        C_MUTE,
-                        "[OFF] Optional: press Enter or ←/→ to add auto-swarm rule on setup",
-                    )
-                };
                 render_row(
                     &mut out,
                     list_focused && self.selected == 0,
-                    rule_badge,
-                    rule_col,
-                    "Auto-swarm rule",
-                    rule_detail,
-                )?;
-                let sep_w = width.saturating_sub(4).min(76);
-                queue!(
-                    out,
-                    SetForegroundColor(C_BORDER),
-                    crossterm::style::Print(format!("  {}\r\n", "─".repeat(sep_w))),
-                    ResetColor,
-                )?;
-                render_row(
-                    &mut out,
-                    list_focused && self.selected == 1,
                     "★",
                     C_COBALT,
                     "All detected",
@@ -3024,12 +3077,85 @@ impl App {
                     };
                     render_row(
                         &mut out,
-                        list_focused && self.selected == idx + 2,
+                        list_focused && self.selected == idx + 1,
                         badge,
                         col,
                         ed.name,
                         ed.detail,
                     )?;
+                }
+            }
+            View::SetupPrompt => {
+                let client = self.pending_setup.map(|(c, _)| c).unwrap_or(setup::ClientTarget::All);
+                let label = Self::setup_client_label(client);
+                let hint = Self::setup_rule_files_hint(client);
+                queue!(
+                    out,
+                    SetForegroundColor(C_COBALT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print(format!("  SETUP · {label}  ")),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print("(↑/↓ choose · Enter confirm · y/n · Esc cancel)\r\n\r\n"),
+                    SetForegroundColor(C_TEXT),
+                    SetAttribute(Attribute::Bold),
+                    crossterm::style::Print("  Do you want to tell your agent to automatically use Seamlock\r\n"),
+                    crossterm::style::Print("  when running parallel agents?\r\n"),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(C_MUTE),
+                    crossterm::style::Print(format!("  Optional: writes a short routing rule to {hint}.\r\n\r\n")),
+                )?;
+                let detail_max = width.saturating_sub(33).max(12);
+                let choices: [(&str, Color, &str, &str); 2] = [
+                    (
+                        "○",
+                        C_MUTE,
+                        "No, MCP & hooks only",
+                        "Keep my prompt files untouched (default)",
+                    ),
+                    (
+                        "●",
+                        C_GREEN,
+                        "Yes, auto-use Seamlock",
+                        "Tell the agent to use seamlock_run for parallel agents",
+                    ),
+                ];
+                let list_focused = self.input.is_empty();
+                for (idx, (badge, badge_c, title, detail)) in choices.iter().enumerate() {
+                    let active = list_focused && self.selected == idx;
+                    let d = fit_str(detail, detail_max);
+                    if active {
+                        let pad = width.saturating_sub(31 + d.chars().count());
+                        queue!(
+                            out,
+                            crossterm::style::Print("  "),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            SetAttribute(Attribute::Bold),
+                            crossterm::style::Print("❯ "),
+                            SetForegroundColor(*badge_c),
+                            crossterm::style::Print(format!("{badge} ")),
+                            SetForegroundColor(C_ON_DARK),
+                            crossterm::style::Print(format!("{title:<26}")),
+                            SetAttribute(Attribute::Reset),
+                            SetBackgroundColor(C_ROW_BG),
+                            SetForegroundColor(C_PERIWINKLE),
+                            crossterm::style::Print(format!(" {d}{}", " ".repeat(pad))),
+                            ResetColor,
+                            crossterm::style::Print("\r\n"),
+                        )?;
+                    } else {
+                        queue!(
+                            out,
+                            crossterm::style::Print("    "),
+                            SetForegroundColor(*badge_c),
+                            crossterm::style::Print(format!("{badge} ")),
+                            SetForegroundColor(C_TEXT),
+                            crossterm::style::Print(format!("{title:<26}")),
+                            SetForegroundColor(C_MUTE),
+                            crossterm::style::Print(format!(" {d}\r\n")),
+                        )?;
+                    }
                 }
             }
             View::Watch => {

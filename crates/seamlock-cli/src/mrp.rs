@@ -229,7 +229,8 @@ pub struct SmartMergeReport {
 /// Order branches so contract producers precede their consumers.
 pub fn contract_merge_order(branches: &[String], findings: &[Finding]) -> (Vec<String>, Vec<String>) {
     let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut rationale = Vec::new();
+    // The first contract that makes `consumer` depend on `producer`.
+    let mut why: BTreeMap<(String, String), String> = BTreeMap::new();
     for b in branches {
         deps.entry(b.clone()).or_default();
     }
@@ -245,9 +246,7 @@ pub fn contract_merge_order(branches: &[String], findings: &[Finding]) -> (Vec<S
             && deps.contains_key(producer)
             && deps.entry(consumer.clone()).or_default().insert(producer.clone())
         {
-            rationale.push(format!(
-                "`{producer}` ordered before `{consumer}` (modifies contract of `{symbol}`)"
-            ));
+            why.insert((producer.clone(), consumer.clone()), symbol.to_string());
         }
     }
     let mut order = Vec::new();
@@ -258,6 +257,32 @@ pub fn contract_merge_order(branches: &[String], findings: &[Finding]) -> (Vec<S
             .position(|b| deps[b].iter().all(|p| order.contains(p)))
             .unwrap_or(0);
         order.push(left.remove(pos));
+    }
+    // Explain the order that was actually chosen: one line per dependency it
+    // honours, and branches that depend on each other's contracts said once as
+    // mutual (no order can put each before the other).
+    let at = |b: &str| order.iter().position(|o| o == b).unwrap_or(usize::MAX);
+    let mut rationale = Vec::new();
+    for ((producer, consumer), symbol) in &why {
+        let back = why.get(&(consumer.clone(), producer.clone()));
+        if let Some(other) = back {
+            // Mutual: report the pair once, from the branch merged first.
+            if at(producer) < at(consumer) {
+                rationale.push(format!(
+                    "`{producer}` and `{consumer}` depend on each other's contracts (`{symbol}`, `{other}`): \
+                     merged `{producer}` first, then `{consumer}`"
+                ));
+            }
+        } else if at(producer) < at(consumer) {
+            rationale.push(format!(
+                "`{producer}` ordered before `{consumer}` (modifies contract of `{symbol}`)"
+            ));
+        } else {
+            rationale.push(format!(
+                "`{consumer}` merged before `{producer}` despite depending on its contract `{symbol}` \
+                 (a dependency cycle through other branches)"
+            ));
+        }
     }
     (order, rationale)
 }
@@ -1767,5 +1792,53 @@ mod language_verification_tests {
         assert!(has("greet(\"ana\")"), "Kotlin break missed: {violations:#?}");
         assert!(has("hello(\"ana\")"), "Swift break missed: {violations:#?}");
         assert_eq!(violations.len(), 4, "only the four real breaks: {violations:#?}");
+    }
+}
+
+#[cfg(test)]
+mod merge_order_rationale_tests {
+    use super::contract_merge_order;
+    use seamlock_core::{Finding, SymbolId};
+
+    fn dep(producer: &str, consumer: &str, symbol: &str) -> Finding {
+        Finding::ContractDependency {
+            producer: producer.into(),
+            consumer: consumer.into(),
+            symbol: SymbolId::new(symbol),
+            before: None,
+            after: None,
+            sites: Vec::new(),
+            breaking: true,
+            violations: Vec::new(),
+            reasons: Vec::new(),
+            file_disjoint: false,
+        }
+    }
+
+    /// The rationale explains the order that was chosen: it never claims an
+    /// order the result contradicts, and a mutual dependency is said once.
+    #[test]
+    fn the_rationale_never_contradicts_the_order() {
+        let branches: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let findings = vec![dep("a", "b", "m.f"), dep("b", "a", "m.g"), dep("a", "c", "m.f")];
+        let (order, rationale) = contract_merge_order(&branches, &findings);
+        let at = |b: &str| order.iter().position(|o| o == b).unwrap();
+        for line in &rationale {
+            if let Some(rest) = line.strip_prefix('`')
+                && let Some((first, tail)) = rest.split_once("` ordered before `")
+            {
+                let second = tail.split('`').next().unwrap();
+                assert!(at(first) < at(second), "{line} contradicts {order:?}");
+            }
+        }
+        let mutual: Vec<&String> = rationale
+            .iter()
+            .filter(|l| l.contains("depend on each other"))
+            .collect();
+        assert_eq!(mutual.len(), 1, "{rationale:?}");
+        assert!(
+            rationale.iter().any(|l| l.contains("`a` ordered before `c`")),
+            "{rationale:?}"
+        );
     }
 }

@@ -3780,6 +3780,8 @@ mod fingerprint_tests {
 
 struct PeerSpec {
     name: String,
+    /// The check's owner's workspace: the check runs there.
+    workspace: Arc<dyn Workspace>,
     head: String,
     cmd: String,
     passed_alone: bool,
@@ -3837,6 +3839,7 @@ fn peer_check_gate<'a>(
         if let Ok(head) = st.repo.rev_parse(&branch) {
             specs.push(PeerSpec {
                 name,
+                workspace: p_wt,
                 head,
                 cmd,
                 passed_alone,
@@ -3866,12 +3869,13 @@ fn peer_check_gate<'a>(
         return (shared.lock().expect("state"), None);
     };
 
-    // The checks run on the combined commits through the agent's workspace
-    // (`Workspace::run_at`: a scratch worktree of the repository by default).
+    // Each check runs on the combined commits in its owner's workspace
+    // (`Workspace::run_at`: a scratch worktree of the repository by default),
+    // so a workspace is only ever asked to run its own agent's check.
     let mut culprits: Vec<(String, String, String, Vec<String>, String)> = Vec::new();
     let timeout = crate::shell::check_timeout();
     for sp in &specs {
-        let Ok(out) = wt.run_at(&repo, &with_me, &sp.cmd, timeout) else {
+        let Ok(out) = sp.workspace.run_at(&repo, &with_me, &sp.cmd, timeout) else {
             continue;
         };
         if out.ok {
@@ -3891,7 +3895,7 @@ fn peer_check_gate<'a>(
         }
 
         // Confirm `peers_only` (without `me`) did not already fail these tests.
-        if let Ok(p_out) = wt.run_at(&repo, &peers_only, &sp.cmd, timeout)
+        if let Ok(p_out) = sp.workspace.run_at(&repo, &peers_only, &sp.cmd, timeout)
             && !p_out.ok
         {
             for pre in crate::together::failing_tests(&p_out.output) {

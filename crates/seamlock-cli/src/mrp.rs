@@ -649,6 +649,10 @@ pub struct SoundVerification {
     pub merge_clean: bool,
     pub union_merged_branches: BTreeMap<String, Vec<String>>,
     pub conflicted_branches: BTreeMap<String, Vec<String>>,
+    /// Branches whose direct merge conflicted but whose whole work is in the
+    /// integration through an agent that merged it during the run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub absorbed_branches: BTreeMap<String, Vec<String>>,
     pub post_merge_contract_violations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_check: Option<crate::typecheck::TypeCheckResult>,
@@ -1202,6 +1206,7 @@ pub fn build_mrp_for_run(
             merge_clean,
             union_merged_branches: report.integration.unions.clone(),
             conflicted_branches: report.integration.conflicts.clone(),
+            absorbed_branches: report.integration.absorbed.clone(),
             post_merge_contract_violations,
             type_check,
             tests_passed: report.integration.tests_passed,
@@ -1314,6 +1319,14 @@ pub fn render_mrp_markdown(mrp: &MergeReadinessPack) -> String {
         "- **Textual / verified-union merge clean**: `{}`",
         mrp.sound_verification.merge_clean
     );
+    for (b, files) in &mrp.sound_verification.absorbed_branches {
+        let _ = writeln!(
+            s,
+            "  - `{b}`: all of its work is in the integration through an agent that merged it during the run; \
+             merging it again directly would only re-conflict in {}",
+            files.join(", ")
+        );
+    }
     let _ = writeln!(
         s,
         "- **Post-merge contract violations**: **{}**",

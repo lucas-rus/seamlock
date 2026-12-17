@@ -610,7 +610,8 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
     let mut yielded_any = false;
     for (peer, head, initial_union) in heads {
         let yielded = st.region_yields.contains(&(agent.to_owned(), peer.clone()));
-        if (!yielded && initial_union.is_empty()) || st.agents[agent].merged_producers.contains(&peer) {
+        // A teammate merged before but changed since must be merged again.
+        if (!yielded && initial_union.is_empty()) || st.has_latest(agent, &peer, &head) {
             continue;
         }
         let _ = Repo::commit_if_dirty(

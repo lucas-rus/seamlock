@@ -1195,3 +1195,68 @@ fn a_finished_agents_work_is_announced_once_to_the_agents_editing_its_files() {
     .0;
     assert!(!cid.contains("Agent `ana`"), "{cid}");
 }
+
+/// A teammate whose work was handed to an agent and that then worked on and
+/// finished again is handed over again: an agent is up to date with the
+/// teammate's latest commits, not only with whatever it merged first. (In a
+/// two-machine run an agent finished without a teammate's last 22 lines in
+/// a shared file, and the integration had to drop them.)
+#[test]
+fn a_teammates_later_work_is_handed_over_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("m.py"), BASE).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(
+        repo.clone(),
+        base.clone(),
+        Mode::Enforce,
+        None,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    st.regions = true;
+    let mut wts = Vec::new();
+    for name in ["a", "b"] {
+        let wt = tmp.path().join("wt").join(name);
+        repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+        st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+        wts.push(wt);
+    }
+    let shared: Shared = Arc::new(Mutex::new(st));
+    let (a_wt, b_wt) = (wts[0].clone(), wts[1].clone());
+    edit(&shared, "a", &a_wt, &format!("{BASE}\n\ndef c():\n    return 3\n"));
+    edit(&shared, "b", &b_wt, &format!("{BASE}\n\ndef d():\n    return 4\n"));
+    assert_eq!(stop(&shared, "a"), None);
+    // b finishes second: a's first version is handed over (both appends kept).
+    let first = stop(&shared, "b").expect("hand-off of a's first version");
+    assert!(first.contains("`a`"), "{first}");
+    assert!(fs::read_to_string(b_wt.join("m.py")).unwrap().contains("def c()"));
+    // a is reopened and adds more, then finishes again.
+    shared.lock().unwrap().agents.get_mut("a").unwrap().status = live::Status::Running;
+    edit(
+        &shared,
+        "a",
+        &a_wt,
+        &format!("{BASE}\n\ndef c():\n    return 3\n\n\ndef e():\n    return 5\n"),
+    );
+    assert_eq!(stop(&shared, "a"), None);
+    // b's next finish brings a's newer work in.
+    let mut reason = stop(&shared, "b");
+    for _ in 0..3 {
+        if reason.is_none() {
+            break;
+        }
+        reason = stop(&shared, "b");
+    }
+    let b_m = fs::read_to_string(b_wt.join("m.py")).unwrap();
+    assert!(b_m.contains("def e()"), "a's later work reached b: {b_m}");
+    let a_head = repo.rev_parse("b/a").unwrap();
+    let b_head = repo.rev_parse("b/b").unwrap();
+    assert!(repo.is_ancestor(&a_head, &b_head), "a's latest commit is in b's branch");
+}

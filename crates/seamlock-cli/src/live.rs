@@ -810,6 +810,20 @@ impl State {
         seen
     }
 
+    /// Whether `agent` already has `peer`'s work as of `peer_head`: merged it,
+    /// and not from an older version (a peer keeps working after a merge, so
+    /// its later commits must be merged again).
+    pub(crate) fn has_latest(&self, agent: &str, peer: &str, peer_head: &str) -> bool {
+        let Some(a) = self.agents.get(agent) else { return false };
+        if !a.merged_producers.contains(peer) {
+            return false;
+        }
+        match a.merged_revs.get(peer) {
+            Some(m) => m == peer_head || self.repo.is_ancestor(peer_head, m),
+            None => true,
+        }
+    }
+
     fn have_merged(&self, a: &str, b: &str) -> bool {
         self.agents.get(a).is_some_and(|x| x.merged_producers.contains(b))
             || self.agents.get(b).is_some_and(|x| x.merged_producers.contains(a))
@@ -3687,7 +3701,16 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         let stale_producers: Vec<String> = remaining
             .keys()
             .filter_map(|s| st.dir.published_by(s).map(|p| p.0.clone()))
-            .filter(|p| p != agent && !st.agents[agent].merged_producers.contains(p))
+            .filter(|p| {
+                p != agent && {
+                    let head = st
+                        .agents
+                        .get(p)
+                        .and_then(|a| st.repo.rev_parse(&a.branch).ok())
+                        .unwrap_or_default();
+                    !st.has_latest(agent, p, &head)
+                }
+            })
             .filter(|p| st.agents.get(p).is_some_and(|a| a.status == Status::Finished))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -4177,7 +4200,10 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
         .into_iter()
         .filter_map(|name| st.agents.get(&name))
         .filter(|p| p.name != agent && p.status == Status::Finished)
-        .filter(|p| !st.agents[agent].merged_producers.contains(&p.name))
+        .filter(|p| {
+            let head = st.repo.rev_parse(&p.branch).unwrap_or_default();
+            !st.has_latest(agent, &p.name, &head)
+        })
         .map(|p| (p.name.clone(), p.worktree.clone(), p.branch.clone()))
         .collect();
     for (peer, p_wt, p_branch) in peers {

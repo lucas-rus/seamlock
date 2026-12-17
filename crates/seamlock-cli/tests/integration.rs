@@ -82,14 +82,17 @@ fn a_branch_holding_everything_integrated_so_far_is_taken_as_its_agent_left_it()
         ..Default::default()
     };
     let done = integrate_branches(&repo, "r1", &iwt, &mut integration, true).unwrap();
-    assert_eq!(integration.conflicts.keys().collect::<Vec<_>>(), ["p2"]);
+    // p2's own merge conflicted, but x holds all of p2: nothing of p2 is lost,
+    // so it is absorbed, not a conflict (no false NEEDS ATTENTION).
+    assert!(integration.conflicts.is_empty(), "{:?}", integration.conflicts);
+    assert_eq!(integration.absorbed.keys().collect::<Vec<_>>(), ["p2"]);
     assert_eq!(done.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["p1", "x"]);
     assert_eq!(
         fs::read_to_string(iwt.join("m.py")).unwrap().replace("\r\n", "\n"),
         "a = 1\nb = 2\nc = 30 + 300\nd = 4\ne = 5\nf = 6\n"
     );
     let head = repo.rev_parse("seamlock/r1/integration").unwrap();
-    for b in ["p1", "x"] {
+    for b in ["p1", "p2", "x"] {
         assert!(
             repo.is_ancestor(&repo.rev_parse(&format!("seamlock/r1/{b}")).unwrap(), &head),
             "{b} not an ancestor"

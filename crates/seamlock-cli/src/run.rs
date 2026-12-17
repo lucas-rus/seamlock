@@ -305,6 +305,11 @@ pub struct Integration {
     /// them again would conflict (region coherence), with the files that conflicted.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adopted: BTreeMap<String, Vec<String>>,
+    /// Branches whose merge conflicted but whose whole finished work is in the
+    /// integration anyway: a branch merged after them had received them during
+    /// the run (hand-offs), so their head is in the integration's history.
+    #[serde(default)]
+    pub absorbed: BTreeMap<String, Vec<String>>,
     pub tests_passed: bool,
     /// Whether the test suite passed on the branches that did merge (it can
     /// pass while `tests_passed` is false because some branches conflicted).
@@ -1335,6 +1340,27 @@ pub fn integrate_branches(
             }
         } else {
             integration.conflicts.insert(name.clone(), m.conflicted_files);
+        }
+    }
+    // A conflicted branch whose head ended up in the integration's history
+    // anyway (a later branch held it) lost nothing: not a conflict.
+    if !integration.conflicts.is_empty()
+        && let Ok(iwt_repo) = Repo::open(iwt)
+        && let Ok(final_head) = iwt_repo.rev_parse("HEAD")
+    {
+        let absorbed: Vec<String> = integration
+            .conflicts
+            .keys()
+            .filter(|n| {
+                repo.rev_parse(&format!("seamlock/{run_id}/{n}"))
+                    .is_ok_and(|h| repo.is_ancestor(&h, &final_head))
+            })
+            .cloned()
+            .collect();
+        for n in absorbed {
+            if let Some(files) = integration.conflicts.remove(&n) {
+                integration.absorbed.insert(n, files);
+            }
         }
     }
     Ok(prefix_commits)

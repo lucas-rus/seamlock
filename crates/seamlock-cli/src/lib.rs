@@ -20,6 +20,7 @@ pub mod together;
 pub mod typecheck;
 pub mod watch;
 pub mod web;
+pub mod workspace;
 
 use anyhow::{Context, Result};
 use seamlock_core::{

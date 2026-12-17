@@ -22,11 +22,13 @@
 //!   running lower-ranked one.
 
 use crate::live::{Shared, State, Status};
+use crate::workspace::Workspace;
 use seamlock_core::SymbolKind;
 use seamlock_git::{Hunk, Repo};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Most lines of the owner's code quoted per hunk in a notice.
 const QUOTE_LINES: usize = 6;
@@ -426,15 +428,13 @@ pub struct Handoff {
 fn merge_with_markers(
     st: &mut State,
     agent: &str,
-    wt: &std::path::Path,
+    wt: &dyn Workspace,
     peer: &str,
     head: &str,
     msg: &str,
 ) -> Option<Gate> {
-    let pre_merge_head = Repo::open(wt)
-        .and_then(|r| r.rev_parse("HEAD"))
-        .unwrap_or_else(|_| st.agents[agent].base.clone());
-    match Repo::merge_keep_conflicts(wt, head, msg) {
+    let pre_merge_head = wt.head(&st.repo).unwrap_or_else(|_| st.agents[agent].base.clone());
+    match wt.merge_keep_conflicts(&st.repo, head, msg) {
         Ok(out) if !out.clean => {
             if let Some(a) = st.agents.get_mut(agent) {
                 a.pending_conflicts = out.conflicted_files.clone();
@@ -450,7 +450,8 @@ fn merge_with_markers(
             // for, so the agent resolves them instead of investigating.
             let mut places = Vec::new();
             for f in &out.conflicted_files {
-                let n = std::fs::read_to_string(wt.join(f))
+                let n = wt
+                    .read_file(f)
                     .map(|t| t.lines().filter(|l| l.starts_with("<<<<<<< ")).count())
                     .unwrap_or(0);
                 places.push(format!("{f} ({n} conflict{})", if n == 1 { "" } else { "s" }));
@@ -503,8 +504,8 @@ pub enum Gate {
 /// are handed over in one batch (group commit, Gray): every hand-off costs the
 /// agent a re-test turn on its whole context.
 pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
-    let wt = st.agents[agent].worktree.clone();
-    let me = match Repo::snapshot_worktree(&wt) {
+    let wt = st.agents[agent].workspace.clone();
+    let me = match wt.snapshot(&st.repo) {
         Ok(c) => c,
         Err(e) => {
             st.log("error", json!({ "agent": agent, "error": e.to_string() }));
@@ -515,15 +516,15 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
     // Order finished peers topologically (producers before consumers) so
     // transitive hand-offs compose cleanly without ordering conflicts.
     let order = crate::run::merge_order(st);
-    let finished: Vec<(String, std::path::PathBuf, String)> = order
+    let finished: Vec<(String, Arc<dyn Workspace>, String)> = order
         .into_iter()
         .filter_map(|name| st.agents.get(&name))
         .filter(|p| p.name != agent && p.status.done())
-        .map(|p| (p.name.clone(), p.worktree.clone(), p.branch.clone()))
+        .map(|p| (p.name.clone(), p.workspace.clone(), p.branch.clone()))
         .collect();
     let mut heads = Vec::new();
     for (peer, p_wt, p_branch) in finished {
-        let _ = Repo::commit_if_dirty(&p_wt, &format!("agent {peer}: work committed by seamlock"));
+        let _ = p_wt.commit_if_dirty(&st.repo, &format!("agent {peer}: work committed by seamlock"));
         let Ok(head) = st.repo.rev_parse(&p_branch) else {
             continue;
         };
@@ -541,12 +542,12 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
                 json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
             );
             st.region_yields.insert((agent.to_owned(), peer.clone()));
-            let _ = Repo::commit_if_dirty(
-                &wt,
+            let _ = wt.commit_if_dirty(
+                &st.repo,
                 &format!("seamlock: checkpoint of {agent} before {peer}'s finished work"),
             );
             let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
-            if let Some(g) = merge_with_markers(st, agent, &wt, &peer, &head, &msg) {
+            if let Some(g) = merge_with_markers(st, agent, wt.as_ref(), &peer, &head, &msg) {
                 return g;
             }
             let real: Vec<FileConflict> = if found.iter().any(|f| !insert_only(f)) {
@@ -614,11 +615,11 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
         if (!yielded && initial_union.is_empty()) || st.has_latest(agent, &peer, &head) {
             continue;
         }
-        let _ = Repo::commit_if_dirty(
-            &wt,
+        let _ = wt.commit_if_dirty(
+            &st.repo,
             &format!("seamlock: checkpoint of {agent} before hand-off from {peer}"),
         );
-        let cur_wt = Repo::open(&wt).and_then(|r| r.rev_parse("HEAD")).unwrap_or_default();
+        let cur_wt = wt.head(&st.repo).unwrap_or_default();
         if !cur_wt.is_empty() && st.repo.is_ancestor(&head, &cur_wt) {
             let new_base = st.advance_base(&st.agents[agent].base.clone(), &head);
             if let Some(a) = st.agents.get_mut(agent) {
@@ -633,11 +634,11 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
         }
         let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
         let mut used_union = false;
-        let merged = match Repo::merge_into(&wt, &head, &msg) {
+        let merged = match wt.merge_into(&st.repo, &head, &msg) {
             Ok(m) if m.clean => Ok(m),
             Ok(m) => {
                 used_union = true;
-                Repo::merge_into_union(&wt, &head, &msg, &m.conflicted_files, true, &verify_union)
+                wt.merge_into_union(&st.repo, &head, &msg, &m.conflicted_files, true, &verify_union)
             }
             Err(e) => Err(e),
         };
@@ -675,7 +676,7 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
                 // only to "resolve against the finished version", agents
                 // could not see what to reconcile and ran out of attempts.
                 st.region_yields.insert((agent.to_owned(), peer.clone()));
-                if let Some(g) = merge_with_markers(st, agent, &wt, &peer, &head, &msg) {
+                if let Some(g) = merge_with_markers(st, agent, wt.as_ref(), &peer, &head, &msg) {
                     return g;
                 }
                 // Merged cleanly after all (the worktree changed since).

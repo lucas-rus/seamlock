@@ -12,6 +12,7 @@
 //! (so the agent can see the new code), and checks every call site of the
 //! changed symbol against the new signature.
 
+use crate::workspace::{LocalWorktree, Workspace};
 use crate::{footprint_and_index, index_revision};
 use anyhow::{Context, Result};
 use seamlock_core::{
@@ -89,7 +90,8 @@ pub struct AgentStats {
 #[derive(Debug)]
 pub struct AgentInfo {
     pub name: String,
-    pub worktree: PathBuf,
+    /// Where the agent's tree is and how the engine reaches it.
+    pub workspace: Arc<dyn Workspace>,
     pub branch: String,
     /// Commit the agent's own changes are measured against (moves after merges).
     pub base: String,
@@ -153,6 +155,13 @@ pub struct AgentInfo {
     pub peer_check_blocks: u32,
 }
 
+impl AgentInfo {
+    /// The tree's local path, where there is one.
+    pub fn worktree(&self) -> Option<&Path> {
+        self.workspace.local_path()
+    }
+}
+
 struct Snapshot {
     files: BTreeMap<String, FileIndex>,
     index: RepoIndex,
@@ -168,7 +177,7 @@ fn build_snapshot(repo: &Repo, rev: &str) -> Result<Arc<Snapshot>> {
 
 struct RefreshInputs {
     repo: Repo,
-    wt: PathBuf,
+    wt: Arc<dyn Workspace>,
     base: String,
     orig_base: String,
     merged_revs: BTreeMap<String, String>,
@@ -206,7 +215,7 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         overlap_peers,
     } = inputs;
 
-    let snap_commit = Repo::snapshot_worktree(&wt)?;
+    let snap_commit = wt.snapshot(&repo)?;
     let mut new_revisions: Vec<(String, Arc<Snapshot>)> = Vec::new();
     let mut get_snap = |rev: &str| -> Result<Arc<Snapshot>> {
         if let Some(s) = cached.get(rev) {
@@ -523,6 +532,11 @@ impl State {
     }
 
     pub fn add_agent(&mut self, name: &str, worktree: PathBuf, branch: String, task: &str) {
+        self.add_agent_with(name, Arc::new(LocalWorktree(worktree)), branch, task);
+    }
+
+    /// Add an agent whose tree is any [`Workspace`].
+    pub fn add_agent_with(&mut self, name: &str, workspace: Arc<dyn Workspace>, branch: String, task: &str) {
         let rank = self.agents.len();
         self.dir
             .register_agent(&AgentId::new(name), Some(first_line(task, 120)));
@@ -530,7 +544,7 @@ impl State {
             name.to_owned(),
             AgentInfo {
                 name: name.to_owned(),
-                worktree,
+                workspace,
                 branch,
                 base: self.base.clone(),
                 status: Status::Running,
@@ -675,7 +689,7 @@ impl State {
         };
         Ok(RefreshInputs {
             repo: self.repo.clone(),
-            wt: a.worktree.clone(),
+            wt: a.workspace.clone(),
             base: a.base.clone(),
             orig_base: self.base.clone(),
             merged_revs: a.merged_revs.clone(),
@@ -836,7 +850,7 @@ impl State {
     fn same_workspace(&self, a: &str, b: &str) -> bool {
         a != b
             && matches!((self.agents.get(a), self.agents.get(b)),
-                (Some(x), Some(y)) if x.worktree == y.worktree)
+                (Some(x), Some(y)) if same_tree(&x.workspace, &y.workspace))
     }
 
     /// Structural file-existence leases (modify/delete & add/add across code
@@ -1220,7 +1234,7 @@ impl State {
             return;
         };
         let Some(a) = self.agents.get(agent) else { return };
-        let Some(rel) = relative(&a.worktree, Path::new(path)) else {
+        let Some(rel) = a.workspace.relative(Path::new(path)) else {
             return;
         };
         let base = a.base.clone();
@@ -1269,7 +1283,7 @@ impl State {
             .or_else(|| input.pointer("/tool_input/path"))
             .and_then(Value::as_str);
         let Some(a) = self.agents.get(agent) else { return };
-        let rel_filter = path_opt.and_then(|p| relative(&a.worktree, Path::new(p)));
+        let rel_filter = path_opt.and_then(|p| a.workspace.relative(Path::new(p)));
         let base = a.base.clone();
         let has_index = a.index.is_some();
 
@@ -1762,7 +1776,7 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
     let Some(a) = st.agents.get(agent) else {
         return (String::new(), 0);
     };
-    let Some(rel) = relative(&a.worktree, Path::new(path)) else {
+    let Some(rel) = a.workspace.relative(Path::new(path)) else {
         return (String::new(), 0);
     };
     // If `old_string` is provided (Edit/MultiEdit), locate its exact 1-based line
@@ -2222,10 +2236,10 @@ fn log_ambient_action(st: &mut State, agent: &str, kind: &str, what: String) {
     );
 }
 
-fn summarize_tool_action(worktree: &Path, tool: &str, input: &Value) -> Option<(&'static str, String)> {
+fn summarize_tool_action(worktree: &dyn Workspace, tool: &str, input: &Value) -> Option<(&'static str, String)> {
     let rel_file = |ptr: &str| {
         input.pointer(ptr).and_then(Value::as_str).map(|p| {
-            relative(worktree, Path::new(p)).unwrap_or_else(|| {
+            worktree.relative(Path::new(p)).unwrap_or_else(|| {
                 Path::new(p)
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -2278,8 +2292,8 @@ fn post_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             return (String::new(), 0);
         }
         if st.ambient {
-            let wt = st.agents[agent].worktree.clone();
-            if let Some((kind, what)) = summarize_tool_action(&wt, tool, input) {
+            let wt = st.agents[agent].workspace.clone();
+            if let Some((kind, what)) = summarize_tool_action(wt.as_ref(), tool, input) {
                 log_ambient_action(&mut st, agent, kind, what);
             }
         }
@@ -2461,10 +2475,10 @@ fn lean_handoff<'a>(
     let (Some(cmd), Some(before)) = (a.check.clone(), h.before.clone()) else {
         return (st, LeanHandoff::Turn(String::new()));
     };
-    let (wt, repo) = (a.worktree.clone(), st.repo.clone());
+    let (wt, repo) = (a.workspace.clone(), st.repo.clone());
     drop(st);
     let timeout = crate::shell::check_timeout();
-    let after = crate::shell::run_shell_timeout(&cmd, &wt, timeout);
+    let after = wt.run(&cmd, timeout);
     // If the post-merge check passes outright, every test passed and `broken`
     // is empty — skip creating a temporary worktree to re-run `before`.
     let (after_ok, after_text, prior) = match after {
@@ -2480,9 +2494,7 @@ fn lean_handoff<'a>(
     };
     // What the hand-off brought in, for the message: the agent would
     // otherwise spend its first steps on `git log` / `git diff`.
-    let incoming = Repo::open(&wt)
-        .and_then(|r| r.git(&["diff", "--stat", "--stat-width=100", &before]))
-        .unwrap_or_default();
+    let incoming = wt.diff_stat(&before).unwrap_or_default();
     let mut st = shared.lock().expect("state");
     let Ok((before_ok, before_text)) = prior else {
         return (st, LeanHandoff::Turn(String::new()));
@@ -2615,10 +2627,10 @@ fn check_gate<'a>(
         return (st, None);
     };
     let Some(cmd) = a.check.clone() else { return (st, None) };
-    let wt = a.worktree.clone();
+    let wt = a.workspace.clone();
     st.log("check_start", json!({ "agent": agent }));
     drop(st);
-    let out = crate::shell::run_shell_timeout(&cmd, &wt, crate::shell::check_timeout());
+    let out = wt.run(&cmd, crate::shell::check_timeout());
     let mut st = shared.lock().expect("state");
     let (ok, timed_out, text) = match out {
         Ok(o) => (o.ok, o.timed_out, o.output),
@@ -2916,12 +2928,13 @@ fn peer_check_gate<'a>(
     if a.peer_check_blocks >= MAX_PEER_CHECK_BLOCKS {
         return (st, None);
     }
-    let wt = a.worktree.clone();
-    let Ok(me) = Repo::snapshot_worktree(&wt) else {
+    let wt = a.workspace.clone();
+    let Ok(me) = wt.snapshot(&st.repo) else {
         return (st, None);
     };
     let order = crate::run::merge_order(&st);
-    let candidates: Vec<(String, PathBuf, String, String, bool, BTreeSet<String>)> = order
+    #[allow(clippy::type_complexity)]
+    let candidates: Vec<(String, Arc<dyn Workspace>, String, String, bool, BTreeSet<String>)> = order
         .into_iter()
         .filter_map(|n| st.agents.get(&n))
         .filter(|p| p.name != agent && p.status == Status::Finished)
@@ -2930,7 +2943,7 @@ fn peer_check_gate<'a>(
             let (passed_alone, baseline) = p.check_baseline.clone()?;
             Some((
                 p.name.clone(),
-                p.worktree.clone(),
+                p.workspace.clone(),
                 p.branch.clone(),
                 cmd,
                 passed_alone,
@@ -2943,7 +2956,7 @@ fn peer_check_gate<'a>(
     }
     let mut specs = Vec::new();
     for (name, p_wt, branch, cmd, passed_alone, baseline_fails) in candidates {
-        let _ = Repo::commit_if_dirty(&p_wt, &format!("agent {name}: work committed by seamlock"));
+        let _ = p_wt.commit_if_dirty(&st.repo, &format!("agent {name}: work committed by seamlock"));
         if let Ok(head) = st.repo.rev_parse(&branch) {
             specs.push(PeerSpec {
                 name,
@@ -2976,16 +2989,12 @@ fn peer_check_gate<'a>(
         return (shared.lock().expect("state"), None);
     };
 
-    let Ok(scratch) = crate::scratch::Scratch::add(&repo, &with_me, "peercheck") else {
-        return (shared.lock().expect("state"), None);
-    };
-    let tmp_dir = scratch.path().to_path_buf();
-
+    // The checks run on the combined commits through the agent's workspace
+    // (`Workspace::run_at`: a scratch worktree of the repository by default).
     let mut culprits: Vec<(String, String, String, Vec<String>, String)> = Vec::new();
-    let mut base_scratch: Option<crate::scratch::Scratch> = None;
     let timeout = crate::shell::check_timeout();
     for sp in &specs {
-        let Ok(out) = crate::shell::run_shell_timeout(&sp.cmd, &tmp_dir, timeout) else {
+        let Ok(out) = wt.run_at(&repo, &with_me, &sp.cmd, timeout) else {
             continue;
         };
         if out.ok {
@@ -3004,13 +3013,8 @@ fn peer_check_gate<'a>(
             continue;
         }
 
-        // Confirm `peers_only` (without `me`) did not already fail these tests,
-        // creating the `peers_only` scratch checkout lazily once per gate pass.
-        if base_scratch.is_none() {
-            base_scratch = crate::scratch::Scratch::add(&repo, &peers_only, "peerbase").ok();
-        }
-        if let Some(ref p_tmp) = base_scratch
-            && let Ok(p_out) = crate::shell::run_shell_timeout(&sp.cmd, p_tmp.path(), timeout)
+        // Confirm `peers_only` (without `me`) did not already fail these tests.
+        if let Ok(p_out) = wt.run_at(&repo, &peers_only, &sp.cmd, timeout)
             && !p_out.ok
         {
             for pre in crate::together::failing_tests(&p_out.output) {
@@ -3027,8 +3031,6 @@ fn peer_check_gate<'a>(
             ));
         }
     }
-    drop(base_scratch);
-    drop(scratch);
 
     st = shared.lock().expect("state");
     if culprits.is_empty() {
@@ -3045,15 +3047,15 @@ fn peer_check_gate<'a>(
             merged_peers.push(peer_name.clone());
             continue;
         }
-        let _ = Repo::commit_if_dirty(
-            &wt,
+        let _ = wt.commit_if_dirty(
+            &st.repo,
             &format!("seamlock: checkpoint of {agent} before peer-regression merge"),
         );
         let msg = format!("seamlock: merge {peer_name} into {agent} to resolve peer regression");
-        let res = match Repo::merge_into(&wt, peer_head, &msg) {
+        let res = match wt.merge_into(&st.repo, peer_head, &msg) {
             Ok(m) if m.clean => Ok(m),
-            Ok(m) => Repo::merge_into_union(
-                &wt,
+            Ok(m) => wt.merge_into_union(
+                &st.repo,
                 peer_head,
                 &msg,
                 &m.conflicted_files,
@@ -3074,7 +3076,7 @@ fn peer_check_gate<'a>(
                 a.merged_revs.insert(peer_name.clone(), peer_head.clone());
                 a.stats.merges.push(peer_name.clone());
             }
-            if let Ok(s) = Repo::snapshot_worktree(&wt) {
+            if let Ok(s) = wt.snapshot(&st.repo) {
                 current_me = s;
             }
         }
@@ -3169,7 +3171,9 @@ fn finish(st: &mut State, agent: &str) {
     let seq = st.finishes;
     if let Some(a) = st.agents.get_mut(agent) {
         a.finish_seq = Some(seq);
-        let _ = Repo::commit_if_dirty(&a.worktree, &format!("agent {agent}: work committed by seamlock"));
+        let _ = a
+            .workspace
+            .commit_if_dirty(&st.repo, &format!("agent {agent}: work committed by seamlock"));
         if let Ok(h) = st.repo.rev_parse(&a.branch) {
             a.snapshot = Some(h);
         }
@@ -3496,9 +3500,11 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             if let Some(reason) = block {
                 return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
             }
-            if st.type_check {
+            if st.type_check
+                && let Some(wt) = st.agents[agent].worktree().map(Path::to_path_buf)
+            {
                 // Tier-2 diff-against-base native type check (outside the state mutex).
-                let (wt, repo, base_rev) = (st.agents[agent].worktree.clone(), st.repo.clone(), st.base.clone());
+                let (repo, base_rev) = (st.repo.clone(), st.base.clone());
                 drop(st);
                 let tc = crate::typecheck::run_type_check_diff(&repo, &base_rev, &wt);
                 st = shared.lock().expect("state");
@@ -3541,23 +3547,23 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             if let Some(cmd) = st.together.clone() {
                 // Fails together: test the merge with finished peers (outside
                 // the state lock, so other agents' hooks are not delayed).
-                let wt = st.agents[agent].worktree.clone();
-                let me = Repo::snapshot_worktree(&wt).unwrap_or_default();
+                let wt = st.agents[agent].workspace.clone();
+                let me = wt.snapshot(&st.repo).unwrap_or_default();
                 let affected = st.agents.get(agent).and_then(|a| {
                     a.index
                         .as_ref()
                         .map(|ix| ix.affected_tests(&BTreeSet::new(), &a.touched_files))
                 });
                 let order = crate::run::merge_order(&st);
-                let finished: Vec<(String, PathBuf, String)> = order
+                let finished: Vec<(String, Arc<dyn Workspace>, String)> = order
                     .into_iter()
                     .filter_map(|name| st.agents.get(&name))
                     .filter(|p| p.name != agent && p.status == Status::Finished)
-                    .map(|p| (p.name.clone(), p.worktree.clone(), p.branch.clone()))
+                    .map(|p| (p.name.clone(), p.workspace.clone(), p.branch.clone()))
                     .collect();
                 let mut peers = Vec::new();
                 for (name, p_wt, branch) in finished {
-                    let _ = Repo::commit_if_dirty(&p_wt, &format!("agent {name}: work committed by seamlock"));
+                    let _ = p_wt.commit_if_dirty(&st.repo, &format!("agent {name}: work committed by seamlock"));
                     if let Ok(h) = st.repo.rev_parse(&branch) {
                         peers.push((name, h));
                     }
@@ -3720,12 +3726,13 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         for p in &stale_producers {
             let (wt, base) = {
                 let a = &st.agents[agent];
-                (a.worktree.clone(), a.base.clone())
+                (a.workspace.clone(), a.base.clone())
             };
-            let Some((p_branch, p_wt)) = st.agents.get(p).map(|x| (x.branch.clone(), x.worktree.clone())) else {
+            let Some((p_branch, p_wt)) = st.agents.get(p).map(|x| (x.branch.clone(), x.workspace.clone())) else {
                 continue;
             };
-            if let Err(e) = Repo::commit_if_dirty(&p_wt, &format!("agent {p}: work committed by seamlock for merging"))
+            if let Err(e) =
+                p_wt.commit_if_dirty(&st.repo, &format!("agent {p}: work committed by seamlock for merging"))
             {
                 st.log("error", json!({ "agent": p, "error": e.to_string() }));
             }
@@ -3737,9 +3744,10 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 }
             };
             if st.peer_merge {
-                let result = Repo::commit_if_dirty(&wt, &format!("seamlock: checkpoint of {agent} before merging {p}"))
+                let result = wt
+                    .commit_if_dirty(&st.repo, &format!("seamlock: checkpoint of {agent} before merging {p}"))
                     .and_then(|pmh| {
-                        Repo::merge_keep_conflicts(&wt, &p_head, &format!("seamlock: merge {p} into {agent}"))
+                        wt.merge_keep_conflicts(&st.repo, &p_head, &format!("seamlock: merge {p} into {agent}"))
                             .map(|out| (pmh, out))
                     });
                 match result {
@@ -3784,12 +3792,13 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 }
                 continue;
             }
-            let result = Repo::commit_if_dirty(&wt, &format!("seamlock: checkpoint of {agent} before merging {p}"))
+            let result = wt
+                .commit_if_dirty(&st.repo, &format!("seamlock: checkpoint of {agent} before merging {p}"))
                 .and_then(
-                    |_| match Repo::merge_into(&wt, &p_head, &format!("seamlock: merge {p} into {agent}")) {
+                    |_| match wt.merge_into(&st.repo, &p_head, &format!("seamlock: merge {p} into {agent}")) {
                         Ok(m) if m.clean => Ok(m),
-                        Ok(m) => Repo::merge_into_union(
-                            &wt,
+                        Ok(m) => wt.merge_into_union(
+                            &st.repo,
                             &p_head,
                             &format!("seamlock: merge {p} into {agent}"),
                             &m.conflicted_files,
@@ -3969,15 +3978,6 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
     }
 }
 
-fn has_markers(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .map(|t| {
-            t.lines()
-                .any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ") || l == "=======")
-        })
-        .unwrap_or(false)
-}
-
 #[derive(Default, Debug)]
 struct PeerSurvivalProblems {
     parse_error_files: Vec<String>,
@@ -4009,7 +4009,7 @@ fn check_peer_hunk_survival(
     agent_base: &str,
     pre_merge_head: &str,
     peer_head: &str,
-    wt: &Path,
+    wt: &dyn Workspace,
     conflicted_files: &[String],
 ) -> PeerSurvivalProblems {
     let mut problems = PeerSurvivalProblems::default();
@@ -4033,7 +4033,7 @@ fn check_peer_hunk_survival(
         if normalize_newlines(peer_src) == normalize_newlines(base_src) {
             continue;
         }
-        let Ok(resolved_src) = std::fs::read_to_string(wt.join(f)) else {
+        let Ok(resolved_src) = wt.read_file(f) else {
             continue;
         };
         let resolved_norm = normalize_newlines(&resolved_src);
@@ -4080,12 +4080,12 @@ fn check_peer_hunk_survival(
 /// region hand-off): hold the agent until no markers remain and peer code
 /// survives conflict resolution, then commit it.
 fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
-    let wt = st.agents[agent].worktree.clone();
+    let wt = st.agents[agent].workspace.clone();
     if let Some((peer, head, pre_merge_head)) = st.agents[agent].pending_peer.clone() {
         let pending_files = st.agents[agent].pending_conflicts.clone();
         let unresolved: Vec<String> = pending_files
             .iter()
-            .filter(|f| has_markers(&wt.join(f)))
+            .filter(|f| wt.has_conflict_markers(f))
             .cloned()
             .collect();
         if !unresolved.is_empty() {
@@ -4100,7 +4100,14 @@ fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
             ));
         }
         let agent_base = st.agents[agent].base.clone();
-        let survival = check_peer_hunk_survival(&st.repo, &agent_base, &pre_merge_head, &head, &wt, &pending_files);
+        let survival = check_peer_hunk_survival(
+            &st.repo,
+            &agent_base,
+            &pre_merge_head,
+            &head,
+            wt.as_ref(),
+            &pending_files,
+        );
         if !survival.is_empty() {
             st.log(
                 "peer_hunk_clobbered",
@@ -4149,13 +4156,13 @@ fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
             ));
         }
         let commit_msg = format!("seamlock: merge {peer} into {agent} (conflicts resolved)");
-        match Repo::commit_if_dirty(&wt, &commit_msg) {
+        match wt.commit_if_dirty(&st.repo, &commit_msg) {
             Ok(cur_head) => {
                 // If the agent resolved markers and ran `git merge --abort` or a
                 // single-parent commit, record `head` as a parent so git knows
                 // `peer` is already merged and Seamlock never re-merges it twice.
                 if !st.repo.is_ancestor(&head, &cur_head)
-                    && let Err(e) = Repo::record_merge_parent(&wt, &head, &commit_msg)
+                    && let Err(e) = wt.record_merge_parent(&st.repo, &head, &commit_msg)
                 {
                     st.log("error", json!({ "agent": agent, "error": e.to_string() }));
                 }
@@ -4180,7 +4187,7 @@ fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
 }
 
 fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
-    let wt = st.agents[agent].worktree.clone();
+    let wt = st.agents[agent].workspace.clone();
 
     // 1. A merge is in progress: wait until all markers are gone, then commit it.
     if let Some(reason) = finish_pending_merge(st, agent) {
@@ -4188,7 +4195,7 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
     }
 
     // 2. Find a finished peer whose work conflicts textually with ours.
-    let me = match Repo::snapshot_worktree(&wt) {
+    let me = match wt.snapshot(&st.repo) {
         Ok(c) => c,
         Err(e) => {
             st.log("error", json!({ "agent": agent, "error": e.to_string() }));
@@ -4196,7 +4203,7 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
         }
     };
     let order = crate::run::merge_order(st);
-    let peers: Vec<(String, PathBuf, String)> = order
+    let peers: Vec<(String, Arc<dyn Workspace>, String)> = order
         .into_iter()
         .filter_map(|name| st.agents.get(&name))
         .filter(|p| p.name != agent && p.status == Status::Finished)
@@ -4204,10 +4211,13 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
             let head = st.repo.rev_parse(&p.branch).unwrap_or_default();
             !st.has_latest(agent, &p.name, &head)
         })
-        .map(|p| (p.name.clone(), p.worktree.clone(), p.branch.clone()))
+        .map(|p| (p.name.clone(), p.workspace.clone(), p.branch.clone()))
         .collect();
     for (peer, p_wt, p_branch) in peers {
-        let _ = Repo::commit_if_dirty(&p_wt, &format!("agent {peer}: work committed by seamlock for merging"));
+        let _ = p_wt.commit_if_dirty(
+            &st.repo,
+            &format!("agent {peer}: work committed by seamlock for merging"),
+        );
         let Ok(head) = st.repo.rev_parse(&p_branch) else {
             continue;
         };
@@ -4226,9 +4236,12 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
         }
         // If the collision is a verified pure two-sided insertion union, keep
         // both insertions cleanly instead of dumping conflict markers!
-        let _ = Repo::commit_if_dirty(&wt, &format!("seamlock: checkpoint of {agent} before merging {peer}"));
-        if let Ok(u) = Repo::merge_into_union(
-            &wt,
+        let _ = wt.commit_if_dirty(
+            &st.repo,
+            &format!("seamlock: checkpoint of {agent} before merging {peer}"),
+        );
+        if let Ok(u) = wt.merge_into_union(
+            &st.repo,
             &head,
             &format!("seamlock: union merge {peer} into {agent}"),
             &m.conflicted_files,
@@ -4251,10 +4264,8 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
             let _ = st.refresh_inner(agent, true);
             continue;
         }
-        let pre_merge_head = Repo::open(&wt)
-            .and_then(|r| r.rev_parse("HEAD"))
-            .unwrap_or_else(|_| st.agents[agent].base.clone());
-        match Repo::merge_keep_conflicts(&wt, &head, &format!("seamlock: merge {peer} into {agent}")) {
+        let pre_merge_head = wt.head(&st.repo).unwrap_or_else(|_| st.agents[agent].base.clone());
+        match wt.merge_keep_conflicts(&st.repo, &head, &format!("seamlock: merge {peer} into {agent}")) {
             Ok(out) => {
                 if let Some(a) = st.agents.get_mut(agent) {
                     a.merged_producers.insert(peer.clone());
@@ -4382,7 +4393,15 @@ pub fn hook_client(addr: &str, agent: &str, event: &str) -> i32 {
     resp.get("exit_code").and_then(Value::as_i64).unwrap_or(0) as i32
 }
 
-fn relative(root: &Path, path: &Path) -> Option<String> {
+/// Whether two agents share one tree (same local path, or the same workspace).
+fn same_tree(a: &Arc<dyn Workspace>, b: &Arc<dyn Workspace>) -> bool {
+    match (a.local_path(), b.local_path()) {
+        (Some(x), Some(y)) => x == y,
+        _ => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+    }
+}
+
+pub(crate) fn relative(root: &Path, path: &Path) -> Option<String> {
     let canon = |p: &Path| {
         let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         #[cfg(windows)]
@@ -4807,7 +4826,14 @@ mod tests {
         git(&["commit", "-q", "-m", "agent resolved merge"]);
 
         // With `pre_merge_head`, survival check MUST pass (previously failed against mutable `HEAD`).
-        let probs = check_peer_hunk_survival(&repo, &base, &pre_merge_head, &peer_head, d, &["app.py".into()]);
+        let probs = check_peer_hunk_survival(
+            &repo,
+            &base,
+            &pre_merge_head,
+            &peer_head,
+            &crate::workspace::LocalWorktree(d.to_path_buf()),
+            &["app.py".into()],
+        );
         assert!(
             probs.is_empty(),
             "expected clean survival after agent commit, got: {probs:?}"

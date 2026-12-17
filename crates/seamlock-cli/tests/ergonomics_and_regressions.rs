@@ -979,3 +979,67 @@ fn with_shared_history_an_identical_copy_of_a_peers_new_symbol_is_not_a_duplicat
         "real duplicate missed: {notice}"
     );
 }
+
+/// Ambient sessions in two worktrees that both got the same new code from
+/// `main` after the daemon started: that code is nobody's new work, so it is
+/// not a duplicate between them (a different definition still is). A session
+/// whose worktree is removed leaves the daemon.
+#[test]
+fn ambient_sessions_in_worktrees_do_not_flag_code_they_both_inherited() {
+    let run = |shared_history: bool| -> (String, String, Shared, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap().keep();
+        let root = tmp.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("app.py"), "def main():\n    return 0\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(&root).unwrap();
+        // The daemon starts here...
+        let daemon_base = repo.rev_parse("HEAD").unwrap();
+        let mut st = seamlock_cli::ambient::ambient_state(repo.clone(), daemon_base, None).unwrap();
+        st.shared_history = shared_history;
+        let shared: Shared = Arc::new(Mutex::new(st));
+        // ...then main gains a helper, and two worktrees branch off it.
+        fs::write(root.join("util.py"), "def helper(x):\n    return x * 2\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "helper"]);
+        let head = repo.rev_parse("HEAD").unwrap();
+        let wt_a = tmp.join("wt-a");
+        let wt_b = tmp.join("wt-b");
+        repo.worktree_add(&wt_a, "feat-a", &head).unwrap();
+        repo.worktree_add(&wt_b, "feat-b", &head).unwrap();
+        fs::write(wt_a.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        let out_a = post_edit(&shared, "session-a", &wt_a.join("a.py"));
+        fs::write(wt_b.join("b.py"), "def beta():\n    return 2\n").unwrap();
+        let out_b = post_edit(&shared, "session-b", &wt_b.join("b.py"));
+        (format!("{out_a}\n{out_b}"), head, shared, wt_b)
+    };
+
+    // Without the shared-history rule the inherited helper looks like both sessions' new code.
+    let (without, _, _, _) = run(false);
+    assert!(without.contains("duplicate symbol"), "control: {without}");
+
+    let (with, _, shared, wt_b) = run(true);
+    assert!(!with.contains("duplicate symbol"), "inherited code flagged: {with}");
+
+    // Two sessions each writing their own new function of the same name is
+    // still a real duplicate.
+    let wt_a = wt_b.with_file_name("wt-a");
+    fs::write(wt_a.join("c.py"), "def gamma():\n    return 'a'\n").unwrap();
+    post_edit(&shared, "session-a", &wt_a.join("c.py"));
+    fs::write(wt_b.join("c.py"), "def gamma(x):\n    return x\n").unwrap();
+    let out = post_edit(&shared, "session-b", &wt_b.join("c.py"));
+    assert!(
+        out.contains("duplicate symbol") && out.contains("gamma"),
+        "real duplicate missed: {out}"
+    );
+    let status = live::handle(&shared, "status", "Status", &json!({})).0;
+    assert!(status.contains("session-b"), "{status}");
+
+    // Removing a session's worktree ends the session.
+    fs::remove_dir_all(&wt_b).unwrap();
+    let status = live::handle(&shared, "status", "Status", &json!({})).0;
+    assert!(!status.contains("session-b"), "{status}");
+    assert!(status.contains("session-a"), "{status}");
+}

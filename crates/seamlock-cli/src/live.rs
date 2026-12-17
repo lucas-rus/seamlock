@@ -2362,6 +2362,17 @@ fn prune_stale_ambient(st: &mut State) {
     for name in stale {
         remove_ambient_agent(st, &name, Some("idle_timeout"));
     }
+    // A session whose worktree was removed has ended, whatever its last hook.
+    let removed: Vec<String> = st
+        .agents
+        .values()
+        .filter(|a| st.ambient_last_seen.contains_key(&a.name))
+        .filter(|a| a.worktree().is_some_and(|p| !p.exists()))
+        .map(|a| a.name.clone())
+        .collect();
+    for name in removed {
+        remove_ambient_agent(st, &name, Some("worktree_removed"));
+    }
 }
 
 fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {

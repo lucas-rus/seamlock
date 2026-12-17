@@ -142,17 +142,7 @@ pub fn serve_daemon(repo_path: &Path) -> Result<()> {
     // sessions are never replayed as active in Live Watch.
     let _ = std::fs::write(&events_path, "");
 
-    let mut state = State::new(
-        repo,
-        base.clone(),
-        Mode::Enforce,
-        Some(&events_path),
-        Duration::from_secs(30),
-    )?;
-    state.ambient = true;
-    state.contracts = true;
-    state.regions = true;
-    state.enforce_gate = false;
+    let state = ambient_state(repo, base.clone(), Some(&events_path))?;
     let shared = Arc::new(Mutex::new(state));
 
     let started_at = SystemTime::now()
@@ -313,6 +303,22 @@ pub fn sanitize_slot(raw: &str) -> String {
 /// Create or reuse an isolated linked git worktree at
 /// `<repo>/.seamlock/worktrees/<slot>` on branch `seamlock/pair/<slot>`,
 /// sharing the same `.git` common dir and local ambient daemon.
+/// The engine state of a repository's ambient daemon: every interactive
+/// session in any of the repository's worktrees joins it on its first hook.
+pub fn ambient_state(repo: Repo, base: String, events: Option<&Path>) -> Result<State> {
+    let mut state = State::new(repo, base, Mode::Enforce, events, Duration::from_secs(30))?;
+    state.ambient = true;
+    state.contracts = true;
+    state.regions = true;
+    state.enforce_gate = false;
+    // Sessions in different worktrees of the repository share history beyond
+    // the daemon's base (a branch that merged main, two branches off the same
+    // commit): code they both inherited is nobody's new work, so it is never
+    // reported as a duplicate or a contended change between them.
+    state.shared_history = true;
+    Ok(state)
+}
+
 pub fn ensure_pair_worktree(repo_path: &Path, raw_slot: &str) -> Result<(PathBuf, String)> {
     let (_, worktree_root, common_dir) =
         repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;

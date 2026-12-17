@@ -639,6 +639,8 @@ impl LiveSnap {
 #[derive(Clone, Debug)]
 struct RepoEntry {
     name: String,
+    /// The repository the hub was started in.
+    active: bool,
     path: PathBuf,
     display_path: String,
     branch: Option<String>,
@@ -646,8 +648,8 @@ struct RepoEntry {
     working_agents: usize,
 }
 
-/// Count currently working agents in a repo (active swarm runs + live ambient sessions).
-fn repo_working_agents(root: &Path, daemon: Option<&ambient::DaemonInfo>) -> usize {
+/// Agents of swarm runs that are running right now in the working tree at `root`.
+fn tree_swarm_agents(root: &Path) -> usize {
     let mut swarm_agents = 0usize;
     let is_fresh_run = |dir: &Path| -> bool {
         !dir.join("report.md").exists()
@@ -690,7 +692,12 @@ fn repo_working_agents(root: &Path, daemon: Option<&ambient::DaemonInfo>) -> usi
         }
     }
 
-    let daemon_sessions = daemon
+    swarm_agents
+}
+
+/// Live ambient sessions of a repository's daemon (one daemon serves all of its worktrees).
+fn daemon_sessions(daemon: Option<&ambient::DaemonInfo>) -> usize {
+    daemon
         .and_then(|info| crate::live::daemon_request(&info.addr, "status", "Status", &serde_json::json!({})).ok())
         .and_then(|v| {
             v.get("agents").and_then(|a| {
@@ -699,13 +706,7 @@ fn repo_working_agents(root: &Path, daemon: Option<&ambient::DaemonInfo>) -> usi
                     .or_else(|| a.as_object().map(serde_json::Map::len))
             })
         })
-        .unwrap_or(0);
-
-    if swarm_agents > 0 {
-        swarm_agents
-    } else {
-        daemon_sessions
-    }
+        .unwrap_or(0)
 }
 
 fn user_home() -> Option<PathBuf> {
@@ -832,20 +833,57 @@ fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
         }
     }
 
-    let active_root = ambient::repo_identity(cwd).map(|(_, r, _)| std::fs::canonicalize(&r).unwrap_or(r));
+    let active_key = ambient::repo_identity(cwd).map(|(k, _, _)| k);
 
-    let mut items: Vec<RepoEntry> = roots
+    // One row per repository: the worktrees of a repository share its git
+    // directory (and its daemon), so they are grouped under the main checkout
+    // and their running agents are counted together.
+    struct Group {
+        key: Option<String>,
+        main: PathBuf,
+        trees: Vec<PathBuf>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for path in roots {
+        let ident = ambient::repo_identity(&path);
+        let key = ident.as_ref().map(|(k, _, _)| k.clone());
+        let main = ident
+            .as_ref()
+            .and_then(|(_, _, common)| {
+                let parent = common.parent()?;
+                (common.file_name().is_some_and(|n| n == ".git") && parent.join(".git").is_dir())
+                    .then(|| parent.to_path_buf())
+            })
+            .unwrap_or_else(|| path.clone());
+        match groups.iter_mut().find(|g| key.is_some() && g.key == key) {
+            Some(g) => g.trees.push(path),
+            None => groups.push(Group {
+                key,
+                main,
+                trees: vec![path],
+            }),
+        }
+    }
+
+    let mut items: Vec<RepoEntry> = groups
         .into_iter()
         .take(40)
-        .map(|path| {
+        .map(|g| {
+            let path = g.main;
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("repo").to_owned();
             let display_path = shorten_home(&path);
             let branch = git_branch(&path);
-            let daemon = ambient::repo_identity(&path).and_then(|(k, _, _)| ambient::read_live_daemon(&k));
+            let daemon = g.key.as_deref().and_then(ambient::read_live_daemon);
             let running = daemon.is_some();
-            let working_agents = repo_working_agents(&path, daemon.as_ref());
+            let swarm: usize = g.trees.iter().map(|t| tree_swarm_agents(t)).sum();
+            let working_agents = if swarm > 0 {
+                swarm
+            } else {
+                daemon_sessions(daemon.as_ref())
+            };
             RepoEntry {
                 name,
+                active: active_key.is_some() && g.key == active_key,
                 path,
                 display_path,
                 branch,
@@ -856,10 +894,8 @@ fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
         .collect();
 
     items.sort_by(|a, b| {
-        let a_act = active_root.as_ref().is_some_and(|r| r == &a.path);
-        let b_act = active_root.as_ref().is_some_and(|r| r == &b.path);
-        b_act
-            .cmp(&a_act)
+        b.active
+            .cmp(&a.active)
             .then_with(|| (b.working_agents > 0).cmp(&(a.working_agents > 0)))
             .then_with(|| b.working_agents.cmp(&a.working_agents))
             .then_with(|| b.running.cmp(&a.running))
@@ -3503,6 +3539,55 @@ fn restart_into_updated_cli(fallback_exe: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktrees_of_a_repository_are_one_row_opening_the_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let main = root.join("app");
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        std::fs::write(main.join("a.txt"), "a").unwrap();
+        git(&main, &["add", "."]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        git(&main, &["worktree", "add", "-q", "-b", "feature", "../app-feature"]);
+        git(&main, &["worktree", "add", "-q", "-b", "fix", "../app-fix"]);
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q"]);
+
+        let mine: Vec<_> = scan_repos(&root)
+            .into_iter()
+            .filter(|r| r.path.starts_with(&root))
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(mine.len(), 2, "{mine:?}");
+        assert!(mine.contains(&main), "{mine:?}");
+        assert!(mine.contains(&other), "{mine:?}");
+    }
 
     #[test]
     fn semver_comparison_and_install_method_detection_work() {

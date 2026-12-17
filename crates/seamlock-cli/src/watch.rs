@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -67,6 +67,8 @@ pub struct AgentView {
     pub last: f64,
     /// What its finished work adds (tables, routes, code), newest last.
     pub built: Vec<String>,
+    /// Where it works (branch, or its worktree's folder on a detached head).
+    pub place: Option<String>,
 }
 
 /// Ambient sessions idle longer than this (15 minutes) are hidden from Live Watch
@@ -163,8 +165,19 @@ impl WatchState {
             "session_join" => {
                 let who = s(&d, "agent");
                 let branch = d.get("branch").and_then(Value::as_str).unwrap_or("");
+                let folder = d
+                    .get("worktree")
+                    .and_then(Value::as_str)
+                    .and_then(|w| Path::new(w).file_name())
+                    .map(|f| f.to_string_lossy().into_owned());
+                let place = match branch {
+                    "" | "HEAD" => folder,
+                    b => Some(b.to_owned()),
+                };
                 self.ambient_sessions.insert(who.clone());
-                self.agent(&who, t).state = AgentState::Working;
+                let a = self.agent(&who, t);
+                a.state = AgentState::Working;
+                a.place = place;
                 if branch.is_empty() {
                     self.say(t, format!("joined    {who} connected"));
                 } else {
@@ -708,6 +721,9 @@ pub fn render_view(st: &WatchState, title: &str, view: &View) -> String {
     let mut gone: Vec<String> = Vec::new();
     let mut stalled: Vec<(String, u64)> = Vec::new();
     let mut rows: Vec<(String, Option<String>, bool)> = Vec::new(); // (row, detail, finished)
+    // Agents in separate worktrees of the repository: each row says where it works.
+    let places: BTreeSet<&str> = visible_agents.iter().filter_map(|(_, a)| a.place.as_deref()).collect();
+    let show_place = places.len() > 1;
     for (name, a) in visible_agents {
         let is_idle_ambient =
             st.ambient_sessions.contains(name) && a.state == AgentState::Working && (now - a.last) > QUIET_SECS;
@@ -734,7 +750,7 @@ pub fn render_view(st: &WatchState, title: &str, view: &View) -> String {
             AgentState::Working | AgentState::Checking => "●",
         };
         let edits = a.edits.max(st.activity.get(name).map_or(0, |x| x.edits));
-        let counters: Vec<String> = [
+        let mut counters: Vec<String> = [
             (edits, "edits"),
             (a.notices, "notices"),
             (a.blocks, "blocks"),
@@ -754,6 +770,9 @@ pub fn render_view(st: &WatchState, title: &str, view: &View) -> String {
             format!("{n} {l}")
         })
         .collect();
+        if show_place && let Some(p) = &a.place {
+            counters.push(format!("on {p}"));
+        }
         let counters = counters.join(" · ");
         // "  ✻ name  state ...  counters"
         let fixed = 2 + 2 + name_w + 2;
@@ -1065,6 +1084,23 @@ mod tests {
             st.apply(l);
         }
         st
+    }
+
+    #[test]
+    fn agents_in_separate_worktrees_say_where_they_work() {
+        let st = fold(&[
+            r#"{"t":1.0,"event":"session_join","data":{"agent":"claude-1","worktree":"/r/app","branch":"main"}}"#,
+            r#"{"t":1.0,"event":"session_join","data":{"agent":"claude-2","worktree":"/r/app-fix","branch":"HEAD"}}"#,
+        ]);
+        let screen = render(&st, "app", false);
+        assert!(screen.contains("on main"), "{screen}");
+        assert!(screen.contains("on app-fix"), "{screen}");
+        // All in one place: no label.
+        let one = fold(&[
+            r#"{"t":1.0,"event":"session_join","data":{"agent":"claude-1","worktree":"/r/app","branch":"main"}}"#,
+            r#"{"t":1.0,"event":"session_join","data":{"agent":"claude-2","worktree":"/r/app","branch":"main"}}"#,
+        ]);
+        assert!(!render(&one, "app", false).contains("on main"));
     }
 
     #[test]

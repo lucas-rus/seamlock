@@ -716,20 +716,7 @@ pub fn auto_hook_client(event: &str, explicit_agent: Option<&str>) -> i32 {
     };
 
     let wt_name = worktree_root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
-    let agent = explicit_agent
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            input
-                .get("session_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let short: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).take(4).collect();
-                    format!("{wt_name}-{short}")
-                })
-        })
-        .unwrap_or_else(|| format!("{wt_name}-session"));
+    let agent = derive_ambient_agent_name(wt_name, &input, explicit_agent);
 
     let Ok(mut stream) = TcpStream::connect(&info.addr) else {
         return 0;
@@ -751,6 +738,83 @@ pub fn auto_hook_client(event: &str, explicit_agent: Option<&str>) -> i32 {
         println!("{out}");
     }
     resp.get("exit_code").and_then(Value::as_i64).unwrap_or(0) as i32
+}
+
+fn detect_ambient_client(input: &Value, session_id: Option<&str>) -> Option<&'static str> {
+    if let Some(raw) = input
+        .get("client")
+        .or_else(|| input.get("tool"))
+        .and_then(Value::as_str)
+    {
+        let lc = raw.to_ascii_lowercase();
+        if lc.contains("opencode") {
+            return Some("opencode");
+        }
+        if lc.contains("claude") {
+            return Some("claude");
+        }
+        if lc.contains("cursor") {
+            return Some("cursor");
+        }
+        if lc.contains("codex") {
+            return Some("codex");
+        }
+        if lc.contains("gemini") {
+            return Some("gemini");
+        }
+        if lc.contains("windsurf") {
+            return Some("windsurf");
+        }
+    }
+    if session_id.is_some_and(|s| s.starts_with("ses_")) || std::env::var_os("OPENCODE").is_some() {
+        return Some("opencode");
+    }
+    if input
+        .get("transcript_path")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p.contains(".claude"))
+        || input.get("hook_event_name").is_some()
+        || std::env::var_os("CLAUDECODE").is_some()
+        || std::env::var_os("CLAUDE_CODE_ENTRYPOINT").is_some()
+    {
+        return Some("claude");
+    }
+    if std::env::var_os("CURSOR_AGENT").is_some() || std::env::var_os("CURSOR_TRACE_ID").is_some() {
+        return Some("cursor");
+    }
+    if std::env::var_os("CODEX_CI").is_some() || std::env::var_os("CODEX_SANDBOX").is_some() {
+        return Some("codex");
+    }
+    if std::env::var_os("GEMINI_CLI").is_some() {
+        return Some("gemini");
+    }
+    if std::env::var_os("WINDSURF").is_some() {
+        return Some("windsurf");
+    }
+    None
+}
+
+pub(crate) fn derive_ambient_agent_name(wt_name: &str, input: &Value, explicit_agent: Option<&str>) -> String {
+    if let Some(a) = explicit_agent.filter(|s| !s.is_empty()) {
+        return a.to_owned();
+    }
+    let sid = input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let prefix = detect_ambient_client(input, sid).unwrap_or(wt_name);
+    match sid {
+        Some(s) => {
+            let trimmed = s.strip_prefix("ses_").unwrap_or(s);
+            let short: String = trimmed.chars().filter(|c| c.is_ascii_alphanumeric()).take(4).collect();
+            if short.is_empty() {
+                format!("{prefix}-session")
+            } else {
+                format!("{prefix}-{short}")
+            }
+        }
+        None => format!("{prefix}-session"),
+    }
 }
 
 /// Compact 1-line status indicator for editor status bars (e.g. Claude Code `statusLine`).
@@ -970,5 +1034,25 @@ mod team_checkout_tests {
         assert!(!coordinated_by_a_team(dir.path()), "a bare folder is not a team");
         std::fs::write(dir.path().join(".seamlock/team/team.json"), "{}").unwrap();
         assert!(coordinated_by_a_team(dir.path()));
+    }
+
+    #[test]
+    fn derives_opencode_and_claude_names_from_hook_payloads() {
+        use super::derive_ambient_agent_name;
+        use serde_json::json;
+
+        let oc = json!({ "session_id": "ses_d4e1f9a2" });
+        assert_eq!(derive_ambient_agent_name("Albert", &oc, None), "opencode-d4e1");
+
+        let claude = json!({
+            "session_id": "cb86a123-4567-89ab",
+            "transcript_path": "/Users/a/.claude/projects/foo/cb86.jsonl"
+        });
+        assert_eq!(derive_ambient_agent_name("Albert", &claude, None), "claude-cb86");
+
+        let fallback = json!({ "session_id": "abcd1234" });
+        assert_eq!(derive_ambient_agent_name("Albert", &fallback, None), "Albert-abcd");
+
+        assert_eq!(derive_ambient_agent_name("Albert", &oc, Some("custom")), "custom");
     }
 }

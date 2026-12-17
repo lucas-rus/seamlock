@@ -2,6 +2,15 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.43] - 2026-12-18
+
+### Fixed
+- **Ambient sessions: no false notices from history the session didn't write.** A session's base is now the newest commit it shares with the main checkout, so commits made on `main` after the daemon started are nobody's work (before: every such commit counted as the session's own changes, and sessions in separate worktrees flagged each other with duplicate symbols).
+- **A file that briefly doesn't parse no longer removes its symbols.** Symbols missing from a partial parse are kept from the session's previous parse of the file (or the base), so a half-typed edit never publishes "symbol removed".
+- **An undone contract change is withdrawn.** When a session goes back to the base contract, its published change is withdrawn; sessions that were told about it get a "contract change undone" notice instead of a stale one.
+- **Rust lint, doc and hint attributes are not part of a contract.** `#[allow]`, `#[doc]`, `#[inline]`, `#[must_use]`, `#[deprecated]`, `clippy::*` and similar no longer count as breaking changes; `cfg`, `derive`, `repr` and others still do.
+- **The daemon drops cached revisions nobody uses** when a session ends.
+
 ## [0.4.42] - 2026-12-16
 
 ### Changed

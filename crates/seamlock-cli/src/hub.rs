@@ -3543,8 +3543,16 @@ mod tests {
     #[test]
     fn worktrees_of_a_repository_are_one_row_opening_the_main_checkout() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let main = root.join("app");
+        let root = tmp.path().to_path_buf();
+        // Unique folder names: paths are compared by name, since canonical
+        // paths are spelled differently on Windows (`\\?\` prefix).
+        let tag = root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches('.')
+            .to_owned();
+        let main = root.join(format!("{tag}-app"));
         let git = |dir: &Path, args: &[&str]| {
             let ok = std::process::Command::new("git")
                 .arg("-C")
@@ -3573,20 +3581,33 @@ mod tests {
                 "init",
             ],
         );
-        git(&main, &["worktree", "add", "-q", "-b", "feature", "../app-feature"]);
-        git(&main, &["worktree", "add", "-q", "-b", "fix", "../app-fix"]);
-        let other = root.join("other");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                &format!("../{tag}-app-feature"),
+            ],
+        );
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "fix", &format!("../{tag}-app-fix")],
+        );
+        let other = root.join(format!("{tag}-other"));
         std::fs::create_dir_all(&other).unwrap();
         git(&other, &["init", "-q"]);
 
-        let mine: Vec<_> = scan_repos(&root)
+        let mine: Vec<String> = scan_repos(&root)
             .into_iter()
-            .filter(|r| r.path.starts_with(&root))
-            .map(|r| r.path)
+            .filter_map(|r| r.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .filter(|n| n.starts_with(&tag))
             .collect();
         assert_eq!(mine.len(), 2, "{mine:?}");
-        assert!(mine.contains(&main), "{mine:?}");
-        assert!(mine.contains(&other), "{mine:?}");
+        assert!(mine.contains(&format!("{tag}-app")), "{mine:?}");
+        assert!(mine.contains(&format!("{tag}-other")), "{mine:?}");
     }
 
     #[test]

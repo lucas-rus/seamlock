@@ -150,7 +150,12 @@ fn handle(s: TcpStream, latest: &Mutex<String>) {
         while r.read_line(&mut line).is_ok_and(|n| n > 2) {
             total_hdr_bytes += line.len();
             if total_hdr_bytes > 8192 {
-                respond(s, "431 Request Header Fields Too Large", "text/plain", b"headers too large");
+                respond(
+                    s,
+                    "431 Request Header Fields Too Large",
+                    "text/plain",
+                    b"headers too large",
+                );
                 return;
             }
             if let Some((k, v)) = line.split_once(':')

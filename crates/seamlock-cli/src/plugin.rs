@@ -288,8 +288,8 @@ fn install_teams_plugin() -> Result<PathBuf> {
     }
 
     let extracted = tmp.path().join("seamlock-teams");
-    let meta = std::fs::symlink_metadata(&extracted)
-        .context("extracted archive did not contain `seamlock-teams` binary")?;
+    let meta =
+        std::fs::symlink_metadata(&extracted).context("extracted archive did not contain `seamlock-teams` binary")?;
     if !meta.file_type().is_file() {
         bail!("extracted `seamlock-teams` entry is not a regular file");
     }

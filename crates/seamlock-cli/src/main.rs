@@ -418,7 +418,8 @@ enum Command {
     /// Compact status badge for editor status bars (e.g. Claude Code statusLine).
     #[command(hide = true)]
     Statusline,
-    #[command(hide = true)]
+    /// The help comes from the plugin, so `--help` is passed through to it.
+    #[command(hide = true, disable_help_flag = true)]
     Teams {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,

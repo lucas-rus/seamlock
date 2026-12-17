@@ -1260,3 +1260,71 @@ fn a_teammates_later_work_is_handed_over_again() {
     let b_head = repo.rev_parse("b/b").unwrap();
     assert!(repo.is_ancestor(&a_head, &b_head), "a's latest commit is in b's branch");
 }
+
+/// `finish_without_waiting`: an agent is never held while its producer still runs:
+/// one nudge (outside its turn budget), then it may finish.
+#[test]
+fn finish_without_waiting_nudges_once_for_a_running_producer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("m.py"), "def g(x):\n    return x\n").unwrap();
+    fs::write(root.join("u.py"), "from m import g\n\n\ndef c():\n    return g(1)\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(
+        repo.clone(),
+        base.clone(),
+        Mode::Enforce,
+        None,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    st.finish_without_waiting = true;
+    let mut wts = Vec::new();
+    for name in ["producer", "consumer"] {
+        let wt = tmp.path().join("wt").join(name);
+        repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+        st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+        wts.push(wt);
+    }
+    let shared: Shared = Arc::new(Mutex::new(st));
+    // The consumer reads and uses g; the producer (still working) makes y required.
+    let input = |agent: &str, wt: &Path, f: &str, tool: &str| json!({ "session_id": format!("s-{agent}"), "tool_name": tool, "tool_input": { "file_path": wt.join(f).to_string_lossy() } });
+    live::handle(
+        &shared,
+        "consumer",
+        "PostToolUse",
+        &input("consumer", &wts[1], "m.py", "Read"),
+    );
+    fs::write(wts[1].join("u.py"), "from m import g\n\n\ndef c():\n    return g(2)\n").unwrap();
+    live::handle(
+        &shared,
+        "consumer",
+        "PostToolUse",
+        &input("consumer", &wts[1], "u.py", "Edit"),
+    );
+    fs::write(wts[0].join("m.py"), "def g(x, y):\n    return x + y\n").unwrap();
+    live::handle(
+        &shared,
+        "producer",
+        "PostToolUse",
+        &input("producer", &wts[0], "m.py", "Edit"),
+    );
+
+    let t0 = std::time::Instant::now();
+    let first = stop(&shared, "consumer");
+    let second = stop(&shared, "consumer");
+    assert!(t0.elapsed() < Duration::from_secs(10), "no waiting: {:?}", t0.elapsed());
+    let r = first.expect("the consumer is nudged once to adapt to the published contract");
+    assert!(r.contains("still working"), "{r}");
+    assert_eq!(second, None, "nudged once, then it may finish");
+    assert_eq!(
+        shared.lock().unwrap().agents["consumer"].stats.gate_blocks,
+        0,
+        "the nudge does not use up the turn budget"
+    );
+}

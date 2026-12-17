@@ -145,6 +145,11 @@ pub struct AgentInfo {
     /// The last non-conforming verdict (contracts and their problems), for
     /// the lean progress rule.
     pub last_nonconforming: Option<String>,
+    /// The last `duplicate_symbol`/`contended` block and how many times in a
+    /// row it repeated on the same snapshot (the loop breaker in `stop`).
+    pub last_contended: Option<(String, u32)>,
+    /// The agent whose work took this one's over (`State::take_over`).
+    pub taken_over_by: Option<String>,
     /// When the agent last finished (a run-wide sequence number): branches are
     /// integrated in this order with --lean (see `run::integration_order`).
     pub finish_seq: Option<u64>,
@@ -178,6 +183,9 @@ fn build_snapshot(repo: &Repo, rev: &str) -> Result<Arc<Snapshot>> {
 struct RefreshInputs {
     repo: Repo,
     wt: Arc<dyn Workspace>,
+    /// A snapshot of the tree already in the repository (taken by the
+    /// embedder); `None` takes one through the workspace.
+    precomputed_snap: Option<String>,
     base: String,
     orig_base: String,
     merged_revs: BTreeMap<String, String>,
@@ -186,6 +194,8 @@ struct RefreshInputs {
     contracts: bool,
     overlap_warnings: bool,
     overlap_peers: Vec<(String, String)>,
+    /// Peers' latest snapshots, when `State::shared_history` is on.
+    history_peers: Vec<(String, String)>,
 }
 
 struct ComputedRefresh {
@@ -197,6 +207,11 @@ struct ComputedRefresh {
     file_statuses: Option<Vec<seamlock_git::ChangedFile>>,
     overlap_hits: Vec<(String, String)>,
     new_revisions: Vec<(String, Arc<Snapshot>)>,
+    /// `(peer, merge-base snapshot)` for peers this tree shares git history
+    /// with beyond the run's base (`State::shared_history`).
+    shared_ancestry_snaps: Vec<(String, Arc<Snapshot>)>,
+    /// Peers whose latest snapshot is already an ancestor of this tree.
+    merged_ancestor_peers: Vec<String>,
 }
 
 /// Pure read-only git + AST indexing work for [`State::refresh_inner`] and
@@ -205,6 +220,7 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
     let RefreshInputs {
         repo,
         wt,
+        precomputed_snap,
         base,
         orig_base,
         merged_revs,
@@ -213,9 +229,13 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         contracts,
         overlap_warnings,
         overlap_peers,
+        history_peers,
     } = inputs;
 
-    let snap_commit = wt.snapshot(&repo)?;
+    let snap_commit = match precomputed_snap {
+        Some(s) => s,
+        None => wt.snapshot(&repo)?,
+    };
     let mut new_revisions: Vec<(String, Arc<Snapshot>)> = Vec::new();
     let mut get_snap = |rev: &str| -> Result<Arc<Snapshot>> {
         if let Some(s) = cached.get(rev) {
@@ -325,6 +345,30 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         }
     }
 
+    // Shared history: commits this tree got from a peer outside the engine's
+    // hand-offs (a `git pull` or `git merge` of the peer's branch).
+    let mut shared_ancestry_snaps = Vec::new();
+    let mut merged_ancestor_peers = Vec::new();
+    if contracts {
+        for (peer, psnap) in history_peers {
+            if psnap != orig_base
+                && psnap != base
+                && !repo.is_ancestor(&psnap, &orig_base)
+                && repo.is_ancestor(&psnap, &snap_commit)
+            {
+                merged_ancestor_peers.push(peer.clone());
+            }
+            if let Ok(mb) = repo.merge_base(&snap_commit, &psnap)
+                && mb != orig_base
+                && mb != base
+                && !repo.is_ancestor(&mb, &orig_base)
+                && let Ok(mb_snap) = get_snap(&mb)
+            {
+                shared_ancestry_snaps.push((peer, mb_snap));
+            }
+        }
+    }
+
     Ok(ComputedRefresh {
         base,
         snap_commit,
@@ -334,6 +378,8 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         file_statuses,
         overlap_hits,
         new_revisions,
+        shared_ancestry_snaps,
+        merged_ancestor_peers,
     })
 }
 
@@ -434,6 +480,23 @@ pub struct State {
     base_failures: HashMap<String, Option<BTreeSet<String>>>,
     /// The check's output on the base commit, normalised (`check_fingerprint`).
     base_outputs: HashMap<String, String>,
+    /// Never hold an agent at the finish gate while a peer it waits for is
+    /// still working: it finishes with what it has, and whoever finishes later
+    /// reconciles (the hand-off when they finish; `resume_due` reopens an
+    /// agent only once its producer has finished and only if that breaks it).
+    /// For agents that may take very long, where waiting would stall others.
+    pub finish_without_waiting: bool,
+    /// Agents may bring each other's commits in themselves (`git pull`,
+    /// `git merge`): symbols and added files that reached a tree through
+    /// shared git history, or that are identical to their definer's current
+    /// version, are not reported as second definitions, and a peer whose
+    /// snapshot is already in the tree counts as merged.
+    pub shared_history: bool,
+    /// Agents told once to adapt to a producer that was still running
+    /// (`finish_without_waiting`).
+    pub(crate) producer_nudged: BTreeSet<String>,
+    /// Region reopen attempts already made: `(agent, producer, producer head)`.
+    pub(crate) region_resume_tried: BTreeSet<(String, String, String)>,
     /// Ambient interactive mode: dynamically register unknown agent sessions
     /// from hook payloads (`cwd` / `file_path`) so standalone terminals & IDE
     /// agents coordinate without `seamlock run`.
@@ -450,6 +513,8 @@ pub struct State {
     revisions: HashMap<String, Arc<Snapshot>>,
     log: Option<std::fs::File>,
     started: Instant,
+    /// Called with every logged event (`set_event_hook`).
+    on_event: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -472,7 +537,97 @@ pub struct PeerIntent {
     pub updated_ms: i64,
 }
 
+/// What the finish gate would say for an agent right now, without changing
+/// anything (`State::inspect_gate`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GateInspection {
+    pub agent: String,
+    pub ok: bool,
+    pub stale: Vec<StaleDetail>,
+    pub contended: Vec<ContendedDetail>,
+    pub duplicates: Vec<DuplicateDetail>,
+    pub region_conflicts: Vec<RegionOverlapDetail>,
+    pub pending_conflicts: Vec<String>,
+    pub available_handoffs: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StaleDetail {
+    pub symbol: String,
+    pub version: u64,
+    pub by: Option<String>,
+    pub producer_status: Option<String>,
+    pub producer_merged: bool,
+    pub after: Option<String>,
+    pub problems: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContendedDetail {
+    pub symbol: String,
+    pub owner: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DuplicateDetail {
+    pub symbol: String,
+    pub owner: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegionOverlapDetail {
+    pub peer: String,
+    pub peer_status: String,
+    pub owner: String,
+    pub files: Vec<String>,
+    pub auto_unionable: bool,
+}
+
 pub type Shared = Arc<Mutex<State>>;
+
+/// The engine's switches (see the fields of [`State`] of the same names), set
+/// together with [`State::apply`]. `Default` is what `State::new` sets.
+#[derive(Clone, Debug)]
+pub struct StateOptions {
+    pub peer_merge: bool,
+    pub contracts: bool,
+    pub regions: bool,
+    pub file_leases: bool,
+    pub overlap_warnings: bool,
+    pub all_contracts: bool,
+    pub deliver_notices: bool,
+    pub enforce_gate: bool,
+    pub publish_debounce: Duration,
+    pub together: Option<String>,
+    pub type_check: bool,
+    pub lean: bool,
+    pub silent_waits: bool,
+    pub finish_without_waiting: bool,
+    pub shared_history: bool,
+}
+
+impl Default for StateOptions {
+    fn default() -> Self {
+        StateOptions {
+            peer_merge: false,
+            contracts: true,
+            regions: false,
+            file_leases: false,
+            overlap_warnings: false,
+            all_contracts: false,
+            deliver_notices: true,
+            enforce_gate: true,
+            publish_debounce: Duration::ZERO,
+            together: None,
+            type_check: false,
+            lean: false,
+            silent_waits: false,
+            finish_without_waiting: false,
+            shared_history: false,
+        }
+    }
+}
 
 impl State {
     pub fn new(repo: Repo, base: String, mode: Mode, log_path: Option<&Path>, max_wait: Duration) -> Result<Self> {
@@ -520,6 +675,10 @@ impl State {
             type_check: false,
             lean: false,
             ambient: false,
+            finish_without_waiting: false,
+            shared_history: false,
+            producer_nudged: BTreeSet::new(),
+            region_resume_tried: BTreeSet::new(),
             ambient_last_seen: BTreeMap::new(),
             messages: Vec::new(),
             next_msg_id: 0,
@@ -528,15 +687,440 @@ impl State {
             revisions: HashMap::new(),
             log,
             started: Instant::now(),
+            on_event: None,
         })
     }
 
-    pub fn add_agent(&mut self, name: &str, worktree: PathBuf, branch: String, task: &str) {
-        self.add_agent_with(name, Arc::new(LocalWorktree(worktree)), branch, task);
+    /// Call `hook` with every event the engine logs (the same JSON as a line
+    /// of the event log), for a program that embeds the engine.
+    pub fn set_event_hook(&mut self, hook: Arc<dyn Fn(Value) + Send + Sync>) {
+        self.on_event = Some(hook);
     }
 
-    /// Add an agent whose tree is any [`Workspace`].
-    pub fn add_agent_with(&mut self, name: &str, workspace: Arc<dyn Workspace>, branch: String, task: &str) {
+    /// Replace the contract directory (one saved earlier by the embedder).
+    pub fn restore_directory(&mut self, dir: Directory) {
+        self.dir = dir;
+    }
+
+    /// The session to resume `agent` in (`resume_due` resumes only agents
+    /// that have one). Hooks set it from their input; a caller that starts
+    /// the agent itself sets it here.
+    pub fn set_session(&mut self, agent: &str, session_id: Option<String>) {
+        if let Some(a) = self.agents.get_mut(agent) {
+            a.session_id = session_id.filter(|s| !s.is_empty());
+        }
+    }
+
+    /// Mark `agent` finished without touching its tree: an agent whose
+    /// session the caller ends itself (assigns its finish order, releases its
+    /// leases, logs `finished`).
+    pub fn mark_finished_without_commit(&mut self, agent: &str) {
+        self.finishes += 1;
+        let seq = self.finishes;
+        if let Some(a) = self.agents.get_mut(agent) {
+            a.status = Status::Finished;
+            a.finish_seq = Some(seq);
+        }
+        self.dir.release(&AgentId::new(agent));
+        let merged = self
+            .agents
+            .get(agent)
+            .map(|a| a.merged_producers.clone())
+            .unwrap_or_default();
+        self.log(
+            "finished",
+            json!({ "agent": agent, "interactive": true, "seq": seq, "merged": merged }),
+        );
+    }
+
+    /// Restore an agent's finish order and the peers merged into it, as the
+    /// `finished` event logged them (when the engine's state is rebuilt from
+    /// its log). The integration order follows them.
+    pub fn restore_progress(&mut self, agent: &str, finish_seq: Option<u64>, merged: &[String]) {
+        if let Some(a) = self.agents.get_mut(agent) {
+            a.finish_seq = finish_seq;
+            a.merged_producers.extend(merged.iter().cloned());
+        }
+        if let Some(s) = finish_seq {
+            self.finishes = self.finishes.max(s);
+        }
+    }
+
+    /// Refresh an agent from a snapshot commit of its tree that is already in
+    /// `self.repo` (no call to its workspace), then run region detection if
+    /// enabled.
+    pub fn refresh_from_snapshot(&mut self, agent: &str, snap_commit: &str, force_publish: bool) -> Result<()> {
+        let mut inputs = self.collect_refresh_inputs(agent)?;
+        inputs.precomputed_snap = Some(snap_commit.to_owned());
+        let computed = compute_refresh(inputs)?;
+        self.apply_computed_refresh(agent, force_publish, computed);
+        if self.regions && self.mode == Mode::Enforce {
+            crate::regions::after_edit(self, agent);
+        }
+        Ok(())
+    }
+
+    /// Record read interest for a relative path and optional line range.
+    pub fn observe_read_path(&mut self, agent: &str, rel_path: &str, offset: u32, limit: u32) {
+        let Some(a) = self.agents.get(agent) else { return };
+        let base = a.base.clone();
+        let symbols = match &a.index {
+            Some(ix) => ix.symbols_in_lines(rel_path, offset.max(1), offset.max(1).saturating_add(limit)),
+            None => match self.revisions.get(&base) {
+                Some(s) => s
+                    .index
+                    .symbols_in_lines(rel_path, offset.max(1), offset.max(1).saturating_add(limit)),
+                None => match self.revision(&base) {
+                    Ok(s) => s
+                        .index
+                        .symbols_in_lines(rel_path, offset.max(1), offset.max(1).saturating_add(limit)),
+                    Err(_) => vec![],
+                },
+            },
+        };
+        if let Some(a) = self.agents.get_mut(agent) {
+            a.touched_files.insert(rel_path.to_owned());
+        }
+        if symbols.is_empty() || !self.contracts {
+            return;
+        }
+        let n = symbols.len();
+        let notices = self.dir.observe_reads(&AgentId::new(agent), symbols);
+        self.log("read", json!({ "agent": agent, "path": rel_path, "symbols": n }));
+        self.route(notices);
+    }
+
+    /// Take all pending notices (contract, region and file-layer) for an
+    /// agent, as text, for an embedder that delivers them itself.
+    pub fn drain_notices(&mut self, agent: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        if self.contracts
+            && let Some(t) = self.render_outbox(agent)
+        {
+            parts.push(t);
+        }
+        if self.regions
+            && let Some(a) = self.agents.get_mut(agent)
+        {
+            parts.append(&mut a.region_notes);
+        }
+        if let Some(a) = self.agents.get_mut(agent)
+            && !a.file_notes.is_empty()
+        {
+            let notes = std::mem::take(&mut a.file_notes);
+            a.stats.notices_delivered += notes.len() as u32;
+            parts.extend(notes);
+        }
+        parts
+    }
+
+    /// What the finish gate would say for `agent` now, without holding it or
+    /// changing its tree.
+    pub fn inspect_gate(&mut self, agent: &str) -> GateInspection {
+        let id = AgentId::new(agent);
+        let mut out = GateInspection {
+            agent: agent.to_owned(),
+            ok: true,
+            ..Default::default()
+        };
+        let Some(a_snap) = self.agents.get(agent).and_then(|a| a.snapshot.clone()) else {
+            out.summary = "no edits recorded yet".into();
+            return out;
+        };
+        if let Some(a) = self.agents.get(agent) {
+            out.pending_conflicts = a.pending_conflicts.clone();
+        }
+        let gate = self.dir.finish_gate(&id);
+        for b in gate.blockers {
+            match b {
+                seamlock_core::Blocker::Stale { symbol, version } => {
+                    let by = self.dir.published_by(&symbol).map(|x| x.0.clone());
+                    let producer_status = by
+                        .as_deref()
+                        .and_then(|p| self.agents.get(p))
+                        .map(|p| format!("{:?}", p.status).to_lowercase());
+                    let producer_merged = by
+                        .as_deref()
+                        .is_none_or(|p| self.agents.get(agent).is_some_and(|a| a.merged_producers.contains(p)));
+                    let problems = self.conformance(agent, &symbol);
+                    let after = self
+                        .dir
+                        .published_contract(&symbol)
+                        .and_then(|c| c.map(|x| x.display.clone()));
+                    if !problems.is_empty() || !producer_merged {
+                        if let Some(p) = &by
+                            && !producer_merged
+                            && self.agents.get(p).is_some_and(|x| x.status.done())
+                            && !out.available_handoffs.contains(p)
+                        {
+                            out.available_handoffs.push(p.clone());
+                        }
+                        out.stale.push(StaleDetail {
+                            symbol: symbol.0,
+                            version,
+                            by,
+                            producer_status,
+                            producer_merged,
+                            after,
+                            problems,
+                        });
+                    }
+                }
+                seamlock_core::Blocker::Contended { symbol, owner } => {
+                    let is_dup = self.dir.defined_by(&symbol).is_some_and(|d| d.0 != agent);
+                    if is_dup {
+                        out.duplicates.push(DuplicateDetail {
+                            symbol: symbol.0,
+                            owner: owner.map(|o| o.0).unwrap_or_else(|| "?".into()),
+                        });
+                    } else {
+                        out.contended.push(ContendedDetail {
+                            symbol: symbol.0,
+                            owner: owner.map(|o| o.0),
+                        });
+                    }
+                }
+            }
+        }
+        // Check region overlaps against every peer's latest snapshot.
+        let peers: Vec<(String, String, Status, usize)> = self
+            .agents
+            .values()
+            .filter(|p| p.name != agent)
+            .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s, p.status, p.rank)))
+            .collect();
+        let my_rank = self.agents.get(agent).map(|a| a.rank).unwrap_or(usize::MAX);
+        let my_done = self.agents.get(agent).is_some_and(|a| a.status.done());
+        for (peer, psnap, pstatus, prank) in peers {
+            if self.repo.is_ancestor(&psnap, &a_snap) || self.repo.is_ancestor(&a_snap, &psnap) {
+                continue;
+            }
+            let fc = crate::regions::conflicts(&self.repo, &a_snap, &psnap);
+            if fc.is_empty() {
+                continue;
+            }
+            let union_ok = fc.iter().all(crate::regions::insert_only)
+                && self
+                    .repo
+                    .virtual_merge_union(&a_snap, &psnap, &crate::regions::verify_union)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            let peer_owns = match (pstatus.done(), my_done) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => prank < my_rank,
+            };
+            let owner = if peer_owns { peer.clone() } else { agent.to_owned() };
+            if !union_ok && pstatus.done() && !out.available_handoffs.contains(&peer) {
+                out.available_handoffs.push(peer.clone());
+            }
+            out.region_conflicts.push(RegionOverlapDetail {
+                peer,
+                peer_status: format!("{pstatus:?}").to_lowercase(),
+                owner,
+                files: fc.into_iter().map(|c| c.file).collect(),
+                auto_unionable: union_ok,
+            });
+        }
+
+        let blocking_regions = out
+            .region_conflicts
+            .iter()
+            .filter(|r| !r.auto_unionable && r.owner != agent)
+            .count();
+        let blocking_stale = out.stale.iter().filter(|s| !s.problems.is_empty()).count();
+        out.ok = blocking_stale == 0
+            && out.contended.is_empty()
+            && out.duplicates.is_empty()
+            && blocking_regions == 0
+            && out.pending_conflicts.is_empty();
+
+        if out.ok {
+            if !out.stale.is_empty() {
+                out.summary = format!(
+                    "call sites conform; {} finished producer(s) ready for hand-off ({})",
+                    out.available_handoffs.len(),
+                    out.available_handoffs.join(", ")
+                );
+            } else if !out.region_conflicts.is_empty() {
+                out.summary = "clean (overlaps are AST-verified auto-unionable insertions or owned by you)".into();
+            } else {
+                out.summary = "clean: no contract breaks, duplicate definitions, or blocking overlaps".into();
+            }
+        } else {
+            let mut bits = Vec::new();
+            if blocking_stale > 0 {
+                bits.push(format!("{blocking_stale} breaking contract dependency(s)"));
+            }
+            if !out.contended.is_empty() {
+                bits.push(format!("{} contended contract lease(s)", out.contended.len()));
+            }
+            if !out.duplicates.is_empty() {
+                bits.push(format!("{} duplicate symbol(s)", out.duplicates.len()));
+            }
+            if blocking_regions > 0 {
+                bits.push(format!("{blocking_regions} blocking region overlap(s)"));
+            }
+            if !out.pending_conflicts.is_empty() {
+                bits.push(format!("{} unresolved conflict file(s)", out.pending_conflicts.len()));
+            }
+            out.summary = format!("blocked: {}", bits.join(", "));
+        }
+        out
+    }
+
+    /// The live coherence state (directory, agents, waits, region overlaps)
+    /// as JSON.
+    pub fn snapshot_graph(&self) -> Value {
+        let dir_val = serde_json::to_value(&self.dir).unwrap_or(Value::Null);
+        let agents: Vec<Value> = self
+            .agents
+            .values()
+            .map(|a| {
+                let id = AgentId::new(&a.name);
+                json!({
+                    "name": a.name,
+                    "status": a.status,
+                    "rank": a.rank,
+                    "branch": a.branch,
+                    "snapshot": a.snapshot,
+                    "task": self.dir.task_of(&id),
+                    "touched_files": a.touched_files,
+                    "merged_producers": a.merged_producers,
+                    "pending_conflicts": a.pending_conflicts,
+                    "stale_symbols": self.dir.stale_symbols(&id),
+                    "stats": a.stats,
+                    "finish_seq": a.finish_seq,
+                })
+            })
+            .collect();
+        // Pairwise region overlaps across live snapshots.
+        let names: Vec<String> = self.agents.keys().cloned().collect();
+        let mut region_overlaps = Vec::new();
+        for i in 0..names.len() {
+            let Some(sa) = self.agents[&names[i]].snapshot.as_deref() else {
+                continue;
+            };
+            for j in (i + 1)..names.len() {
+                let Some(sb) = self.agents[&names[j]].snapshot.as_deref() else {
+                    continue;
+                };
+                if sa == sb || self.repo.is_ancestor(sa, sb) || self.repo.is_ancestor(sb, sa) {
+                    continue;
+                }
+                let fc = crate::regions::conflicts(&self.repo, sa, sb);
+                if fc.is_empty() {
+                    continue;
+                }
+                let union_ok = fc.iter().all(crate::regions::insert_only)
+                    && self
+                        .repo
+                        .virtual_merge_union(sa, sb, &crate::regions::verify_union)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                let a_info = &self.agents[&names[i]];
+                let b_info = &self.agents[&names[j]];
+                let a_owns = match (a_info.status.done(), b_info.status.done()) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => a_info.rank < b_info.rank,
+                };
+                region_overlaps.push(json!({
+                    "owner": if a_owns { &names[i] } else { &names[j] },
+                    "yielder": if a_owns { &names[j] } else { &names[i] },
+                    "files": fc.iter().map(|c| &c.file).collect::<Vec<_>>(),
+                    "auto_unionable": union_ok,
+                }));
+            }
+        }
+        json!({
+            "base": self.base,
+            "mode": self.mode,
+            "regions_enabled": self.regions,
+            "directory": dir_val,
+            "agents": agents,
+            "waiting": self.waiting,
+            "region_yields": self.region_yields,
+            "region_overlaps": region_overlaps,
+        })
+    }
+
+    /// Set every switch of `opts`.
+    pub fn apply(&mut self, opts: &StateOptions) {
+        self.peer_merge = opts.peer_merge;
+        self.contracts = opts.contracts;
+        self.regions = opts.regions;
+        self.file_leases = opts.file_leases;
+        self.overlap_warnings = opts.overlap_warnings;
+        self.all_contracts = opts.all_contracts;
+        self.deliver_notices = opts.deliver_notices;
+        self.enforce_gate = opts.enforce_gate;
+        self.publish_debounce = opts.publish_debounce;
+        self.together = opts.together.clone();
+        self.type_check = opts.type_check;
+        self.lean = opts.lean;
+        self.silent_waits = opts.silent_waits;
+        self.finish_without_waiting = opts.finish_without_waiting;
+        self.shared_history = opts.shared_history;
+    }
+
+    /// Hand `from_agent`'s unfinished work and leases to `to_agent`: releases
+    /// its symbol and file leases, marks it `Exited` with `taken_over_by`, and
+    /// returns `(rev, check, touched_files)`: the commit to merge into
+    /// `to_agent`'s tree (its latest snapshot, else its branch), its check and
+    /// the files it touched.
+    pub fn take_over(&mut self, from_agent: &str, to_agent: &str) -> Result<(String, Option<String>, Vec<String>)> {
+        if from_agent == to_agent {
+            anyhow::bail!("an agent cannot take over its own work");
+        }
+        if !self.agents.contains_key(to_agent) {
+            anyhow::bail!("unknown agent `{to_agent}`");
+        }
+        let (rev, check, touched_files) = {
+            let from = self
+                .agents
+                .get(from_agent)
+                .with_context(|| format!("unknown agent `{from_agent}`"))?;
+            let rev = from
+                .snapshot
+                .clone()
+                .or_else(|| self.repo.rev_parse(&format!("refs/heads/{}", from.branch)).ok())
+                .unwrap_or_else(|| self.base.clone());
+            let touched: Vec<String> = from.touched_files.iter().cloned().collect();
+            (rev, from.check.clone(), touched)
+        };
+        let _ = self
+            .dir
+            .observe_footprint(&AgentId::new(from_agent), &[], BTreeMap::new());
+        self.file_owners.retain(|_, owner| owner != from_agent);
+        self.file_deleted_by.retain(|_, owner| owner != from_agent);
+        self.file_added_by.retain(|_, owner| owner != from_agent);
+        if let Some(from) = self.agents.get_mut(from_agent) {
+            from.status = Status::Exited;
+            from.taken_over_by = Some(to_agent.to_owned());
+        }
+        self.log(
+            "takeover",
+            json!({ "from": from_agent, "to": to_agent, "rev": rev, "files": touched_files }),
+        );
+        Ok((rev, check, touched_files))
+    }
+
+    pub fn add_agent(&mut self, name: &str, worktree: PathBuf, branch: String, task: &str) {
+        self.add_agent_with(name, Arc::new(LocalWorktree(worktree)), branch, task, None);
+    }
+
+    /// Add an agent whose tree is any [`Workspace`], with its acceptance check.
+    pub fn add_agent_with(
+        &mut self,
+        name: &str,
+        workspace: Arc<dyn Workspace>,
+        branch: String,
+        task: &str,
+        check: Option<String>,
+    ) {
         let rank = self.agents.len();
         self.dir
             .register_agent(&AgentId::new(name), Some(first_line(task, 120)));
@@ -571,12 +1155,14 @@ impl State {
                 deleted_files: BTreeSet::new(),
                 added_files: BTreeSet::new(),
                 unpublished_since: None,
-                check: None,
+                check,
                 check_failures: None,
                 check_baseline: None,
                 last_nonconforming: None,
+                last_contended: None,
                 finish_seq: None,
                 peer_check_blocks: 0,
+                taken_over_by: None,
             },
         );
     }
@@ -634,10 +1220,16 @@ impl State {
     }
 
     pub fn log(&mut self, event: &str, data: Value) {
-        let t = self.started.elapsed().as_secs_f64();
+        if self.log.is_none() && self.on_event.is_none() {
+            return;
+        }
+        let t = (self.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        let line = json!({ "t": t, "ms": now_millis(), "event": event, "data": data });
         if let Some(f) = self.log.as_mut() {
-            let line = json!({ "t": (t * 1000.0).round() / 1000.0, "event": event, "data": data });
             let _ = writeln!(f, "{line}");
+        }
+        if let Some(cb) = &self.on_event {
+            cb(line);
         }
     }
 
@@ -687,9 +1279,19 @@ impl State {
         } else {
             Vec::new()
         };
+        let history_peers = if self.shared_history {
+            self.agents
+                .values()
+                .filter(|p| p.name != agent)
+                .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(RefreshInputs {
             repo: self.repo.clone(),
             wt: a.workspace.clone(),
+            precomputed_snap: None,
             base: a.base.clone(),
             orig_base: self.base.clone(),
             merged_revs: a.merged_revs.clone(),
@@ -698,7 +1300,83 @@ impl State {
             contracts: self.contracts,
             overlap_warnings: self.overlap_warnings,
             overlap_peers,
+            history_peers,
         })
+    }
+
+    /// `shared_history`: drop from `fp` the changes that are not this agent's
+    /// own new definitions: symbols it shares with their peer owner through
+    /// git history, and new symbols identical (contract and body) to their
+    /// definer's current version, which reached this tree through a hand-off.
+    /// Identical definitions cannot conflict when merged, so nothing real is
+    /// hidden; a copy this agent changed differs and is still reported.
+    fn drop_shared_history(
+        &mut self,
+        agent: &str,
+        fp: &mut seamlock_core::BranchFootprint,
+        index: &RepoIndex,
+        shared_ancestry_snaps: &[(String, Arc<Snapshot>)],
+        merged_ancestor_peers: Vec<String>,
+    ) {
+        if let Some(a) = self.agents.get_mut(agent) {
+            a.merged_producers.extend(merged_ancestor_peers);
+        }
+        if !self.contracts {
+            return;
+        }
+        if !shared_ancestry_snaps.is_empty() {
+            let mut filtered = Vec::with_capacity(fp.changes.len());
+            for mut ch in std::mem::take(&mut fp.changes) {
+                let peer_owner = self
+                    .dir
+                    .defined_by(&ch.symbol)
+                    .or_else(|| self.dir.owner(&ch.symbol))
+                    .filter(|o| o.0 != agent)
+                    .map(|o| o.0.clone());
+                let mut drop_change = false;
+                if let Some(owner) = peer_owner {
+                    let cur = index.symbol(&ch.symbol);
+                    for (peer, mb_snap) in shared_ancestry_snaps {
+                        if *peer != owner {
+                            continue;
+                        }
+                        if let (Some(as_), Some(ms_)) = (cur, mb_snap.index.symbol(&ch.symbol)) {
+                            if as_.contract.digest == ms_.contract.digest && as_.body == ms_.body {
+                                drop_change = true;
+                                break;
+                            }
+                            if as_.contract.digest == ms_.contract.digest
+                                && matches!(ch.kind, ChangeKind::Added | ChangeKind::ContractChanged)
+                            {
+                                ch.kind = ChangeKind::BodyChanged;
+                                ch.before = Some(ms_.contract.clone());
+                            }
+                        }
+                    }
+                }
+                if !drop_change {
+                    filtered.push(ch);
+                }
+            }
+            fp.changes = filtered;
+        }
+        fp.changes.retain(|ch| {
+            if !matches!(ch.kind, ChangeKind::Added) {
+                return true;
+            }
+            let Some(owner) = self.dir.defined_by(&ch.symbol).filter(|o| o.0 != agent) else {
+                return true;
+            };
+            let theirs = self
+                .agents
+                .get(&owner.0)
+                .and_then(|a| a.index.as_ref())
+                .and_then(|ix| ix.symbol(&ch.symbol));
+            !matches!(
+                (index.symbol(&ch.symbol), theirs),
+                (Some(m), Some(t)) if m.contract.digest == t.contract.digest && m.body == t.body
+            )
+        });
     }
 
     fn apply_computed_refresh(&mut self, agent: &str, force_publish: bool, c: ComputedRefresh) {
@@ -710,13 +1388,19 @@ impl State {
         }
         let ComputedRefresh {
             snap_commit,
-            fp,
+            mut fp,
             index,
             warnings,
             file_statuses,
             overlap_hits,
+            shared_ancestry_snaps,
+            merged_ancestor_peers,
             ..
         } = c;
+
+        if self.shared_history {
+            self.drop_shared_history(agent, &mut fp, &index, &shared_ancestry_snaps, merged_ancestor_peers);
+        }
 
         let id = AgentId::new(agent);
         let mut notices = Vec::new();
@@ -793,7 +1477,13 @@ impl State {
             a.snapshot = Some(snap_commit);
             a.touched_files.extend(fp.changed_files.iter().cloned());
         }
-        self.check_file_layers(agent, &fp.changed_files, file_statuses.as_deref(), &overlap_hits);
+        self.check_file_layers(
+            agent,
+            &fp.changed_files,
+            file_statuses.as_deref(),
+            &overlap_hits,
+            &shared_ancestry_snaps,
+        );
         self.route(notices);
     }
 
@@ -862,6 +1552,7 @@ impl State {
         changed_files: &BTreeSet<String>,
         file_statuses: Option<&[seamlock_git::ChangedFile]>,
         overlap_hits: &[(String, String)],
+        shared_ancestry_snaps: &[(String, Arc<Snapshot>)],
     ) {
         // 1. Baseline B3: Exclusive whole-file leases.
         if self.file_leases {
@@ -915,7 +1606,17 @@ impl State {
                         cur_deleted.insert(cf.path.clone());
                     }
                     FileStatus::Added => {
-                        cur_added.insert(cf.path.clone());
+                        // A file the agent got from the peer that added it,
+                        // through shared git history, is not its own addition.
+                        let inherited = self.file_added_by.get(&cf.path).is_some_and(|owner| {
+                            owner != agent
+                                && shared_ancestry_snaps
+                                    .iter()
+                                    .any(|(peer, mb_snap)| peer == owner && mb_snap.files.contains_key(&cf.path))
+                        });
+                        if !inherited {
+                            cur_added.insert(cf.path.clone());
+                        }
                     }
                     FileStatus::Modified => {
                         cur_modified.insert(cf.path.clone());
@@ -1462,6 +2163,47 @@ impl State {
     }
 
     pub fn needs_resume(&mut self, agent: &str) -> Option<String> {
+        // Finish without waiting: lines this agent yielded to a teammate that has
+        // finished since are due (the finish gate brings their version in).
+        if self.finish_without_waiting && self.regions {
+            let due: Vec<String> = self
+                .region_yields
+                .iter()
+                .filter(|(y, _)| y == agent)
+                .map(|(_, o)| o.clone())
+                .filter(|o| {
+                    let head = self
+                        .agents
+                        .get(o)
+                        .and_then(|a| self.repo.rev_parse(&a.branch).ok())
+                        .unwrap_or_default();
+                    !self.region_resume_tried.contains(&(agent.to_owned(), o.clone(), head))
+                })
+                .filter(|o| {
+                    // Due only if neither side has the other's work yet (an
+                    // owner that finished later already reconciled ours).
+                    self.agents
+                        .get(o)
+                        .is_some_and(|a| a.status == Status::Finished && !a.merged_producers.contains(agent))
+                        && !self.agents.get(agent).is_some_and(|a| a.merged_producers.contains(o))
+                })
+                .collect();
+            if !due.is_empty() {
+                for o in &due {
+                    let head = self
+                        .agents
+                        .get(o)
+                        .and_then(|a| self.repo.rev_parse(&a.branch).ok())
+                        .unwrap_or_default();
+                    self.region_resume_tried.insert((agent.to_owned(), o.clone(), head));
+                }
+                return Some(format!(
+                    "[seamlock] {} finished the lines you both changed. Seamlock merged their version into your \
+                     worktree: put your feature's change on top of it where it is missing, run your check, then finish.",
+                    due.iter().map(|o| format!("`{o}`")).collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
         if !self.contracts || !self.enforce_gate {
             return None;
         }
@@ -1481,6 +2223,20 @@ impl State {
         }
         if remaining.is_empty() {
             let _ = self.take_outbox(agent);
+            return None;
+        }
+        // Finish without waiting: a finished agent is reopened for a teammate's
+        // contract change only once that teammate has finished, so it adapts
+        // to the final contract, once (not to a contract still moving, which
+        // also left the merge of the final code waiting for another finish).
+        if self.finish_without_waiting
+            && remaining.keys().all(|s| {
+                self.dir
+                    .published_by(s)
+                    .and_then(|p| self.agents.get(&p.0))
+                    .is_some_and(|p| p.status == Status::Running)
+            })
+        {
             return None;
         }
         let mut msg = String::from(
@@ -1787,7 +2543,17 @@ fn pre_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .and_then(|needle| {
-            let raw = std::fs::read_to_string(path).ok()?;
+            // A tree with no local path: the file as of the agent's latest
+            // snapshot.
+            let raw = if a.worktree().is_some() {
+                std::fs::read_to_string(path).ok()?
+            } else {
+                let rev = a.snapshot.as_deref().unwrap_or(a.base.as_str());
+                st.repo
+                    .read_files(rev, std::slice::from_ref(&rel))
+                    .ok()
+                    .and_then(|mut m| m.remove(&rel))?
+            };
             let content = raw.replace("\r\n", "\n");
             let norm_needle = needle.replace("\r\n", "\n");
             let byte_pos = content.find(&norm_needle)?;
@@ -2882,6 +3648,106 @@ pub(crate) fn check_found_no_tests(out: &str) -> bool {
     .any(|p| o.contains(p))
 }
 
+/// Lock-free refresh from an already-landed snapshot commit in `repo`:
+/// runs incremental AST indexing and pairwise region checks outside `shared.lock()`.
+pub fn refresh_from_snapshot_unlocked(
+    shared: &Shared,
+    agent: &str,
+    snap_commit: &str,
+    force_publish: bool,
+) -> Result<()> {
+    let mut inputs = {
+        let st = shared.lock().expect("state");
+        st.collect_refresh_inputs(agent)?
+    };
+    inputs.precomputed_snap = Some(snap_commit.to_owned());
+    let computed = compute_refresh(inputs)?;
+    let run_regions = {
+        let mut st = shared.lock().expect("state");
+        st.apply_computed_refresh(agent, force_publish, computed);
+        st.regions && st.mode == Mode::Enforce
+    };
+    if run_regions {
+        crate::regions::after_edit_unlocked(shared, agent);
+    }
+    Ok(())
+}
+
+/// One round of the coherence pass after agents finished (`run`'s resume
+/// loop): each agent that something new concerns (`State::needs_resume`); in
+/// lean mode the finish gate runs on its behalf first, and the agent is
+/// resumed only if the gate holds it, with the gate's reason. Agents without
+/// a session id are not resumed. Those returned are marked running again.
+/// Agents still running are skipped. Enforce mode only.
+pub fn resume_due(shared: &Shared, round: u32) -> Vec<Resume> {
+    let mut resumes = Vec::new();
+    let mut st = shared.lock().expect("state");
+    if st.mode != Mode::Enforce {
+        return resumes;
+    }
+    let lean = st.lean;
+    // Only agents that are not working (others may still be).
+    let names: Vec<String> = st
+        .agents
+        .values()
+        .filter(|a| a.status != Status::Running)
+        .map(|a| a.name.clone())
+        .collect();
+    for n in names {
+        if let Some(msg) = st.needs_resume(&n) {
+            let sid = st.agents.get(&n).and_then(|a| a.session_id.clone()).unwrap_or_default();
+            // Lean: first ask the finish gate on the agent's
+            // behalf. It merges the changed contract's finished
+            // code, re-checks the call sites and runs the
+            // acceptance check; the agent is resumed only if the
+            // gate holds it, with the gate's reason.
+            let msg = if lean {
+                drop(st);
+                let (out, _) = handle(shared, &n, "Stop", &json!({ "session_id": sid }));
+                st = shared.lock().expect("state");
+                if out.trim().is_empty() {
+                    st.log("contract_resume_skipped", json!({ "agent": n, "round": round }));
+                    if let Some(a) = st.agents.get_mut(&n) {
+                        a.status = Status::Finished;
+                    }
+                    continue;
+                }
+                let reason = serde_json::from_str::<Value>(&out)
+                    .ok()
+                    .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_default();
+                if reason.is_empty() {
+                    msg
+                } else {
+                    format!("{msg}\n{reason}")
+                }
+            } else {
+                msg
+            };
+            if !sid.is_empty() {
+                if let Some(a) = st.agents.get_mut(&n) {
+                    a.status = Status::Running;
+                }
+                st.log("resume", json!({ "agent": n, "round": round }));
+                resumes.push(Resume {
+                    agent: n,
+                    session_id: sid,
+                    message: msg,
+                });
+            }
+        }
+    }
+    resumes
+}
+
+/// A finished agent to resume, and what to tell it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resume {
+    pub agent: String,
+    pub session_id: String,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod fingerprint_tests {
     use super::check_fingerprint;
@@ -3181,7 +4047,12 @@ fn finish(st: &mut State, agent: &str) {
     }
     st.file_owners.retain(|_, owner| owner != agent);
     st.dir.release(&AgentId::new(agent));
-    st.log("finished", json!({ "agent": agent }));
+    let merged = st
+        .agents
+        .get(agent)
+        .map(|a| a.merged_producers.clone())
+        .unwrap_or_default();
+    st.log("finished", json!({ "agent": agent, "seq": seq, "merged": merged }));
     announce_built(st, agent);
 }
 
@@ -3278,7 +4149,12 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             finish(&mut st, agent);
             return (String::new(), 0);
         }
-        Instant::now() + st.max_wait
+        // Finish without waiting: no wait at all (the deadline has already passed).
+        if st.finish_without_waiting {
+            Instant::now()
+        } else {
+            Instant::now() + st.max_wait
+        }
     };
 
     loop {
@@ -3409,6 +4285,12 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             if st.regions {
                 match crate::regions::gate(&mut st, agent, Instant::now() < deadline) {
                     crate::regions::Gate::Clear => {}
+                    // Finish without waiting: the owner is still working; this agent
+                    // finishes now and the owner's version reaches it when the
+                    // owner finishes (`needs_resume` → `resume_due`).
+                    crate::regions::Gate::Wait(owners, _) if st.finish_without_waiting => {
+                        st.log("region_deferred", json!({ "agent": agent, "owners": owners }));
+                    }
                     crate::regions::Gate::Wait(owners, text) => {
                         // Never wait for an owner that is itself waiting for us.
                         let waitable: BTreeSet<String> =
@@ -3666,6 +4548,20 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 }
                 continue;
             }
+            // Finish without waiting: one nudge to adapt to what the teammate published
+            // so far; after that the agent finishes, and is reopened only if
+            // the teammate's final contract breaks its code (`resume_due`).
+            if !remaining.is_empty() && st.finish_without_waiting && st.producer_nudged.contains(agent) {
+                let syms: Vec<SymbolId> = remaining.keys().cloned().collect();
+                for s in &syms {
+                    st.dir.acknowledge(&AgentId::new(agent), s);
+                    st.log(
+                        "ack",
+                        json!({ "agent": agent, "symbol": s, "producer_running": true, "deferred": true }),
+                    );
+                }
+                continue;
+            }
             if !remaining.is_empty() {
                 let mut reason = format!(
                     "[seamlock] {} changed contracts your code depends on and is still working, so Seamlock cannot merge \
@@ -3686,8 +4582,14 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 }
                 let waited = !waitable.is_empty() && all_stale;
                 let can_silent_wait = st.silent_waits && waited;
+                // The one nudge does not use up the agent's turn budget.
+                let nudge = st.finish_without_waiting;
+                if nudge {
+                    st.producer_nudged.insert(agent.to_owned());
+                }
                 if let Some(a) = st.agents.get_mut(agent)
                     && !can_silent_wait
+                    && !nudge
                 {
                     a.stats.gate_blocks += 1;
                 }
@@ -3915,6 +4817,37 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 reason.push_str(
                     "Keep its existing signature working (add new parameters as optional), then finish again.",
                 );
+            }
+            // Circuit breaker: if the exact same duplicate-symbol or lease-contention
+            // block repeats 3 times in a row (no resolution made), let the agent
+            // finish with a log entry instead of trapping it in a loop.
+            let fp = format!("dups={dups:?};leases={leases:?}");
+            let count = st
+                .agents
+                .get_mut(agent)
+                .map(|a| {
+                    let next = match &a.last_contended {
+                        Some((prev, n)) if *prev == fp => n + 1,
+                        _ => 1,
+                    };
+                    a.last_contended = Some((fp.clone(), next));
+                    next
+                })
+                .unwrap_or(1);
+            if count >= 3 {
+                if let Some(a) = st.agents.get_mut(agent) {
+                    a.last_contended = None;
+                }
+                st.log(
+                    "contended_circuit_breaker",
+                    json!({
+                        "agent": agent,
+                        "reason": if !dups.is_empty() { "duplicate_symbol" } else { "contended" },
+                        "dups": dups.iter().map(|(s, w)| json!({ "symbol": s.to_string(), "owner": w })).collect::<Vec<_>>(),
+                        "leases": leases.iter().map(|(s, w)| json!({ "symbol": s.to_string(), "owner": w })).collect::<Vec<_>>(),
+                    }),
+                );
+                return (String::new(), 0);
             }
             if let Some(a) = st.agents.get_mut(agent) {
                 a.stats.gate_blocks += 1;

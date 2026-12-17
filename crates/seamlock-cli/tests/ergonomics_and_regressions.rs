@@ -924,3 +924,58 @@ fn ambient_mode_auto_registers_sessions_across_worktrees_and_installs_hooks() {
             && oc_js.contains("UserPromptSubmit")
     );
 }
+
+#[test]
+fn with_shared_history_an_identical_copy_of_a_peers_new_symbol_is_not_a_duplicate() {
+    // After live hand-offs an agent's tree holds its peers' new code. A copy
+    // identical to what the definer has is the definer's code, not a second
+    // definition; a different definition under the same name still is one.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("app.py"), "def main():\n    return 0\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(
+        repo.clone(),
+        base.clone(),
+        Mode::Enforce,
+        None,
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    st.shared_history = true;
+    let shared: Shared = Arc::new(Mutex::new(st));
+    let mut wts = Vec::new();
+    for name in ["events", "admin", "other"] {
+        let wt = tmp.path().join(format!("wt/{name}"));
+        repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+        shared
+            .lock()
+            .unwrap()
+            .add_agent(name, wt.clone(), format!("b/{name}"), name);
+        wts.push(wt);
+    }
+    let events_src = "def add_event(title, date):\n    return {'title': title, 'date': date}\n";
+    fs::write(wts[0].join("events.py"), events_src).unwrap();
+    assert!(post_edit(&shared, "events", &wts[0].join("events.py")).is_empty());
+
+    // `admin` received events.py through a hand-off: identical, no notice.
+    fs::write(wts[1].join("events.py"), events_src).unwrap();
+    let notice = post_edit(&shared, "admin", &wts[1].join("events.py"));
+    assert!(
+        !notice.contains("duplicate symbol"),
+        "identical hand-off copy flagged: {notice}"
+    );
+
+    // `other` wrote its own, different add_event: a real duplicate.
+    fs::write(wts[2].join("events.py"), "def add_event(title):\n    return title\n").unwrap();
+    let notice = post_edit(&shared, "other", &wts[2].join("events.py"));
+    assert!(
+        notice.contains("duplicate symbol") && notice.contains("add_event"),
+        "real duplicate missed: {notice}"
+    );
+}

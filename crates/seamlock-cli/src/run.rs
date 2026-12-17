@@ -351,9 +351,9 @@ reads and edits into parallel tool calls.";
 
 /// Tools that let an agent wait or loop outside the finish gate (they turned
 /// a gate block into 20-minute self-scheduled polling loops).
-const DENIED_TOOLS: &[&str] = &["ScheduleWakeup", "CronCreate", "CronDelete", "Monitor", "RemoteTrigger"];
+pub const DENIED_TOOLS: &[&str] = &["ScheduleWakeup", "CronCreate", "CronDelete", "Monitor", "RemoteTrigger"];
 
-fn uuid_v4() -> String {
+pub fn uuid_v4() -> String {
     let mut b = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = f.read_exact(&mut b);
@@ -1293,8 +1293,8 @@ fn evaluate_task_checks(tasks: &[Task], dir: &Path) -> (usize, Vec<FailingTaskCh
 /// already contain them then conflict (efficiency pilot hy4-effpilot4 run 11:
 /// 3 conflicts in dependency order, one union-able overlap in finish order).
 /// Agents that never finished follow, in dependency order.
-/// Merges each agent's branch (`seamlock/<run_id>/<name>`) into the integration worktree in `integration.order`,
-/// recording unions, adopted trees and conflicts. Returns the integration commit after each clean merge.
+/// `integrate_named_branches` for a `seamlock run`: each agent's branch is
+/// `seamlock/{run_id}/{name}`.
 pub fn integrate_branches(
     repo: &Repo,
     run_id: &str,
@@ -1302,10 +1302,31 @@ pub fn integrate_branches(
     integration: &mut Integration,
     allow_union: bool,
 ) -> Result<Vec<(String, String)>> {
+    let branches: BTreeMap<String, String> = integration
+        .order
+        .iter()
+        .map(|name| (name.clone(), format!("seamlock/{run_id}/{name}")))
+        .collect();
+    integrate_named_branches(repo, &branches, iwt, integration, allow_union)
+}
+
+/// Merges each agent's branch (`branch_refs`: agent -> git ref) into the integration worktree `iwt` in
+/// `integration.order`, recording unions, adopted trees and conflicts. Returns the integration commit after each
+/// clean merge.
+pub fn integrate_named_branches(
+    repo: &Repo,
+    branch_refs: &BTreeMap<String, String>,
+    iwt: &Path,
+    integration: &mut Integration,
+    allow_union: bool,
+) -> Result<Vec<(String, String)>> {
     let mut prefix_commits: Vec<(String, String)> = Vec::new();
     let order = integration.order.clone();
     for name in &order {
-        let head = repo.rev_parse(&format!("seamlock/{run_id}/{name}"))?;
+        let Some(ref_name) = branch_refs.get(name) else {
+            continue;
+        };
+        let head = repo.rev_parse(ref_name)?;
         let msg = format!("integrate agent {name}");
         let mut m = Repo::merge_into(iwt, &head, &msg)?;
         if !m.clean && allow_union {
@@ -1317,8 +1338,10 @@ pub fn integrate_branches(
                 integration.unions.insert(name.clone(), files);
                 m = u;
             } else if prefix_commits.iter().all(|(done, _)| {
-                repo.rev_parse(&format!("seamlock/{run_id}/{done}"))
-                    .is_ok_and(|h| repo.is_ancestor(&h, &head))
+                branch_refs
+                    .get(done)
+                    .and_then(|r| repo.rev_parse(r).ok())
+                    .is_some_and(|h| repo.is_ancestor(&h, &head))
             }) && adopt_tree(iwt, &head, &msg)?
             {
                 // The branch already holds every branch integrated so far: its agent received them during the run
@@ -1352,8 +1375,10 @@ pub fn integrate_branches(
             .conflicts
             .keys()
             .filter(|n| {
-                repo.rev_parse(&format!("seamlock/{run_id}/{n}"))
-                    .is_ok_and(|h| repo.is_ancestor(&h, &final_head))
+                branch_refs
+                    .get(*n)
+                    .and_then(|r| repo.rev_parse(r).ok())
+                    .is_some_and(|h| repo.is_ancestor(&h, &final_head))
             })
             .cloned()
             .collect();
@@ -1396,7 +1421,7 @@ pub fn integration_order(st: &State) -> Vec<String> {
 
 /// Order agents so that producers merged into an agent (and contract producers
 /// whose symbols an agent depends on) come before it, breaking ties by task rank.
-pub(crate) fn merge_order(st: &State) -> Vec<String> {
+pub fn merge_order(st: &State) -> Vec<String> {
     let mut deps: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
     for (name, a) in &st.agents {
         let mut d = a.merged_producers.clone();

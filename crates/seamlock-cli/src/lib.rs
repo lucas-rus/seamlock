@@ -53,7 +53,7 @@ pub struct Analysis {
 
 /// Index one source file with the front-end for its extension. Callers
 /// filter with [`seamlock_lang::is_supported_path`] first.
-pub(crate) fn index_source(path: &str, src: &str) -> Result<FileIndex, LangError> {
+pub fn index_source(path: &str, src: &str) -> Result<FileIndex, LangError> {
     seamlock_lang::index_file(path, src)
         .unwrap_or_else(|| Err(LangError::Parse(format!("{path}: unsupported language"))))
 }

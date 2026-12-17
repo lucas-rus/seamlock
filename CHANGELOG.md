@@ -2,6 +2,12 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.44] - 2026-12-18
+
+### Changed
+- **TUI suggestions:** the `/` dropdown lists `/teams update` and `/teams integrate --push`.
+- **Plugin subcommands pass `--help` through** to the plugin instead of printing an empty help.
+
 ## [0.4.43] - 2026-12-18
 
 ### Fixed

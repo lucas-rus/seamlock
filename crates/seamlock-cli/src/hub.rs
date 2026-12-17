@@ -120,6 +120,11 @@ const PLUGIN_SLASH_COMMANDS: &[(&str, &str)] = &[
         "/teams integrate",
         "Integrate all teammates + print Merge-Readiness Pack",
     ),
+    (
+        "/teams integrate --push",
+        "Push the tested integration to main (fast-forward only)",
+    ),
+    ("/teams update", "Merge the latest main from origin into your work"),
     ("/teams list", "List all your hosted teams"),
     ("/teams status", "Show live team status, members, and active seams"),
     ("/teams setup auto", "Configure IDE hooks & MCP for this team"),

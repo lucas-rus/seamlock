@@ -13,7 +13,7 @@
 //! changed symbol against the new signature.
 
 use crate::workspace::{LocalWorktree, Workspace};
-use crate::{footprint_and_index, index_revision};
+use crate::{footprint_and_index_keeping, index_revision};
 use anyhow::{Context, Result};
 use seamlock_core::{
     AgentId, ChangeKind, Digest, Directory, Notice, NoticeKind, SymbolId, SymbolKind, check_call, diff_symbols,
@@ -196,6 +196,8 @@ struct RefreshInputs {
     overlap_peers: Vec<(String, String)>,
     /// Peers' latest snapshots, when `State::shared_history` is on.
     history_peers: Vec<(String, String)>,
+    /// The agent's last parse of the files it changed, for files that stop parsing mid-edit.
+    previous_files: BTreeMap<String, Vec<seamlock_core::Symbol>>,
 }
 
 struct ComputedRefresh {
@@ -230,6 +232,7 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         overlap_warnings,
         overlap_peers,
         history_peers,
+        previous_files,
     } = inputs;
 
     let snap_commit = match precomputed_snap {
@@ -257,12 +260,13 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
     }
 
     let mut warnings = Vec::new();
-    let (mut fp, index) = footprint_and_index(
+    let (mut fp, index) = footprint_and_index_keeping(
         &repo,
         &base,
         &snap_commit,
         &base_snap.files,
         &base_snap.index,
+        &previous_files,
         &mut warnings,
     )?;
 
@@ -1297,6 +1301,17 @@ impl State {
         } else {
             Vec::new()
         };
+        let previous_files = a
+            .index
+            .as_ref()
+            .map(|ix| {
+                a.modified_files
+                    .iter()
+                    .chain(&a.added_files)
+                    .filter_map(|p| ix.file(p).map(|f| (p.clone(), f.symbols.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(RefreshInputs {
             repo: self.repo.clone(),
             wt: a.workspace.clone(),
@@ -1310,6 +1325,7 @@ impl State {
             overlap_warnings: self.overlap_warnings,
             overlap_peers,
             history_peers,
+            previous_files,
         })
     }
 
@@ -1435,6 +1451,14 @@ impl State {
                             if n.to == id && absorbed.contains(&by.0))
                     }),
             );
+            // A contract change this agent published and has since undone (its
+            // code is back at the base contract) is withdrawn.
+            for sym in self.dir.published_changes_by(&id) {
+                if !fp.changes.iter().any(|ch| ch.symbol == sym && ch.is_contract_change()) {
+                    let current = index.symbol(&sym).map(|x| &x.contract);
+                    notices.extend(self.dir.withdraw(&id, &sym, current));
+                }
+            }
             let has_contract_edit = fp.changes.iter().any(|ch| ch.is_contract_change());
             if self.publish_debounce.is_zero() || force_publish {
                 notices.extend(self.dir.publish_all(&id));
@@ -1923,10 +1947,15 @@ impl State {
             }
             // Compatible (non-breaking) contract notices require no action from callers;
             // delivering them only invalidates the recipient's prompt cache and adds reasoning tokens.
-            if matches!(
-                n.kind,
-                NoticeKind::ContractChanged { breaking: false, .. } | NoticeKind::HeadsUp { breaking: false, .. }
-            ) {
+            // (A change that was undone is the exception: the recipient was told of a breaking one.)
+            let undone = matches!(&n.kind, NoticeKind::ContractChanged { reasons, .. }
+                if reasons.iter().any(|r| r == seamlock_core::coherence::CHANGE_UNDONE));
+            if !undone
+                && matches!(
+                    n.kind,
+                    NoticeKind::ContractChanged { breaking: false, .. } | NoticeKind::HeadsUp { breaking: false, .. }
+                )
+            {
                 continue;
             }
             self.log(
@@ -2334,6 +2363,17 @@ fn remove_ambient_agent(st: &mut State, agent: &str, reason: Option<&str>) {
     st.file_added_by.retain(|_, owner| owner != agent);
     st.file_deleted_by.retain(|_, owner| owner != agent);
     st.pre_warned.retain(|(a, _, _)| a != agent);
+    // Indexed revisions no remaining session needs (its base, a peer revision it
+    // merged) are dropped, so a long-running daemon does not keep one for every
+    // base its sessions ever had; any that is needed again is indexed again.
+    let keep: BTreeSet<String> = std::iter::once(st.base.clone())
+        .chain(
+            st.agents
+                .values()
+                .flat_map(|a| std::iter::once(a.base.clone()).chain(a.merged_revs.values().cloned())),
+        )
+        .collect();
+    st.revisions.retain(|rev, _| keep.contains(rev));
     let mut payload = json!({ "agent": agent });
     if let Some(r) = reason {
         payload["reason"] = json!(r);
@@ -2373,6 +2413,22 @@ fn prune_stale_ambient(st: &mut State) {
     for name in removed {
         remove_ambient_agent(st, &name, Some("worktree_removed"));
     }
+}
+
+/// The base of an ambient session: the newest commit its worktree shares with
+/// the repository's main checkout, when that is newer than the daemon's base.
+/// Commits that reached `main` (and this session's branch) after the daemon
+/// started are then nobody's new work, instead of looking like this session's.
+fn ambient_session_base(repo: &Repo, daemon_base: &str, worktree: &Path) -> Option<String> {
+    let head = std::process::Command::new("git")
+        .args(["-C", &worktree.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())?;
+    let main_head = repo.rev_parse("HEAD").ok()?;
+    let shared = repo.merge_base(&head, &main_head).ok()?;
+    (shared != daemon_base && repo.is_ancestor(daemon_base, &shared)).then_some(shared)
 }
 
 fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {
@@ -2415,9 +2471,19 @@ fn ensure_ambient_agent(shared: &Shared, agent: &str, input: &Value) {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "HEAD".into());
+    let session_base = {
+        let (repo, daemon_base) = {
+            let st = shared.lock().expect("state");
+            (st.repo.clone(), st.base.clone())
+        };
+        ambient_session_base(&repo, &daemon_base, &worktree)
+    };
     let mut st = shared.lock().expect("state");
     if st.ambient && !st.agents.contains_key(agent) {
         st.add_agent(agent, worktree.clone(), branch.clone(), "ambient interactive session");
+        if let (Some(b), Some(a)) = (session_base, st.agents.get_mut(agent)) {
+            a.base = b;
+        }
         st.ambient_last_seen.insert(agent.to_owned(), Instant::now());
         st.log(
             "session_join",

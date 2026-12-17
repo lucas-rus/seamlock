@@ -1000,11 +1000,14 @@ fn ambient_sessions_in_worktrees_do_not_flag_code_they_both_inherited() {
         let mut st = seamlock_cli::ambient::ambient_state(repo.clone(), daemon_base, None).unwrap();
         st.shared_history = shared_history;
         let shared: Shared = Arc::new(Mutex::new(st));
-        // ...then main gains a helper, and two worktrees branch off it.
+        // ...then a shared branch gains a helper, and two worktrees branch off
+        // it (the main checkout stays put, so only shared history relates them).
+        git(&root, &["checkout", "-q", "-b", "shared"]);
         fs::write(root.join("util.py"), "def helper(x):\n    return x * 2\n").unwrap();
         git(&root, &["add", "."]);
         git(&root, &["commit", "-q", "-m", "helper"]);
         let head = repo.rev_parse("HEAD").unwrap();
+        git(&root, &["checkout", "-q", "main"]);
         let wt_a = tmp.join("wt-a");
         let wt_b = tmp.join("wt-b");
         repo.worktree_add(&wt_a, "feat-a", &head).unwrap();
@@ -1042,4 +1045,197 @@ fn ambient_sessions_in_worktrees_do_not_flag_code_they_both_inherited() {
     let status = live::handle(&shared, "status", "Status", &json!({})).0;
     assert!(!status.contains("session-b"), "{status}");
     assert!(status.contains("session-a"), "{status}");
+}
+
+/// A repository whose ambient daemon started at `daemon_base`, with the
+/// engine's settings and contract changes published at once.
+fn ambient_repo(files: &[(&str, &str)]) -> (PathBuf, Repo, Shared) {
+    let tmp = tempfile::tempdir().unwrap().keep();
+    let root = tmp.join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    for (p, s) in files {
+        fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+        fs::write(root.join(p), s).unwrap();
+    }
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let daemon_base = repo.rev_parse("HEAD").unwrap();
+    let mut st = seamlock_cli::ambient::ambient_state(repo.clone(), daemon_base, None).unwrap();
+    st.publish_debounce = Duration::ZERO;
+    (root, repo, Arc::new(Mutex::new(st)))
+}
+
+/// One-sided history: `main` changed a contract after the daemon started, and
+/// only one session's branch has that commit. The change is main's, not the
+/// session's work in progress, so the other session is not told that session
+/// changed it (or is gated on it).
+#[test]
+fn ambient_main_commits_after_the_daemon_started_are_nobodys_work() {
+    let (root, repo, shared) = ambient_repo(&[("app.py", "def run(x):\n    return x\n")]);
+    let old = repo.rev_parse("HEAD").unwrap();
+    fs::write(root.join("app.py"), "def run(x, y):\n    return x + y\n").unwrap();
+    git(&root, &["commit", "-q", "-am", "main: run takes y"]);
+    let new = repo.rev_parse("HEAD").unwrap();
+    let tmp = root.parent().unwrap().to_path_buf();
+    let (wt_a, wt_b) = (tmp.join("wt-a"), tmp.join("wt-b"));
+    repo.worktree_add(&wt_a, "feat-a", &new).unwrap();
+    repo.worktree_add(&wt_b, "feat-b", &old).unwrap();
+
+    fs::write(
+        wt_b.join("b.py"),
+        "from app import run\n\n\ndef go():\n    return run(1)\n",
+    )
+    .unwrap();
+    post_edit(&shared, "session-b", &wt_b.join("b.py"));
+    fs::write(wt_a.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+    let out_a = post_edit(&shared, "session-a", &wt_a.join("a.py"));
+    let out_b = post_edit(&shared, "session-b", &wt_b.join("b.py"));
+    assert!(
+        !out_a.contains("app.run"),
+        "session-a told about main's change: {out_a}"
+    );
+    assert!(
+        !out_b.contains("app.run"),
+        "main's change attributed to session-a: {out_b}"
+    );
+
+    // A contract change session-a really makes is still announced.
+    fs::write(wt_a.join("app.py"), "def run(x, y, z):\n    return x + y + z\n").unwrap();
+    post_edit(&shared, "session-a", &wt_a.join("app.py"));
+    let out_b = post_edit(&shared, "session-b", &wt_b.join("b.py"));
+    assert!(
+        out_b.contains("app.run") && out_b.contains("session-a"),
+        "real change missed: {out_b}"
+    );
+}
+
+/// A file that briefly does not parse (an agent mid-edit) does not make its
+/// symbols look removed, so no false "removed" contract is published to peers
+/// or to sessions that join later.
+#[test]
+fn ambient_a_file_that_briefly_does_not_parse_does_not_remove_its_symbols() {
+    let net = "pub fn first() -> i32 {\n    1\n}\n\npub fn second(a: i32) -> i32 {\n    a\n}\n\npub fn third(a: i32) -> i32 {\n    a\n}\n";
+    let (root, repo, shared) = ambient_repo(&[
+        ("src/lib.rs", "pub mod net;\npub mod app;\n"),
+        ("src/net.rs", net),
+        ("src/app.rs", "pub fn idle() {}\n"),
+    ]);
+    let head = repo.rev_parse("HEAD").unwrap();
+    let tmp = root.parent().unwrap().to_path_buf();
+    let (wt_a, wt_b, wt_c) = (tmp.join("wt-a"), tmp.join("wt-b"), tmp.join("wt-c"));
+    for (wt, br) in [(&wt_a, "feat-a"), (&wt_b, "feat-b"), (&wt_c, "feat-c")] {
+        repo.worktree_add(wt, br, &head).unwrap();
+    }
+    let uses = "use crate::net::third;\n\npub fn go() -> i32 {\n    third(1)\n}\n";
+    fs::write(wt_b.join("src/app.rs"), uses).unwrap();
+    post_edit(&shared, "session-b", &wt_b.join("src/app.rs"));
+    // Mid-edit: an unclosed block comment hides every symbol after it from the parser.
+    let broken = net.replacen("    1\n", "    /* explain\n    1\n", 1);
+    fs::write(wt_a.join("src/net.rs"), &broken).unwrap();
+    let out_a = post_edit(&shared, "session-a", &wt_a.join("src/net.rs"));
+    let out_b = post_edit(&shared, "session-b", &wt_b.join("src/app.rs"));
+    assert!(
+        !out_b.contains("net."),
+        "half-written file removed its symbols: {out_b}"
+    );
+    assert!(!out_a.contains("net."), "{out_a}");
+
+    // Fixed again: a session that starts using `third` later hears nothing stale.
+    fs::write(wt_a.join("src/net.rs"), net.replace("    1\n", "    11\n")).unwrap();
+    post_edit(&shared, "session-a", &wt_a.join("src/net.rs"));
+    fs::write(wt_c.join("src/app.rs"), uses).unwrap();
+    let out_c = post_edit(&shared, "session-c", &wt_c.join("src/app.rs"));
+    assert!(!out_c.contains("net.third"), "stale contract for `third`: {out_c}");
+}
+
+/// A session that really removed a function and then put it back: peers told
+/// of the removal hear it is back, and a session that starts using it later is
+/// not told it was removed.
+#[test]
+fn ambient_a_contract_change_that_is_undone_is_withdrawn() {
+    let lib = "def keep():\n    return 0\n\n\ndef third(a):\n    return a\n";
+    let (root, repo, shared) = ambient_repo(&[("lib.py", lib)]);
+    let head = repo.rev_parse("HEAD").unwrap();
+    let tmp = root.parent().unwrap().to_path_buf();
+    let (wt_a, wt_b, wt_c) = (tmp.join("wt-a"), tmp.join("wt-b"), tmp.join("wt-c"));
+    for (wt, br) in [(&wt_a, "feat-a"), (&wt_b, "feat-b"), (&wt_c, "feat-c")] {
+        repo.worktree_add(wt, br, &head).unwrap();
+    }
+    fs::write(
+        wt_b.join("b.py"),
+        "from lib import third\n\n\ndef go():\n    return third(1)\n",
+    )
+    .unwrap();
+    post_edit(&shared, "session-b", &wt_b.join("b.py"));
+
+    fs::write(wt_a.join("lib.py"), "def keep():\n    return 0\n").unwrap();
+    post_edit(&shared, "session-a", &wt_a.join("lib.py"));
+    let out_b = post_edit(&shared, "session-b", &wt_b.join("b.py"));
+    assert!(out_b.contains("lib.third"), "the real removal is announced: {out_b}");
+
+    // Put back (with a new body): b hears it is back; a newcomer hears nothing.
+    fs::write(wt_a.join("lib.py"), lib.replace("return a\n", "return a  # back\n")).unwrap();
+    post_edit(&shared, "session-a", &wt_a.join("lib.py"));
+    let out_b = post_edit(&shared, "session-b", &wt_b.join("b.py"));
+    assert!(
+        out_b.contains("lib.third") && out_b.contains("def third(a)"),
+        "b not told it is back: {out_b}"
+    );
+    fs::write(
+        wt_c.join("c.py"),
+        "from lib import third\n\n\ndef c():\n    return third(2)\n",
+    )
+    .unwrap();
+    let out_c = post_edit(&shared, "session-c", &wt_c.join("c.py"));
+    assert!(
+        !out_c.contains("lib.third"),
+        "newcomer told of a withdrawn change: {out_c}"
+    );
+}
+
+/// Rust lint and documentation attributes do not change a function's contract
+/// for callers; a parameter change still does.
+#[test]
+fn ambient_a_rust_lint_attribute_is_not_a_contract_change() {
+    let net = "pub fn post(x: i32) -> i32 {\n    x\n}\n";
+    let (root, repo, shared) = ambient_repo(&[
+        ("src/lib.rs", "pub mod net;\npub mod app;\n"),
+        ("src/net.rs", net),
+        ("src/app.rs", "pub fn idle() {}\n"),
+    ]);
+    let head = repo.rev_parse("HEAD").unwrap();
+    let tmp = root.parent().unwrap().to_path_buf();
+    let (wt_a, wt_b) = (tmp.join("wt-a"), tmp.join("wt-b"));
+    repo.worktree_add(&wt_a, "feat-a", &head).unwrap();
+    repo.worktree_add(&wt_b, "feat-b", &head).unwrap();
+    fs::write(
+        wt_b.join("src/app.rs"),
+        "use crate::net::post;\n\npub fn go() -> i32 {\n    post(1)\n}\n",
+    )
+    .unwrap();
+    post_edit(&shared, "session-b", &wt_b.join("src/app.rs"));
+
+    let attrs = "#[allow(clippy::result_large_err)]\n#[inline]\n#[must_use]\n/// Docs.\n#[doc = \"more\"]\n";
+    fs::write(wt_a.join("src/net.rs"), format!("{attrs}{net}")).unwrap();
+    let out_a = post_edit(&shared, "session-a", &wt_a.join("src/net.rs"));
+    let out_b = post_edit(&shared, "session-b", &wt_b.join("src/app.rs"));
+    assert!(
+        !out_b.contains("contract change"),
+        "lint attribute is breaking: {out_b}"
+    );
+    assert!(!out_a.contains("contract change"), "{out_a}");
+
+    fs::write(
+        wt_a.join("src/net.rs"),
+        format!("{attrs}pub fn post(x: i64) -> i32 {{\n    x as i32\n}}\n"),
+    )
+    .unwrap();
+    post_edit(&shared, "session-a", &wt_a.join("src/net.rs"));
+    let out_b = post_edit(&shared, "session-b", &wt_b.join("src/app.rs"));
+    assert!(
+        out_b.contains("BREAKING") && out_b.contains("post"),
+        "real change missed: {out_b}"
+    );
 }

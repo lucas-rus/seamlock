@@ -24,8 +24,8 @@ pub mod workspace;
 
 use anyhow::{Context, Result};
 use seamlock_core::{
-    AgentId, BranchFootprint, Directory, Finding, Gate, Notice, Summary, SymbolChange, SymbolId, analyze, diff_symbols,
-    summarize,
+    AgentId, BranchFootprint, Directory, Finding, Gate, Notice, Summary, Symbol, SymbolChange, SymbolId, analyze,
+    diff_symbols, summarize,
 };
 use seamlock_git::{FileStatus, Repo};
 use seamlock_lang::{FileIndex, LangError, RepoIndex};
@@ -104,6 +104,22 @@ pub fn footprint_and_index(
     base_index: &RepoIndex,
     warnings: &mut Vec<String>,
 ) -> Result<(BranchFootprint, RepoIndex)> {
+    footprint_and_index_keeping(repo, base, branch, base_files, base_index, &BTreeMap::new(), warnings)
+}
+
+/// Like [`footprint_and_index`]. A changed file that does not parse (usually
+/// one an agent is in the middle of editing) is indexed only in part: the
+/// symbols the parser lost keep their version from `previous` (the branch's
+/// last parse of that file's symbols), or else from the base, so they never look removed.
+pub fn footprint_and_index_keeping(
+    repo: &Repo,
+    base: &str,
+    branch: &str,
+    base_files: &BTreeMap<String, FileIndex>,
+    base_index: &RepoIndex,
+    previous: &BTreeMap<String, Vec<Symbol>>,
+    warnings: &mut Vec<String>,
+) -> Result<(BranchFootprint, RepoIndex)> {
     let changed = repo.changed_files(base, branch)?;
     let changed_files: BTreeSet<String> = changed.iter().map(|c| c.path.clone()).collect();
     let py: Vec<&seamlock_git::ChangedFile> = changed
@@ -127,9 +143,17 @@ pub fn footprint_and_index(
         }
         let Some(src) = contents.get(&c.path) else { continue };
         match index_source(&c.path, src) {
-            Ok(f) => {
+            Ok(mut f) => {
                 if f.has_errors {
                     warnings.push(format!("{branch}:{}: syntax errors (partial index)", c.path));
+                    let prev = previous
+                        .get(&c.path)
+                        .or_else(|| base_files.get(&c.path).map(|b| &b.symbols));
+                    if let Some(prev) = prev {
+                        let parsed: BTreeSet<&SymbolId> = f.symbols.iter().map(|s| &s.id).collect();
+                        let lost: Vec<Symbol> = prev.iter().filter(|s| !parsed.contains(&s.id)).cloned().collect();
+                        f.symbols.extend(lost);
+                    }
                 }
                 new_files.insert(c.path.clone(), f);
             }

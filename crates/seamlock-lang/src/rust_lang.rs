@@ -273,7 +273,10 @@ impl<'a> Extractor<'a> {
                 attrs.push(n);
                 continue;
             }
-            let item_attrs = std::mem::take(&mut attrs);
+            let item_attrs: Vec<Node> = std::mem::take(&mut attrs)
+                .into_iter()
+                .filter(|a| self.is_contract_attr(*a))
+                .collect();
             match n.kind() {
                 "line_comment" | "block_comment" | "inner_attribute_item" => {}
                 "function_item" | "function_signature_item" => {
@@ -293,6 +296,44 @@ impl<'a> Extractor<'a> {
                 _ => self.collect_refs(n, prefix),
             }
         }
+    }
+
+    /// Whether an outer attribute is part of the item's contract. Lints,
+    /// documentation and optimisation or usage hints (`allow`, `doc`, `inline`,
+    /// `must_use`, `deprecated`, `clippy::`/`rustfmt::` tools...) do not change
+    /// how callers use the item; `cfg`, `derive`, `repr`, `non_exhaustive` and
+    /// the rest do.
+    fn is_contract_attr(&self, a: Node) -> bool {
+        let inner = self
+            .text(a)
+            .trim_start_matches('#')
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim();
+        let path: String = inner
+            .split(|c: char| c == '(' || c == '=' || c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        !(matches!(
+            path.as_str(),
+            "allow"
+                | "warn"
+                | "deny"
+                | "forbid"
+                | "expect"
+                | "doc"
+                | "inline"
+                | "cold"
+                | "track_caller"
+                | "must_use"
+                | "deprecated"
+        ) || path.starts_with("clippy::")
+            || path.starts_with("rustfmt::")
+            || path.starts_with("diagnostic::"))
     }
 
     fn function(&mut self, n: Node, attrs: &[Node], prefix: &SymbolId, is_method: bool) {

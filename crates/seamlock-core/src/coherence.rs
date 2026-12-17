@@ -151,6 +151,8 @@ impl Notice {
                     "[seamlock] {}: {}   v{} -> v{}   (by {})\n",
                     if *breaking {
                         "BREAKING contract change"
+                    } else if reasons.iter().any(|r| r == CHANGE_UNDONE) {
+                        "contract change undone"
                     } else {
                         "compatible contract change"
                     },
@@ -354,6 +356,16 @@ struct SymbolEntry {
     /// Latest high-precision behavioral shift reported on a body-only edit (non-blocking).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     behavioral: Option<(AgentId, Vec<BehaviorShift>)>,
+}
+
+/// The reason given when an agent undid a contract change it had published.
+/// Such a notice is delivered even though it is not breaking: the recipient
+/// was told of a breaking change that no longer exists.
+pub const CHANGE_UNDONE: &str = "change undone: back to the base contract";
+
+/// Whether two contracts (`None`: the symbol does not exist) are the same.
+fn same_contract(a: Option<&Contract>, b: Option<&Contract>) -> bool {
+    a.map(|c| &c.digest) == b.map(|c| &c.digest)
 }
 
 impl SymbolEntry {
@@ -772,6 +784,84 @@ impl Directory {
         notices
     }
 
+    /// Symbols whose latest published contract `agent` wrote and that differ
+    /// from the base.
+    pub fn published_changes_by(&self, agent: &AgentId) -> Vec<SymbolId> {
+        self.symbols
+            .iter()
+            .filter(|(_, e)| {
+                e.published.as_ref().is_some_and(|p| {
+                    p.by.as_ref() == Some(agent) && !same_contract(p.contract.as_ref(), e.base.as_ref())
+                })
+            })
+            .map(|(s, _)| s.clone())
+            .collect()
+    }
+
+    /// `agent` published a contract change to `symbol` and its code is back at
+    /// the base contract (`current`): the change is withdrawn. The base contract
+    /// is published as a new version, peers that were told of the change hear
+    /// it is undone, and agents that start using the symbol later are told
+    /// nothing. Returns no notices if `current` is not the base contract.
+    pub fn withdraw(&mut self, agent: &AgentId, symbol: &SymbolId, current: Option<&Contract>) -> Vec<Notice> {
+        let Some(e) = self.symbols.get_mut(symbol) else {
+            return vec![];
+        };
+        let Some(p) = e.published.as_ref().filter(|p| p.by.as_ref() == Some(agent)) else {
+            return vec![];
+        };
+        if !e.base_known
+            || !same_contract(current, e.base.as_ref())
+            || same_contract(p.contract.as_ref(), e.base.as_ref())
+        {
+            return vec![];
+        }
+        let (before, version) = (p.contract.clone(), p.version + 1);
+        let reason = CHANGE_UNDONE.to_owned();
+        e.published = Some(Published {
+            version,
+            contract: e.base.clone(),
+            by: Some(agent.clone()),
+            rationale: None,
+            breaking_since_base: false,
+            reasons_since_base: Vec::new(),
+        });
+        if e.owner.as_ref() == Some(agent) {
+            e.owner = None;
+            e.pending = None;
+        }
+        let after = e.base.clone();
+        let mut notices = Vec::new();
+        for (b, be) in self.agents.iter_mut() {
+            if b == agent {
+                be.seen.insert(symbol.clone(), version);
+                continue;
+            }
+            let told = be.stale.remove(symbol) | be.seen.get(symbol).is_some_and(|v| *v > 0);
+            if !told {
+                continue;
+            }
+            be.seen.insert(symbol.clone(), version);
+            if be.interested_in(symbol) {
+                notices.push(Notice {
+                    to: b.clone(),
+                    symbol: symbol.clone(),
+                    kind: NoticeKind::ContractChanged {
+                        by: agent.clone(),
+                        version,
+                        before: before.clone(),
+                        after: after.clone(),
+                        rationale: None,
+                        breaking: false,
+                        reasons: vec![reason.clone()],
+                    },
+                    sites: be.uses.get(symbol).cloned().unwrap_or_default(),
+                });
+            }
+        }
+        notices
+    }
+
     /// Publish every pending contract change the agent owns.
     pub fn publish_all(&mut self, agent: &AgentId) -> Vec<Notice> {
         let owned: Vec<SymbolId> = self
@@ -880,6 +970,16 @@ impl Directory {
         let a = self.agents.get_mut(agent).expect("registered");
         let seen = a.seen.get(s).copied().unwrap_or(0);
         let mut out = Vec::new();
+        if let Some(p) = &entry.published
+            && p.by.as_ref() != Some(agent)
+            && p.version > seen
+            && same_contract(p.contract.as_ref(), entry.base.as_ref())
+        {
+            // The published contract is the base one (a change that was undone):
+            // nothing changed for this agent.
+            a.seen.insert(s.clone(), p.version);
+            return out;
+        }
         if let Some(p) = &entry.published
             && p.by.as_ref() != Some(agent)
             && p.version > seen

@@ -1328,3 +1328,77 @@ fn finish_without_waiting_nudges_once_for_a_running_producer() {
         "the nudge does not use up the turn budget"
     );
 }
+
+/// Without a repair pass after integration, an agent whose own check fails is
+/// sent back once at the finish gate even when a silent hand-off just ran that
+/// check: the hand-off's result is not an attempt the agent already made. With
+/// the repair pass (the default), the hand-off's result stays the reference.
+#[test]
+fn without_a_repair_pass_a_failing_check_after_a_silent_hand_off_gets_a_turn() {
+    for repair in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("m.py"), BASE).unwrap();
+        fs::write(
+            root.join("check.sh"),
+            "[ -f test_details.py ] && exit 0\necho 'ImportError: Failed to import test module: test_details'\necho 'ERROR tests::test_details - not found'\nexit 1\n",
+        )
+        .unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(
+            repo.clone(),
+            base.clone(),
+            Mode::Enforce,
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        st.regions = true;
+        st.lean = true;
+        st.repair_after_integration = repair;
+        let mut wts = Vec::new();
+        for name in ["owner", "yielder"] {
+            let wt = tmp.path().join("wt").join(name);
+            repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+            st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+            wts.push(wt);
+        }
+        st.agents.get_mut("owner").unwrap().check = Some("sh check.sh".into());
+        let shared: Shared = Arc::new(Mutex::new(st));
+        let (owner_wt, yielder_wt) = (&wts[0], &wts[1]);
+        edit(
+            &shared,
+            "owner",
+            owner_wt,
+            &format!("{BASE}\n\ndef c():\n    return 3\n"),
+        );
+        edit(
+            &shared,
+            "yielder",
+            yielder_wt,
+            &format!("{BASE}\n\ndef d():\n    return 4\n"),
+        );
+        assert_eq!(stop(&shared, "yielder"), None);
+        // The owner wrote its tests under another name: its check finds none.
+        fs::write(owner_wt.join("test_other.py"), "def test_ok():\n    pass\n").unwrap();
+        let decision = stop(&shared, "owner");
+        if repair {
+            assert_eq!(
+                decision, None,
+                "with a repair pass the hand-off's result is the reference"
+            );
+        } else {
+            assert!(
+                decision.is_some(),
+                "without a repair pass a failing check must give the agent its turn"
+            );
+            fs::rename(owner_wt.join("test_other.py"), owner_wt.join("test_details.py")).unwrap();
+            assert_eq!(stop(&shared, "owner"), None, "fixed: it finishes");
+        }
+    }
+}

@@ -492,6 +492,11 @@ pub struct State {
     /// version, are not reported as second definitions, and a peer whose
     /// snapshot is already in the tree counts as merged.
     pub shared_history: bool,
+    /// A repair pass after integration reruns every ticket's check (as
+    /// `seamlock run` does). When on (the default), a check that still fails
+    /// after a silent hand-off is the agent's new reference and does not send
+    /// it back; when off, the agent gets its turn at the finish gate.
+    pub repair_after_integration: bool,
     /// Agents told once to adapt to a producer that was still running
     /// (`finish_without_waiting`).
     pub(crate) producer_nudged: BTreeSet<String>,
@@ -605,6 +610,7 @@ pub struct StateOptions {
     pub silent_waits: bool,
     pub finish_without_waiting: bool,
     pub shared_history: bool,
+    pub repair_after_integration: bool,
 }
 
 impl Default for StateOptions {
@@ -625,6 +631,7 @@ impl Default for StateOptions {
             silent_waits: false,
             finish_without_waiting: false,
             shared_history: false,
+            repair_after_integration: true,
         }
     }
 }
@@ -677,6 +684,7 @@ impl State {
             ambient: false,
             finish_without_waiting: false,
             shared_history: false,
+            repair_after_integration: true,
             producer_nudged: BTreeSet::new(),
             region_resume_tried: BTreeSet::new(),
             ambient_last_seen: BTreeMap::new(),
@@ -1064,6 +1072,7 @@ impl State {
         self.silent_waits = opts.silent_waits;
         self.finish_without_waiting = opts.finish_without_waiting;
         self.shared_history = opts.shared_history;
+        self.repair_after_integration = opts.repair_after_integration;
     }
 
     /// Hand `from_agent`'s unfinished work and leases to `to_agent`: releases
@@ -3288,11 +3297,13 @@ fn lean_handoff<'a>(
         false
     };
     let silent = after_ok || (broken.is_empty() && (!h.yielded || all_preexisting));
+    let st_repair_later = st.repair_after_integration;
     if let Some(a) = st.agents.get_mut(agent) {
         a.check_baseline = Some((after_ok, after_fail.clone()));
-        if silent {
+        if silent && st_repair_later {
             // The check result after the hand-off is the new reference; the
-            // agent is not sent back for failures the merge did not cause.
+            // agent is not sent back for failures the merge did not cause
+            // (the repair pass after integration covers them).
             a.check_failures = Some(after_fail.len().max(usize::from(!after_ok)));
         } else {
             a.check_failures = None;

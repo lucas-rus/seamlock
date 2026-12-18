@@ -2,6 +2,11 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.46] - 2026-12-18
+
+### Fixed
+- **The task that specifies a name owns it.** When two agents define the same new name, the first to write it used to keep it and the other was told to reuse it or rename. If the first was a consumer writing its own version of a function another ticket asks for (by its signature), the right agent renamed its function and the wrong one survived (seen in the 6-agent full-stack benchmark: `addComment` with the consumer's signature, 2 tests failed). Now a task that writes the name with its signature (`addComment(issueId, input)`) owns it, the first definer is told to reuse it, and when both or neither specify it the first definer keeps it as before. `State::set_task` lets embedders record a task they learn after adding the agent.
+
 ## [0.4.45] - 2026-12-18
 
 ### Fixed

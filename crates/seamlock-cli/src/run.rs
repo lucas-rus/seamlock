@@ -992,7 +992,7 @@ fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
 /// 2) Shared Base Repo Snapshot (inlines small/medium starter codebases ≤16 KB once
 ///    so every agent skips Steps 1–3 exploration, or falls back to a shared global
 ///    PageRank RepoMap on larger repositories).
-fn build_shared_prefix(repo: &Repo, base: &str, tasks: &[Task]) -> String {
+pub fn build_shared_prefix(repo: &Repo, base: &str, tasks: &[Task]) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();

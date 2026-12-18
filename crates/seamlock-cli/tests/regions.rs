@@ -1402,3 +1402,54 @@ fn without_a_repair_pass_a_failing_check_after_a_silent_hand_off_gets_a_turn() {
         }
     }
 }
+
+/// Lean gate: an agent that yielded lines (undid its own change to them while
+/// the owner worked) always gets a turn after the hand-off, even when its check
+/// passes: no test may cover the change it has to make again. A silent finish
+/// here dropped the yielding agent's feature in a two-agent run (2026-12-18).
+#[test]
+fn lean_hand_off_after_yielding_lines_always_gets_a_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("m.py"), BASE).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(
+        repo.clone(),
+        base.clone(),
+        Mode::Enforce,
+        None,
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    st.regions = true;
+    st.lean = true;
+    let mut wts = Vec::new();
+    for name in ["owner", "yielder"] {
+        let wt = tmp.path().join("wt").join(name);
+        repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+        st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+        wts.push(wt);
+    }
+    // A check that passes whatever the yielder does to those lines.
+    st.agents.get_mut("yielder").unwrap().check = Some(if cfg!(windows) { "exit 0".into() } else { "true".into() });
+    let shared: Shared = Arc::new(Mutex::new(st));
+    let (owner_wt, yielder_wt) = (&wts[0], &wts[1]);
+    edit(&shared, "owner", owner_wt, &BASE.replace("return 1", "return 10"));
+    let out = edit(&shared, "yielder", yielder_wt, &BASE.replace("return 1", "return 11"));
+    assert!(out.contains("region conflict"), "{out}");
+    // The yielder steps back from the owner's lines, as told.
+    edit(&shared, "yielder", yielder_wt, BASE);
+    assert_eq!(stop(&shared, "owner"), None);
+    let reason = stop(&shared, "yielder").expect("a turn to redo the yielded change, not a silent finish");
+    assert!(reason.contains("make it again on top of theirs"), "{reason}");
+    assert!(
+        fs::read_to_string(yielder_wt.join("m.py"))
+            .unwrap()
+            .contains("return 10")
+    );
+}

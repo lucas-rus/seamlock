@@ -3373,7 +3373,11 @@ fn lean_handoff<'a>(
     } else {
         false
     };
-    let silent = after_ok || (broken.is_empty() && (!h.yielded || all_preexisting));
+    // An agent that yielded lines left its own change to them out while the
+    // owner worked: a passing check does not show that change was made again
+    // (no test may cover it), so it always gets a turn to redo it on top.
+    let silent = !h.yielded && (after_ok || broken.is_empty());
+    let _ = all_preexisting;
     let st_repair_later = st.repair_after_integration;
     if let Some(a) = st.agents.get_mut(agent) {
         a.check_baseline = Some((after_ok, after_fail.clone()));
@@ -3403,6 +3407,13 @@ fn lean_handoff<'a>(
         if stat.len() > HANDOFF_STAT_LINES {
             extra.push_str(&format!("  ... and {} more lines\n", stat.len() - HANDOFF_STAT_LINES));
         }
+    }
+    if h.yielded && after_ok {
+        extra.push_str(
+            "\nYou left lines to them while they worked, and their version of those lines is in now. If your own \
+             change to those lines is not there any more, make it again on top of theirs, keeping what they added, \
+             then run the tests and finish.\n",
+        );
     }
     if broken.is_empty() && !after_ok {
         // Nothing broke, but the agent yielded lines it may have to rewrite:

@@ -2,6 +2,14 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.45] - 2026-12-18
+
+### Fixed
+- **A yielded change is never dropped silently.** With `--lean`, an agent that yielded lines to an owner (undid its own change to them while the owner worked) finished without a turn whenever its check passed after the hand-off, even though no test may cover the change it had to make again: its feature could be lost. It now always gets one turn to redo it on top of the owner's version.
+
+### Changed
+- **`run::build_shared_prefix` is public** so embedders can give their agents the same shared prefix as `seamlock run` (team scope roster and base snapshot or repo map).
+
 ## [0.4.44] - 2026-12-18
 
 ### Changed

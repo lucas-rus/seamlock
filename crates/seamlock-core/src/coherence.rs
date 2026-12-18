@@ -368,6 +368,29 @@ fn same_contract(a: Option<&Contract>, b: Option<&Contract>) -> bool {
     a.map(|c| &c.digest) == b.map(|c| &c.digest)
 }
 
+/// Names a task writes with a signature: an identifier directly followed by
+/// `(` (`addComment(issueId: number, ...)`, `def place_order(...)`). A name
+/// mentioned without one (`posts it via addComment`) is one it uses.
+pub fn specified_names(task: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let b = task.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'(' && i - start > 1 {
+                out.insert(task[start..i].to_owned());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 impl SymbolEntry {
     fn version(&self) -> u64 {
         self.published.as_ref().map_or(0, |p| p.version)
@@ -396,6 +419,10 @@ struct AgentEntry {
     /// True after [`Directory::release`] has been called for this agent (finished/stopped).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     finished: bool,
+    /// Names the agent's task writes with a signature (`name(`): the ones it is
+    /// asked to define, as opposed to names it only mentions to use.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    specified: BTreeSet<String>,
 }
 
 impl AgentEntry {
@@ -428,6 +455,19 @@ impl Directory {
 
     pub fn agents(&self) -> impl Iterator<Item = &AgentId> {
         self.agents.keys()
+    }
+
+    /// Record the agent's whole task text: the names it specifies with a
+    /// signature are the ones it owns when another agent defines them too.
+    pub fn set_task_spec(&mut self, agent: &AgentId, task: &str) {
+        let e = self.agents.entry(agent.clone()).or_default();
+        e.specified = specified_names(task);
+    }
+
+    /// Whether `agent`'s task specifies the symbol's name with a signature.
+    fn specifies(&self, agent: &AgentId, symbol: &SymbolId) -> bool {
+        let name = symbol.0.rsplit(['.', ':']).next().unwrap_or(&symbol.0);
+        self.agents.get(agent).is_some_and(|e| e.specified.contains(name))
     }
 
     /// The task an agent registered with (first line of its ticket).
@@ -557,6 +597,34 @@ impl Directory {
 
         // Brand-new symbols: track first definer and report duplicate definitions.
         for c in changes.iter().filter(|c| matches!(c.kind, ChangeKind::Added)) {
+            // The task that specifies a name owns it, even when another agent
+            // defined it first: a consumer writing its own version of a
+            // producer's function must not make the producer rename the one
+            // its task asked for (seen in the 6-agent full-stack benchmark:
+            // the consumer's `addComment` had the wrong signature).
+            if let Some((first, _)) = self.symbols.get(&c.symbol).and_then(|e| e.defined_by.clone())
+                && &first != agent
+                && self.specifies(agent, &c.symbol)
+                && !self.specifies(&first, &c.symbol)
+            {
+                let entry = self.symbols.get_mut(&c.symbol).expect("present");
+                entry.defined_by = Some((agent.clone(), c.after.clone()));
+                self.agents.get_mut(agent).unwrap().duplicates.remove(&c.symbol);
+                if let Some(f) = self.agents.get_mut(&first)
+                    && f.duplicates.insert(c.symbol.clone(), agent.clone()).is_none()
+                {
+                    notices.push(Notice {
+                        to: first.clone(),
+                        symbol: c.symbol.clone(),
+                        kind: NoticeKind::DuplicateSymbol {
+                            owner: agent.clone(),
+                            existing: c.after.clone(),
+                        },
+                        sites: vec![],
+                    });
+                }
+                continue;
+            }
             let entry = self.symbols.entry(c.symbol.clone()).or_default();
             if !entry.base_known {
                 entry.base = None;
@@ -1389,6 +1457,65 @@ mod tests {
         let renamed = change("m._b_helper", ChangeKind::Added, None, Some("def _b_helper(x)"));
         d.observe_footprint(&b, &[renamed], BTreeMap::new());
         assert!(d.finish_gate(&b).is_open());
+    }
+
+    #[test]
+    fn a_task_specifies_the_names_it_writes_with_a_signature() {
+        let n = specified_names(
+            "In `frontend/src/api.ts`, export `listComments(issueId: number)` and \
+             `addComment(issueId: number, input)`; post the note via `addComment`.",
+        );
+        assert!(n.contains("listComments") && n.contains("addComment"), "{n:?}");
+        let uses = specified_names("Posts the initial comment via `addComment` if given.");
+        assert!(!uses.contains("addComment"), "{uses:?}");
+    }
+
+    /// The task that specifies a name owns it, even when another agent defined
+    /// it first: the first definer is told to reuse it, not the owner.
+    #[test]
+    fn the_task_that_specifies_a_name_owns_it() {
+        let (consumer, owner) = (AgentId::new("frontend"), AgentId::new("comments"));
+        let mut d = Directory::new();
+        d.set_task_spec(&consumer, "Post the note via `addComment`.");
+        d.set_task_spec(&owner, "Export `addComment(issueId: number, input)`.");
+        let add = change(
+            "web.api.addComment",
+            ChangeKind::Added,
+            None,
+            Some("function addComment(id, body)"),
+        );
+        assert!(
+            d.observe_footprint(&consumer, std::slice::from_ref(&add), BTreeMap::new())
+                .is_empty()
+        );
+        let n = d.observe_footprint(&owner, &[add], BTreeMap::new());
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].to, consumer, "the consumer is told, not the owner");
+        assert!(matches!(&n[0].kind, NoticeKind::DuplicateSymbol { owner: o, .. } if o == &owner));
+        assert!(d.finish_gate(&owner).is_open(), "the owner is not held");
+        assert!(
+            !d.finish_gate(&consumer).is_open(),
+            "the consumer must reuse the owner's"
+        );
+        assert_eq!(d.defined_by(&SymbolId::new("web.api.addComment")), Some(&owner));
+    }
+
+    /// Without a task that specifies the name (or when both do), the first
+    /// definer keeps it, as before.
+    #[test]
+    fn without_a_specifying_task_the_first_definer_keeps_a_name() {
+        for (ta, tb) in [("", ""), ("make `helper(x)`", "make `helper(x)` too")] {
+            let (a, b) = (AgentId::new("A"), AgentId::new("B"));
+            let mut d = Directory::new();
+            d.set_task_spec(&a, ta);
+            d.set_task_spec(&b, tb);
+            let add = change("m.helper", ChangeKind::Added, None, Some("def helper(x)"));
+            d.observe_footprint(&a, std::slice::from_ref(&add), BTreeMap::new());
+            let n = d.observe_footprint(&b, &[add], BTreeMap::new());
+            assert_eq!(n.len(), 1);
+            assert_eq!(n[0].to, b);
+            assert!(!d.finish_gate(&b).is_open());
+        }
     }
 
     #[test]

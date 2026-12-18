@@ -1125,6 +1125,15 @@ impl State {
         self.add_agent_with(name, Arc::new(LocalWorktree(worktree)), branch, task, None);
     }
 
+    /// The agent's task changed (an embedder that learns it after adding the
+    /// agent, e.g. a person's next task): its summary and the names it
+    /// specifies, which decide who owns a name two agents define.
+    pub fn set_task(&mut self, agent: &str, task: &str) {
+        let id = AgentId::new(agent);
+        self.dir.register_agent(&id, Some(first_line(task, 120)));
+        self.dir.set_task_spec(&id, task);
+    }
+
     /// Add an agent whose tree is any [`Workspace`], with its acceptance check.
     pub fn add_agent_with(
         &mut self,
@@ -1137,6 +1146,7 @@ impl State {
         let rank = self.agents.len();
         self.dir
             .register_agent(&AgentId::new(name), Some(first_line(task, 120)));
+        self.dir.set_task_spec(&AgentId::new(name), task);
         self.agents.insert(
             name.to_owned(),
             AgentInfo {

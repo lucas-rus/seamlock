@@ -3957,9 +3957,8 @@ fn peer_check_gate<'a>(
                 let repo = &repo;
                 scope.spawn(move || {
                     let existing = repo.rev_parse(&branch).ok();
-                    let needs_commit = p_wt.local_path().is_some()
-                        || existing.is_none()
-                        || (snap.is_some() && snap != existing);
+                    let needs_commit =
+                        p_wt.local_path().is_some() || existing.is_none() || (snap.is_some() && snap != existing);
                     if needs_commit {
                         let _ = p_wt.commit_if_dirty(repo, &format!("agent {name}: work committed by seamlock"));
                     }

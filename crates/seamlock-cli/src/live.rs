@@ -3346,7 +3346,10 @@ fn lean_handoff<'a>(
     let (after_ok, after_text, prior) = match after {
         Ok(o) if o.ok => (true, o.output, Ok((true, String::new()))),
         Ok(o) => {
-            let p = crate::together::test_at(&repo, &before, &cmd);
+            let p = wt
+                .run_at(&repo, &before, &cmd, timeout)
+                .map(|b| (b.ok, b.output))
+                .map_err(|e| e.to_string());
             (false, o.output, p)
         }
         Err(_) => {
@@ -3354,9 +3357,6 @@ fn lean_handoff<'a>(
             return (st, LeanHandoff::Turn(String::new()));
         }
     };
-    // What the hand-off brought in, for the message: the agent would
-    // otherwise spend its first steps on `git log` / `git diff`.
-    let incoming = wt.diff_stat(&before).unwrap_or_default();
     let mut st = shared.lock().expect("state");
     let Ok((before_ok, before_text)) = prior else {
         return (st, LeanHandoff::Turn(String::new()));
@@ -3377,7 +3377,7 @@ fn lean_handoff<'a>(
         after_fail.difference(&before_fail).cloned().collect()
     };
     let all_preexisting = if !after_ok && broken.is_empty() && h.yielded && !after_fail.is_empty() {
-        let (s2, base) = base_failures(shared, st, &cmd);
+        let (s2, base) = base_failures(shared, st, &wt, &cmd);
         st = s2;
         base.is_some_and(|b| after_fail.is_subset(&b))
     } else {
@@ -3407,6 +3407,11 @@ fn lean_handoff<'a>(
     if silent {
         return (st, LeanHandoff::Silent);
     }
+    // What the hand-off brought in, for the message: the agent would
+    // otherwise spend its first steps on `git log` / `git diff`.
+    drop(st);
+    let incoming = wt.diff_stat(&before).unwrap_or_default();
+    let st = shared.lock().expect("state");
     let mut extra = String::new();
     let stat: Vec<&str> = incoming.lines().collect();
     if !stat.is_empty() {
@@ -3465,6 +3470,7 @@ const HANDOFF_STAT_LINES: usize = 15;
 fn base_failures<'a>(
     shared: &'a Shared,
     st: std::sync::MutexGuard<'a, State>,
+    wt: &Arc<dyn Workspace>,
     cmd: &str,
 ) -> (std::sync::MutexGuard<'a, State>, Option<BTreeSet<String>>) {
     if let Some(v) = st.base_failures.get(cmd).cloned() {
@@ -3473,11 +3479,11 @@ fn base_failures<'a>(
     let (repo, base) = (st.repo.clone(), st.base.clone());
     drop(st);
     let mut base_out = None;
-    let v = match crate::together::test_at(&repo, &base, cmd) {
-        Ok((true, _)) => Some(BTreeSet::new()),
-        Ok((false, out)) => {
-            base_out = Some(check_fingerprint(&out));
-            Some(crate::together::failing_tests(&out)).filter(|f| !f.is_empty())
+    let v = match wt.run_at(&repo, &base, cmd, crate::shell::check_timeout()) {
+        Ok(o) if o.ok => Some(BTreeSet::new()),
+        Ok(o) => {
+            base_out = Some(check_fingerprint(&o.output));
+            Some(crate::together::failing_tests(&o.output)).filter(|f| !f.is_empty())
         }
         Err(_) => None,
     };
@@ -3536,7 +3542,7 @@ fn check_gate<'a>(
     // them now, and the repair pass after integration reruns every check with everyone's code. A timeout, or output
     // that names no tests, is handled as before.
     if st.lean && st.mode == Mode::Enforce && !timed_out && !failing.is_empty() {
-        let (s2, base) = base_failures(shared, st, &cmd);
+        let (s2, base) = base_failures(shared, st, &wt, &cmd);
         st = s2;
         unchanged = check_found_no_tests(&text) && st.base_outputs.get(&cmd) == Some(&check_fingerprint(&text));
         if let Some(base) = base
@@ -3906,12 +3912,17 @@ fn peer_check_gate<'a>(
         return (st, None);
     }
     let wt = a.workspace.clone();
-    let Ok(me) = wt.snapshot(&st.repo) else {
-        return (st, None);
-    };
     let order = crate::run::merge_order(&st);
     #[allow(clippy::type_complexity)]
-    let candidates: Vec<(String, Arc<dyn Workspace>, String, String, bool, BTreeSet<String>)> = order
+    let candidates: Vec<(
+        String,
+        Arc<dyn Workspace>,
+        String,
+        Option<String>,
+        String,
+        bool,
+        BTreeSet<String>,
+    )> = order
         .into_iter()
         .filter_map(|n| st.agents.get(&n))
         .filter(|p| p.name != agent && p.status == Status::Finished)
@@ -3922,6 +3933,7 @@ fn peer_check_gate<'a>(
                 p.name.clone(),
                 p.workspace.clone(),
                 p.branch.clone(),
+                p.snapshot.clone(),
                 cmd,
                 passed_alone,
                 baseline,
@@ -3931,26 +3943,42 @@ fn peer_check_gate<'a>(
     if candidates.is_empty() {
         return (st, None);
     }
-    let mut specs = Vec::new();
-    for (name, p_wt, branch, cmd, passed_alone, baseline_fails) in candidates {
-        let _ = p_wt.commit_if_dirty(&st.repo, &format!("agent {name}: work committed by seamlock"));
-        if let Ok(head) = st.repo.rev_parse(&branch) {
-            specs.push(PeerSpec {
-                name,
-                workspace: p_wt,
-                head,
-                cmd,
-                passed_alone,
-                baseline_fails,
-            });
-        }
-    }
-    if specs.is_empty() {
-        return (st, None);
-    }
     let repo = st.repo.clone();
     let base_commit = st.base.clone();
     drop(st);
+
+    let Ok(me) = wt.snapshot(&repo) else {
+        return (shared.lock().expect("state"), None);
+    };
+    let specs: Vec<PeerSpec> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .into_iter()
+            .map(|(name, p_wt, branch, snap, cmd, passed_alone, baseline_fails)| {
+                let repo = &repo;
+                scope.spawn(move || {
+                    let existing = repo.rev_parse(&branch).ok();
+                    let needs_commit = p_wt.local_path().is_some()
+                        || existing.is_none()
+                        || (snap.is_some() && snap != existing);
+                    if needs_commit {
+                        let _ = p_wt.commit_if_dirty(repo, &format!("agent {name}: work committed by seamlock"));
+                    }
+                    repo.rev_parse(&branch).ok().map(|head| PeerSpec {
+                        name,
+                        workspace: p_wt,
+                        head,
+                        cmd,
+                        passed_alone,
+                        baseline_fails,
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    });
+    if specs.is_empty() {
+        return (shared.lock().expect("state"), None);
+    }
 
     // Build virtual union of finished peers (`peers_only`) and `peers_only + me` (`with_me`).
     let mut peers_only = base_commit;
@@ -3969,47 +3997,57 @@ fn peer_check_gate<'a>(
 
     // Each check runs on the combined commits in its owner's workspace
     // (`Workspace::run_at`: a scratch worktree of the repository by default),
-    // so a workspace is only ever asked to run its own agent's check.
-    let mut culprits: Vec<(String, String, String, Vec<String>, String)> = Vec::new();
+    // in parallel across finished peers so wall time scales with the slowest
+    // check rather than the sum of all peers.
     let timeout = crate::shell::check_timeout();
-    for sp in &specs {
-        let Ok(out) = sp.workspace.run_at(&repo, &with_me, &sp.cmd, timeout) else {
-            continue;
-        };
-        if out.ok {
-            continue;
-        }
-        let text = out.output;
-        let fails_merged = crate::together::failing_tests(&text);
-        let mut regressed: BTreeSet<String> = if !fails_merged.is_empty() {
-            fails_merged.difference(&sp.baseline_fails).cloned().collect()
-        } else if sp.passed_alone {
-            ["(acceptance check failed when merged with your changes)".to_owned()].into()
-        } else {
-            BTreeSet::new()
-        };
-        if regressed.is_empty() {
-            continue;
-        }
-
-        // Confirm `peers_only` (without `me`) did not already fail these tests.
-        if let Ok(p_out) = sp.workspace.run_at(&repo, &peers_only, &sp.cmd, timeout)
-            && !p_out.ok
-        {
-            for pre in crate::together::failing_tests(&p_out.output) {
-                regressed.remove(&pre);
-            }
-        }
-        if !regressed.is_empty() {
-            culprits.push((
-                sp.name.clone(),
-                sp.head.clone(),
-                sp.cmd.clone(),
-                regressed.into_iter().collect(),
-                text,
-            ));
-        }
-    }
+    let culprits: Vec<(String, String, String, Vec<String>, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = specs
+            .iter()
+            .map(|sp| {
+                let repo = &repo;
+                let with_me = &with_me;
+                let peers_only = &peers_only;
+                scope.spawn(move || {
+                    let Ok(out) = sp.workspace.run_at(repo, with_me, &sp.cmd, timeout) else {
+                        return None;
+                    };
+                    if out.ok {
+                        return None;
+                    }
+                    let text = out.output;
+                    let fails_merged = crate::together::failing_tests(&text);
+                    let mut regressed: BTreeSet<String> = if !fails_merged.is_empty() {
+                        fails_merged.difference(&sp.baseline_fails).cloned().collect()
+                    } else if sp.passed_alone {
+                        ["(acceptance check failed when merged with your changes)".to_owned()].into()
+                    } else {
+                        BTreeSet::new()
+                    };
+                    if regressed.is_empty() {
+                        return None;
+                    }
+                    // Confirm `peers_only` (without `me`) did not already fail these tests.
+                    if let Ok(p_out) = sp.workspace.run_at(repo, peers_only, &sp.cmd, timeout)
+                        && !p_out.ok
+                    {
+                        for pre in crate::together::failing_tests(&p_out.output) {
+                            regressed.remove(&pre);
+                        }
+                    }
+                    (!regressed.is_empty()).then(|| {
+                        (
+                            sp.name.clone(),
+                            sp.head.clone(),
+                            sp.cmd.clone(),
+                            regressed.into_iter().collect(),
+                            text,
+                        )
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    });
 
     st = shared.lock().expect("state");
     if culprits.is_empty() {

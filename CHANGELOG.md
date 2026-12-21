@@ -2,6 +2,12 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.47] - 2026-12-22
+
+### Changed
+- **Parallel peer regression checks & workspace-aware verification:** `base_failures` and `lean_handoff` now execute check commands via `Workspace::run_at`, `lean_handoff` skips `diff_stat` on silent hand-offs, and `peer_check_gate` releases the global state lock and runs finished peer checks concurrently via `std::thread::scope`.
+- **Ambient session autodetection:** automatically labels ambient sessions by detected client (`claude`, `opencode`, `cursor`, `codex`, `gemini`, `windsurf`) when available.
+
 ## [0.4.46] - 2026-12-18
 
 ### Fixed

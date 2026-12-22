@@ -401,7 +401,7 @@ fn ensure_revision_unlocked(shared: &Shared, rev: &str) {
     }
 }
 
-fn refresh_unlocked(shared: &Shared, agent: &str, force_publish: bool) -> Result<()> {
+pub(crate) fn refresh_unlocked(shared: &Shared, agent: &str, force_publish: bool) -> Result<()> {
     let inputs = {
         let st = shared.lock().expect("state");
         st.collect_refresh_inputs(agent)?
@@ -524,6 +524,11 @@ pub struct State {
     started: Instant,
     /// Called with every logged event (`set_event_hook`).
     on_event: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    /// Event counter + condvar signalled whenever an agent finishes, exits, or
+    /// is removed so waiting finish-gate threads wake immediately without polling.
+    pub(crate) gate_notify: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    /// Memoised pairwise `(me_sha, peer_sha)` region checks (immutable per commit SHA).
+    pub(crate) region_pair_cache: HashMap<(String, String), crate::regions::RegionPairCheck>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -700,7 +705,22 @@ impl State {
             log,
             started: Instant::now(),
             on_event: None,
+            gate_notify: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+            region_pair_cache: HashMap::new(),
         })
+    }
+
+    /// Current generation counter of finish-gate wakeup events.
+    pub(crate) fn gate_gen(&self) -> u64 {
+        *self.gate_notify.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wake every thread currently waiting at the finish gate (e.g. when an
+    /// agent finishes, exits, is taken over, or disconnects).
+    pub fn notify_gate_waiters(&self) {
+        let mut g = self.gate_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.gate_notify.1.notify_all();
     }
 
     /// Call `hook` with every event the engine logs (the same JSON as a line
@@ -743,6 +763,7 @@ impl State {
             "finished",
             json!({ "agent": agent, "interactive": true, "seq": seq, "merged": merged }),
         );
+        self.notify_gate_waiters();
     }
 
     /// Restore an agent's finish order and the peers merged into it, as the
@@ -1118,6 +1139,7 @@ impl State {
             "takeover",
             json!({ "from": from_agent, "to": to_agent, "rev": rev, "files": touched_files }),
         );
+        self.notify_gate_waiters();
         Ok((rev, check, touched_files))
     }
 
@@ -2389,6 +2411,7 @@ fn remove_ambient_agent(st: &mut State, agent: &str, reason: Option<&str>) {
         payload["reason"] = json!(r);
     }
     st.log("session_end", payload);
+    st.notify_gate_waiters();
 }
 
 /// Files the operating system writes into folders on its own (Finder,
@@ -3825,6 +3848,7 @@ pub fn resume_due(shared: &Shared, round: u32) -> Vec<Resume> {
                     if let Some(a) = st.agents.get_mut(&n) {
                         a.status = Status::Finished;
                     }
+                    st.notify_gate_waiters();
                     continue;
                 }
                 let reason = serde_json::from_str::<Value>(&out)
@@ -3912,6 +3936,7 @@ fn peer_check_gate<'a>(
         return (st, None);
     }
     let wt = a.workspace.clone();
+    let my_snap = a.snapshot.clone();
     let order = crate::run::merge_order(&st);
     #[allow(clippy::type_complexity)]
     let candidates: Vec<(
@@ -3947,7 +3972,11 @@ fn peer_check_gate<'a>(
     let base_commit = st.base.clone();
     drop(st);
 
-    let Ok(me) = wt.snapshot(&repo) else {
+    let Ok(me) = (if wt.local_path().is_none() {
+        my_snap.map(Ok).unwrap_or_else(|| wt.snapshot(&repo))
+    } else {
+        wt.snapshot(&repo)
+    }) else {
         return (shared.lock().expect("state"), None);
     };
     let specs: Vec<PeerSpec> = std::thread::scope(|scope| {
@@ -4048,30 +4077,30 @@ fn peer_check_gate<'a>(
         handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     });
 
-    st = shared.lock().expect("state");
     if culprits.is_empty() {
-        return (st, None);
+        return (shared.lock().expect("state"), None);
     }
 
     // Batch-merge ALL regressed peers' finished branches into `agent`'s worktree
-    // so `agent` resolves every peer regression in a single turn.
+    // outside `State`'s mutex so other agents' hooks are never stalled.
     let mut merged_peers: Vec<String> = Vec::new();
+    let mut merged_entries: Vec<(String, String)> = Vec::new();
     let mut any_merged = false;
     let mut current_me = me;
     for (peer_name, peer_head, _, _, _) in &culprits {
-        if st.repo.is_ancestor(peer_head, &current_me) {
+        if repo.is_ancestor(peer_head, &current_me) {
             merged_peers.push(peer_name.clone());
             continue;
         }
         let _ = wt.commit_if_dirty(
-            &st.repo,
+            &repo,
             &format!("seamlock: checkpoint of {agent} before peer-regression merge"),
         );
         let msg = format!("seamlock: merge {peer_name} into {agent} to resolve peer regression");
-        let res = match wt.merge_into(&st.repo, peer_head, &msg) {
+        let res = match wt.merge_into(&repo, peer_head, &msg) {
             Ok(m) if m.clean => Ok(m),
             Ok(m) => wt.merge_into_union(
-                &st.repo,
+                &repo,
                 peer_head,
                 &msg,
                 &m.conflicted_files,
@@ -4085,20 +4114,29 @@ fn peer_check_gate<'a>(
         {
             any_merged = true;
             merged_peers.push(peer_name.clone());
-            let new_base = st.advance_base(&st.agents[agent].base.clone(), peer_head);
+            merged_entries.push((peer_name.clone(), peer_head.clone()));
+            if let Ok(s) = wt.snapshot(&repo) {
+                current_me = s;
+            }
+        }
+    }
+
+    st = shared.lock().expect("state");
+    for (peer_name, peer_head) in &merged_entries {
+        if let Some(cur_base) = st.agents.get(agent).map(|a| a.base.clone()) {
+            let new_base = st.advance_base(&cur_base, peer_head);
             if let Some(a) = st.agents.get_mut(agent) {
                 a.base = new_base;
                 a.merged_producers.insert(peer_name.clone());
                 a.merged_revs.insert(peer_name.clone(), peer_head.clone());
                 a.stats.merges.push(peer_name.clone());
             }
-            if let Ok(s) = wt.snapshot(&st.repo) {
-                current_me = s;
-            }
         }
     }
     if any_merged {
-        let _ = st.refresh_inner(agent, true);
+        drop(st);
+        let _ = refresh_unlocked(shared, agent, true);
+        st = shared.lock().expect("state");
     }
     if let Some(a) = st.agents.get_mut(agent) {
         a.peer_check_blocks += 1;
@@ -4182,15 +4220,24 @@ fn peer_check_gate<'a>(
     (st, Some(reason))
 }
 
-fn finish(st: &mut State, agent: &str) {
+fn finish_unlocked(shared: &Shared, st: std::sync::MutexGuard<'_, State>, agent: &str) {
+    let Some((wt, repo, branch)) = st
+        .agents
+        .get(agent)
+        .map(|a| (a.workspace.clone(), st.repo.clone(), a.branch.clone()))
+    else {
+        return;
+    };
+    drop(st);
+    let _ = wt.commit_if_dirty(&repo, &format!("agent {agent}: work committed by seamlock"));
+    let new_head = repo.rev_parse(&branch).ok();
+
+    let mut st = shared.lock().expect("state");
     st.finishes += 1;
     let seq = st.finishes;
     if let Some(a) = st.agents.get_mut(agent) {
         a.finish_seq = Some(seq);
-        let _ = a
-            .workspace
-            .commit_if_dirty(&st.repo, &format!("agent {agent}: work committed by seamlock"));
-        if let Ok(h) = st.repo.rev_parse(&a.branch) {
+        if let Some(h) = new_head {
             a.snapshot = Some(h);
         }
         a.status = Status::Finished;
@@ -4203,7 +4250,8 @@ fn finish(st: &mut State, agent: &str) {
         .map(|a| a.merged_producers.clone())
         .unwrap_or_default();
     st.log("finished", json!({ "agent": agent, "seq": seq, "merged": merged }));
-    announce_built(st, agent);
+    st.notify_gate_waiters();
+    announce_built_unlocked(shared, st, agent);
 }
 
 /// Tell the other agents what `agent`'s finished work adds (tables, routes,
@@ -4212,12 +4260,14 @@ fn finish(st: &mut State, agent: &str) {
 /// what is new: not announced by this agent before (an interactive session
 /// finishes every turn) and not built by a teammate that finished earlier
 /// (combines bring their work into this tree).
-fn announce_built(st: &mut State, agent: &str) {
+fn announce_built_unlocked(shared: &Shared, st: std::sync::MutexGuard<'_, State>, agent: &str) {
     let Some(a) = st.agents.get(agent) else { return };
     let Some(head) = a.snapshot.clone() else { return };
     let base = a.base.clone();
+    let repo = st.repo.clone();
     let earlier: BTreeSet<String> = st.agents.values().flat_map(|o| o.built_items.iter().cloned()).collect();
-    let built = crate::built::built_between(&st.repo, &base, &head).without(&earlier);
+    drop(st);
+    let built = crate::built::built_between(&repo, &base, &head).without(&earlier);
     if built.is_empty() {
         return;
     }
@@ -4227,6 +4277,7 @@ fn announce_built(st: &mut State, agent: &str) {
          writing your own versions; if your feature needs one changed, change it on top of theirs.",
         lines.join("\n  ")
     );
+    let mut st = shared.lock().expect("state");
     if let Some(a) = st.agents.get_mut(agent) {
         a.built_items.extend(built.items());
         a.built_all.extend(&built);
@@ -4235,6 +4286,29 @@ fn announce_built(st: &mut State, agent: &str) {
         a.built_files.extend(built.files.iter().cloned());
     }
     st.log("built", json!({ "agent": agent, "built": lines }));
+}
+
+/// Wait until a gate wakeup event advances `gate_notify` past `seen_gen`,
+/// `deadline` elapses, or the 15s safety re-check interval expires — without
+/// holding `State`'s mutex.
+fn wait_for_gate_event(notify: &Arc<(Mutex<u64>, std::sync::Condvar)>, seen_gen: u64, deadline: Instant) {
+    let now = Instant::now();
+    if now >= deadline {
+        return;
+    }
+    let until = now + deadline.saturating_duration_since(now).min(Duration::from_secs(15));
+    let mut g = notify.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *g == seen_gen {
+        let rem = until.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let (guard, timeout) = notify.1.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+        g = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
 }
 
 impl State {
@@ -4284,7 +4358,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         let mut st = shared.lock().expect("state");
         st.log("error", json!({ "agent": agent, "error": e.to_string() }));
     }
-    let deadline = {
+    let (deadline, gate_notify) = {
         let mut st = shared.lock().expect("state");
         if st.mode != Mode::Enforce || !st.enforce_gate {
             let remaining = st.auto_ack(agent);
@@ -4292,23 +4366,25 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 "stop",
                 json!({ "agent": agent, "would_block": !remaining.is_empty(), "stale": remaining.keys().collect::<Vec<_>>() }),
             );
-            let (mut st, block) = check_gate(shared, st, agent);
+            let (st, block) = check_gate(shared, st, agent);
             if let Some(reason) = block {
                 return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
             }
-            finish(&mut st, agent);
+            finish_unlocked(shared, st, agent);
             return (String::new(), 0);
         }
         // Finish without waiting: no wait at all (the deadline has already passed).
-        if st.finish_without_waiting {
+        let dl = if st.finish_without_waiting {
             Instant::now()
         } else {
             Instant::now() + st.max_wait
-        }
+        };
+        (dl, st.gate_notify.clone())
     };
 
     loop {
         let mut st = shared.lock().expect("state");
+        let seen_gen = st.gate_gen();
         // Re-established below only if this agent keeps waiting.
         st.waiting.remove(agent);
         // Liveness: Seamlock never holds an agent forever. After MAX_GATE_BLOCKS
@@ -4322,7 +4398,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 "stop",
                 json!({ "agent": agent, "decision": "allow", "reason": "block_limit" }),
             );
-            finish(&mut st, agent);
+            finish_unlocked(shared, st, agent);
             return (String::new(), 0);
         }
 
@@ -4355,7 +4431,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                     st.waiting.insert(agent.to_owned(), owners.clone());
                     st.log("wait", json!({ "agent": agent, "for": owners, "reason": "file_lease" }));
                     drop(st);
-                    std::thread::sleep(Duration::from_secs(2));
+                    wait_for_gate_event(&gate_notify, seen_gen, deadline);
                     continue;
                 }
                 if let Some(a) = st.agents.get_mut(agent) {
@@ -4371,14 +4447,15 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
         }
 
         // A merge with conflict markers is in progress: finish it first.
-        if (st.peer_merge || st.regions)
-            && st.agents.get(agent).is_some_and(|a| a.pending_peer.is_some())
-            && let Some(reason) = finish_pending_merge(&mut st, agent)
-        {
-            if let Some(a) = st.agents.get_mut(agent) {
-                a.stats.gate_blocks += 1;
+        if (st.peer_merge || st.regions) && st.agents.get(agent).is_some_and(|a| a.pending_peer.is_some()) {
+            let (guard, maybe_reason) = finish_pending_merge_unlocked(shared, st, agent);
+            st = guard;
+            if let Some(reason) = maybe_reason {
+                if let Some(a) = st.agents.get_mut(agent) {
+                    a.stats.gate_blocks += 1;
+                }
+                return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
             }
-            return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
         }
         let (remaining, gate_open) = if st.contracts {
             let remaining = st.auto_ack(agent);
@@ -4400,9 +4477,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                             json!({ "agent": agent, "for": owners, "reason": "file_existence" }),
                         );
                         drop(st);
-                        let step = Duration::from_secs(2)
-                            .min(deadline.saturating_duration_since(now).max(Duration::from_millis(10)));
-                        std::thread::sleep(step);
+                        wait_for_gate_event(&gate_notify, seen_gen, deadline);
                         continue;
                     }
                     let waited = !waitable.is_empty();
@@ -4433,7 +4508,9 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 }
             }
             if st.regions {
-                match crate::regions::gate(&mut st, agent, Instant::now() < deadline) {
+                let (guard, gate_outcome) = crate::regions::gate_unlocked(shared, st, agent, Instant::now() < deadline);
+                st = guard;
+                match gate_outcome {
                     crate::regions::Gate::Clear => {}
                     // Finish without waiting: the owner is still working; this agent
                     // finishes now and the owner's version reaches it when the
@@ -4449,7 +4526,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                             st.waiting.insert(agent.to_owned(), waitable);
                             st.log("wait", json!({ "agent": agent, "for": owners, "reason": "region" }));
                             drop(st);
-                            std::thread::sleep(Duration::from_secs(2));
+                            wait_for_gate_event(&gate_notify, seen_gen, deadline);
                             continue;
                         }
                         let waited = !waitable.is_empty();
@@ -4513,14 +4590,16 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                     }
                 }
             }
-            if st.peer_merge
-                && let Some(reason) = integrate_peers(&mut st, agent)
-            {
-                if let Some(a) = st.agents.get_mut(agent) {
-                    a.stats.gate_blocks += 1;
-                    a.check_failures = None;
+            if st.peer_merge {
+                let (guard, maybe_reason) = integrate_peers_unlocked(shared, st, agent);
+                st = guard;
+                if let Some(reason) = maybe_reason {
+                    if let Some(a) = st.agents.get_mut(agent) {
+                        a.stats.gate_blocks += 1;
+                        a.check_failures = None;
+                    }
+                    return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
                 }
-                return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
             }
             let (guard, block) = check_gate(shared, st, agent);
             st = guard;
@@ -4577,30 +4656,55 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 }
             }
             if let Some(cmd) = st.together.clone() {
-                // Fails together: test the merge with finished peers (outside
-                // the state lock, so other agents' hooks are not delayed).
-                let wt = st.agents[agent].workspace.clone();
-                let me = wt.snapshot(&st.repo).unwrap_or_default();
+                // Fails together: snapshot, peer commit, and test check all run
+                // outside the state lock so other agents' hooks are not delayed.
+                let (wt, repo, my_snap) = (
+                    st.agents[agent].workspace.clone(),
+                    st.repo.clone(),
+                    st.agents[agent].snapshot.clone(),
+                );
                 let affected = st.agents.get(agent).and_then(|a| {
                     a.index
                         .as_ref()
                         .map(|ix| ix.affected_tests(&BTreeSet::new(), &a.touched_files))
                 });
                 let order = crate::run::merge_order(&st);
-                let finished: Vec<(String, Arc<dyn Workspace>, String)> = order
+                #[allow(clippy::type_complexity)]
+                let finished: Vec<(String, Arc<dyn Workspace>, String, Option<String>)> = order
                     .into_iter()
                     .filter_map(|name| st.agents.get(&name))
                     .filter(|p| p.name != agent && p.status == Status::Finished)
-                    .map(|p| (p.name.clone(), p.workspace.clone(), p.branch.clone()))
+                    .map(|p| {
+                        (
+                            p.name.clone(),
+                            p.workspace.clone(),
+                            p.branch.clone(),
+                            p.snapshot.clone(),
+                        )
+                    })
                     .collect();
+                drop(st);
+                let me = if wt.local_path().is_none()
+                    && let Some(s) = my_snap
+                {
+                    s
+                } else {
+                    wt.snapshot(&repo).unwrap_or_default()
+                };
                 let mut peers = Vec::new();
-                for (name, p_wt, branch) in finished {
-                    let _ = p_wt.commit_if_dirty(&st.repo, &format!("agent {name}: work committed by seamlock"));
-                    if let Ok(h) = st.repo.rev_parse(&branch) {
+                for (name, p_wt, branch, p_snap) in finished {
+                    let existing = repo.rev_parse(&branch).ok();
+                    let needs_commit =
+                        p_wt.local_path().is_some() || existing.is_none() || (p_snap.is_some() && p_snap != existing);
+                    if needs_commit {
+                        let _ = p_wt.commit_if_dirty(&repo, &format!("agent {name}: work committed by seamlock"));
+                    }
+                    if let Ok(h) = repo.rev_parse(&branch) {
                         peers.push((name, h));
                     }
                 }
                 let key = format!("{me}:{peers:?}");
+                st = shared.lock().expect("state");
                 let cached = st
                     .together_cache
                     .get(agent)
@@ -4610,7 +4714,6 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                     Some(v) => v,
                     None if me.is_empty() => crate::together::Verdict::Skipped("no snapshot".into()),
                     None => {
-                        let repo = st.repo.clone();
                         drop(st);
                         let v = crate::together::check_with_affected(&repo, &cmd, &me, &peers, affected.as_ref());
                         st = shared.lock().expect("state");
@@ -4639,7 +4742,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 }
             }
             st.log("stop", json!({ "agent": agent, "decision": "allow" }));
-            finish(&mut st, agent);
+            finish_unlocked(shared, st, agent);
             return (String::new(), 0);
         }
 
@@ -4681,7 +4784,7 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 st.log("wait", json!({ "agent": agent, "for": running }));
                 st.waiting.insert(agent.to_owned(), waitable);
                 drop(st);
-                std::thread::sleep(Duration::from_secs(2));
+                wait_for_gate_event(&gate_notify, seen_gen, deadline);
                 continue;
             }
             let conforming: Vec<SymbolId> = remaining
@@ -4776,32 +4879,52 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
 
         let mut merge_notes = Vec::new();
         for p in &stale_producers {
-            let (wt, base) = {
-                let a = &st.agents[agent];
-                (a.workspace.clone(), a.base.clone())
+            let Some((wt, base, repo, peer_merge)) = st
+                .agents
+                .get(agent)
+                .map(|a| (a.workspace.clone(), a.base.clone(), st.repo.clone(), st.peer_merge))
+            else {
+                break;
             };
-            let Some((p_branch, p_wt)) = st.agents.get(p).map(|x| (x.branch.clone(), x.workspace.clone())) else {
+            let Some((p_branch, p_wt, p_snap)) = st
+                .agents
+                .get(p)
+                .map(|x| (x.branch.clone(), x.workspace.clone(), x.snapshot.clone()))
+            else {
                 continue;
             };
-            if let Err(e) =
-                p_wt.commit_if_dirty(&st.repo, &format!("agent {p}: work committed by seamlock for merging"))
-            {
-                st.log("error", json!({ "agent": p, "error": e.to_string() }));
-            }
-            let p_head = match st.repo.rev_parse(&p_branch) {
+            drop(st);
+            let existing = repo.rev_parse(&p_branch).ok();
+            let needs_commit =
+                p_wt.local_path().is_some() || existing.is_none() || (p_snap.is_some() && p_snap != existing);
+            let p_commit_err = if needs_commit {
+                p_wt.commit_if_dirty(&repo, &format!("agent {p}: work committed by seamlock for merging"))
+                    .err()
+            } else {
+                None
+            };
+            let p_head = match repo.rev_parse(&p_branch) {
                 Ok(h) => h,
                 Err(e) => {
+                    st = shared.lock().expect("state");
+                    if let Some(ce) = p_commit_err {
+                        st.log("error", json!({ "agent": p, "error": ce.to_string() }));
+                    }
                     st.log("error", json!({ "agent": agent, "error": e.to_string() }));
                     continue;
                 }
             };
-            if st.peer_merge {
+            if peer_merge {
                 let result = wt
-                    .commit_if_dirty(&st.repo, &format!("seamlock: checkpoint of {agent} before merging {p}"))
+                    .commit_if_dirty(&repo, &format!("seamlock: checkpoint of {agent} before merging {p}"))
                     .and_then(|pmh| {
-                        wt.merge_keep_conflicts(&st.repo, &p_head, &format!("seamlock: merge {p} into {agent}"))
+                        wt.merge_keep_conflicts(&repo, &p_head, &format!("seamlock: merge {p} into {agent}"))
                             .map(|out| (pmh, out))
                     });
+                st = shared.lock().expect("state");
+                if let Some(ce) = p_commit_err {
+                    st.log("error", json!({ "agent": p, "error": ce.to_string() }));
+                }
                 match result {
                     Ok((pmh, out)) if !out.clean => {
                         if let Some(a) = st.agents.get_mut(agent) {
@@ -4845,12 +4968,12 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 continue;
             }
             let result = wt
-                .commit_if_dirty(&st.repo, &format!("seamlock: checkpoint of {agent} before merging {p}"))
+                .commit_if_dirty(&repo, &format!("seamlock: checkpoint of {agent} before merging {p}"))
                 .and_then(
-                    |_| match wt.merge_into(&st.repo, &p_head, &format!("seamlock: merge {p} into {agent}")) {
+                    |_| match wt.merge_into(&repo, &p_head, &format!("seamlock: merge {p} into {agent}")) {
                         Ok(m) if m.clean => Ok(m),
                         Ok(m) => wt.merge_into_union(
-                            &st.repo,
+                            &repo,
                             &p_head,
                             &format!("seamlock: merge {p} into {agent}"),
                             &m.conflicted_files,
@@ -4860,6 +4983,10 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                         Err(e) => Err(e),
                     },
                 );
+            st = shared.lock().expect("state");
+            if let Some(ce) = p_commit_err {
+                st.log("error", json!({ "agent": p, "error": ce.to_string() }));
+            }
             match result {
                 Ok(m) if m.clean => {
                     let new_base = st.advance_base(&base, &p_head);
@@ -4894,7 +5021,10 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             }
         }
         if !merge_notes.is_empty() {
-            if let Err(e) = st.refresh_inner(agent, true) {
+            drop(st);
+            let refresh_err = refresh_unlocked(shared, agent, true).err();
+            st = shared.lock().expect("state");
+            if let Some(e) = refresh_err {
                 st.log("error", json!({ "agent": agent, "error": e.to_string() }));
             }
             let remaining = st.auto_ack(agent);
@@ -5161,100 +5291,122 @@ fn check_peer_hunk_survival(
 /// if the agent may finish.
 /// A merge left with conflict markers in `agent`'s worktree (peer merge or a
 /// region hand-off): hold the agent until no markers remain and peer code
-/// survives conflict resolution, then commit it.
-fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
-    let wt = st.agents[agent].workspace.clone();
-    if let Some((peer, head, pre_merge_head)) = st.agents[agent].pending_peer.clone() {
-        let pending_files = st.agents[agent].pending_conflicts.clone();
-        let unresolved: Vec<String> = pending_files
-            .iter()
-            .filter(|f| wt.has_conflict_markers(f))
-            .cloned()
-            .collect();
-        if !unresolved.is_empty() {
-            st.log(
-                "stop",
-                json!({ "agent": agent, "decision": "block", "reason": "unresolved_conflicts" }),
-            );
-            return Some(format!(
+/// survives conflict resolution, then commit it — dropping `State`'s mutex
+/// around every workspace RPC.
+fn finish_pending_merge_unlocked<'a>(
+    shared: &'a Shared,
+    st: std::sync::MutexGuard<'a, State>,
+    agent: &str,
+) -> (std::sync::MutexGuard<'a, State>, Option<String>) {
+    let Some((wt, repo, pending_peer, pending_files, agent_base)) = st.agents.get(agent).and_then(|a| {
+        let p = a.pending_peer.clone()?;
+        Some((
+            a.workspace.clone(),
+            st.repo.clone(),
+            p,
+            a.pending_conflicts.clone(),
+            a.base.clone(),
+        ))
+    }) else {
+        return (st, None);
+    };
+    let (peer, head, pre_merge_head) = pending_peer;
+    drop(st);
+
+    let unresolved: Vec<String> = pending_files
+        .iter()
+        .filter(|f| wt.has_conflict_markers(f))
+        .cloned()
+        .collect();
+    if !unresolved.is_empty() {
+        let mut st = shared.lock().expect("state");
+        st.log(
+            "stop",
+            json!({ "agent": agent, "decision": "block", "reason": "unresolved_conflicts" }),
+        );
+        return (
+            st,
+            Some(format!(
                 "[seamlock] The merge of agent `{peer}`'s work still has unresolved conflict markers in: {}. \
                  Resolve them so that both your feature and theirs work, run the tests, then finish.",
                 unresolved.join(", ")
+            )),
+        );
+    }
+    let survival = check_peer_hunk_survival(&repo, &agent_base, &pre_merge_head, &head, wt.as_ref(), &pending_files);
+    if !survival.is_empty() {
+        let mut st = shared.lock().expect("state");
+        st.log(
+            "peer_hunk_clobbered",
+            json!({
+                "agent": agent,
+                "peer": peer,
+                "parse_error_files": survival.parse_error_files,
+                "keep_ours_files": survival.keep_ours_files,
+                "missing_symbols": survival.missing_symbols,
+            }),
+        );
+        st.log(
+            "stop",
+            json!({ "agent": agent, "decision": "block", "reason": "peer_hunk_clobbered", "peer": peer }),
+        );
+        let mut details = Vec::new();
+        if !survival.parse_error_files.is_empty() {
+            details.push(format!(
+                "syntax/parse errors remain in: {}",
+                survival.parse_error_files.join(", ")
             ));
         }
-        let agent_base = st.agents[agent].base.clone();
-        let survival = check_peer_hunk_survival(
-            &st.repo,
-            &agent_base,
-            &pre_merge_head,
-            &head,
-            wt.as_ref(),
-            &pending_files,
-        );
-        if !survival.is_empty() {
-            st.log(
-                "peer_hunk_clobbered",
-                json!({
-                    "agent": agent,
-                    "peer": peer,
-                    "parse_error_files": survival.parse_error_files,
-                    "keep_ours_files": survival.keep_ours_files,
-                    "missing_symbols": survival.missing_symbols,
-                }),
-            );
-            st.log(
-                "stop",
-                json!({ "agent": agent, "decision": "block", "reason": "peer_hunk_clobbered", "peer": peer }),
-            );
-            let mut details = Vec::new();
-            if !survival.parse_error_files.is_empty() {
-                details.push(format!(
-                    "syntax/parse errors remain in: {}",
-                    survival.parse_error_files.join(", ")
-                ));
-            }
-            if !survival.keep_ours_files.is_empty() {
-                details.push(format!(
-                    "these file(s) are identical to your pre-merge version (discarding `{peer}`'s changes): {}",
-                    survival.keep_ours_files.join(", ")
-                ));
-            }
-            if !survival.missing_symbols.is_empty() {
-                let syms: Vec<String> = survival
-                    .missing_symbols
-                    .iter()
-                    .take(8)
-                    .map(|(f, s)| format!("`{s}` ({f})"))
-                    .collect();
-                details.push(format!(
-                    "newly added symbol(s) from `{peer}` were dropped: {}",
-                    syms.join(", ")
-                ));
-            }
-            return Some(format!(
+        if !survival.keep_ours_files.is_empty() {
+            details.push(format!(
+                "these file(s) are identical to your pre-merge version (discarding `{peer}`'s changes): {}",
+                survival.keep_ours_files.join(", ")
+            ));
+        }
+        if !survival.missing_symbols.is_empty() {
+            let syms: Vec<String> = survival
+                .missing_symbols
+                .iter()
+                .take(8)
+                .map(|(f, s)| format!("`{s}` ({f})"))
+                .collect();
+            details.push(format!(
+                "newly added symbol(s) from `{peer}` were dropped: {}",
+                syms.join(", ")
+            ));
+        }
+        return (
+            st,
+            Some(format!(
                 "[seamlock] Conflict resolution against finished agent `{peer}` appears to have dropped `{peer}`'s \
                  work ({}). Keep BOTH your changes and `{peer}`'s changes (inspect `git show {head}:<file>` if needed), \
                  re-run tests, then finish.",
                 details.join("; ")
-            ));
-        }
-        let commit_msg = format!("seamlock: merge {peer} into {agent} (conflicts resolved)");
-        match wt.commit_if_dirty(&st.repo, &commit_msg) {
-            Ok(cur_head) => {
-                // If the agent resolved markers and ran `git merge --abort` or a
-                // single-parent commit, record `head` as a parent so git knows
-                // `peer` is already merged and Seamlock never re-merges it twice.
-                if !st.repo.is_ancestor(&head, &cur_head)
-                    && let Err(e) = wt.record_merge_parent(&st.repo, &head, &commit_msg)
-                {
-                    st.log("error", json!({ "agent": agent, "error": e.to_string() }));
-                }
-            }
-            Err(e) => {
-                st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+            )),
+        );
+    }
+    let commit_msg = format!("seamlock: merge {peer} into {agent} (conflicts resolved)");
+    let mut commit_err: Option<String> = None;
+    match wt.commit_if_dirty(&repo, &commit_msg) {
+        Ok(cur_head) => {
+            // If the agent resolved markers and ran `git merge --abort` or a
+            // single-parent commit, record `head` as a parent so git knows
+            // `peer` is already merged and Seamlock never re-merges it twice.
+            if !repo.is_ancestor(&head, &cur_head)
+                && let Err(e) = wt.record_merge_parent(&repo, &head, &commit_msg)
+            {
+                commit_err = Some(e.to_string());
             }
         }
-        let base = st.agents[agent].base.clone();
+        Err(e) => {
+            commit_err = Some(e.to_string());
+        }
+    }
+    let mut st = shared.lock().expect("state");
+    if let Some(e) = commit_err {
+        st.log("error", json!({ "agent": agent, "error": e }));
+    }
+    if let Some(base) = st.agents.get(agent).map(|a| a.base.clone()) {
         let new_base = st.advance_base(&base, &head);
         if let Some(a) = st.agents.get_mut(agent) {
             a.base = new_base;
@@ -5262,31 +5414,35 @@ fn finish_pending_merge(st: &mut State, agent: &str) -> Option<String> {
             a.pending_conflicts.clear();
             a.pending_peer = None;
         }
-        st.log("peer_merge_resolved", json!({ "agent": agent, "peer": peer }));
-        let _ = st.refresh_inner(agent, true);
     }
-
-    None
+    st.log("peer_merge_resolved", json!({ "agent": agent, "peer": peer }));
+    drop(st);
+    let _ = refresh_unlocked(shared, agent, true);
+    (shared.lock().expect("state"), None)
 }
 
-fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
-    let wt = st.agents[agent].workspace.clone();
-
+fn integrate_peers_unlocked<'a>(
+    shared: &'a Shared,
+    st: std::sync::MutexGuard<'a, State>,
+    agent: &str,
+) -> (std::sync::MutexGuard<'a, State>, Option<String>) {
     // 1. A merge is in progress: wait until all markers are gone, then commit it.
-    if let Some(reason) = finish_pending_merge(st, agent) {
-        return Some(reason);
+    let (mut st, pending_reason) = finish_pending_merge_unlocked(shared, st, agent);
+    if pending_reason.is_some() {
+        return (st, pending_reason);
     }
 
     // 2. Find a finished peer whose work conflicts textually with ours.
-    let me = match wt.snapshot(&st.repo) {
-        Ok(c) => c,
-        Err(e) => {
-            st.log("error", json!({ "agent": agent, "error": e.to_string() }));
-            return None;
-        }
+    let Some((wt, repo, my_snap)) = st
+        .agents
+        .get(agent)
+        .map(|a| (a.workspace.clone(), st.repo.clone(), a.snapshot.clone()))
+    else {
+        return (st, None);
     };
-    let order = crate::run::merge_order(st);
-    let peers: Vec<(String, Arc<dyn Workspace>, String)> = order
+    let order = crate::run::merge_order(&st);
+    #[allow(clippy::type_complexity)]
+    let peers: Vec<(String, Arc<dyn Workspace>, String, Option<String>)> = order
         .into_iter()
         .filter_map(|name| st.agents.get(&name))
         .filter(|p| p.name != agent && p.status == Status::Finished)
@@ -5294,24 +5450,51 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
             let head = st.repo.rev_parse(&p.branch).unwrap_or_default();
             !st.has_latest(agent, &p.name, &head)
         })
-        .map(|p| (p.name.clone(), p.workspace.clone(), p.branch.clone()))
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.workspace.clone(),
+                p.branch.clone(),
+                p.snapshot.clone(),
+            )
+        })
         .collect();
-    for (peer, p_wt, p_branch) in peers {
-        let _ = p_wt.commit_if_dirty(
-            &st.repo,
-            &format!("agent {peer}: work committed by seamlock for merging"),
-        );
-        let Ok(head) = st.repo.rev_parse(&p_branch) else {
+    drop(st);
+
+    let mut me = if wt.local_path().is_none()
+        && let Some(s) = my_snap
+    {
+        s
+    } else {
+        match wt.snapshot(&repo) {
+            Ok(c) => c,
+            Err(e) => {
+                let mut st = shared.lock().expect("state");
+                st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+                return (st, None);
+            }
+        }
+    };
+
+    for (peer, p_wt, p_branch, p_snap) in peers {
+        let existing = repo.rev_parse(&p_branch).ok();
+        let needs_commit =
+            p_wt.local_path().is_some() || existing.is_none() || (p_snap.is_some() && p_snap != existing);
+        if needs_commit {
+            let _ = p_wt.commit_if_dirty(&repo, &format!("agent {peer}: work committed by seamlock for merging"));
+        }
+        let Ok(head) = repo.rev_parse(&p_branch) else {
             continue;
         };
-        if st.repo.is_ancestor(&head, &me) {
+        if repo.is_ancestor(&head, &me) {
+            let mut st = shared.lock().expect("state");
             if let Some(a) = st.agents.get_mut(agent) {
                 a.merged_producers.insert(peer.clone());
                 a.merged_revs.insert(peer, head);
             }
             continue;
         }
-        let Ok(m) = st.repo.merge_tree(&me, &head) else {
+        let Ok(m) = repo.merge_tree(&me, &head) else {
             continue;
         };
         if m.clean {
@@ -5319,12 +5502,11 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
         }
         // If the collision is a verified pure two-sided insertion union, keep
         // both insertions cleanly instead of dumping conflict markers!
-        let _ = wt.commit_if_dirty(
-            &st.repo,
-            &format!("seamlock: checkpoint of {agent} before merging {peer}"),
-        );
+        let checkpoint = wt
+            .commit_if_dirty(&repo, &format!("seamlock: checkpoint of {agent} before merging {peer}"))
+            .ok();
         if let Ok(u) = wt.merge_into_union(
-            &st.repo,
+            &repo,
             &head,
             &format!("seamlock: union merge {peer} into {agent}"),
             &m.conflicted_files,
@@ -5332,24 +5514,48 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
             &crate::regions::verify_union,
         ) && u.clean
         {
-            let base = st.agents[agent].base.clone();
-            let new_base = st.advance_base(&base, &head);
-            if let Some(a) = st.agents.get_mut(agent) {
-                a.base = new_base;
-                a.merged_producers.insert(peer.clone());
-                a.merged_revs.insert(peer.clone(), head);
-                a.stats.merges.push(peer.clone());
+            {
+                let mut st = shared.lock().expect("state");
+                if let Some(base) = st.agents.get(agent).map(|a| a.base.clone()) {
+                    let new_base = st.advance_base(&base, &head);
+                    if let Some(a) = st.agents.get_mut(agent) {
+                        a.base = new_base;
+                        a.merged_producers.insert(peer.clone());
+                        a.merged_revs.insert(peer.clone(), head);
+                        a.stats.merges.push(peer.clone());
+                    }
+                }
+                st.log(
+                    "peer_merge",
+                    json!({ "agent": agent, "peer": peer, "clean": true, "union": true }),
+                );
             }
-            st.log(
-                "peer_merge",
-                json!({ "agent": agent, "peer": peer, "clean": true, "union": true }),
-            );
-            let _ = st.refresh_inner(agent, true);
+            let _ = refresh_unlocked(shared, agent, true);
+            if let Some(s) = shared
+                .lock()
+                .expect("state")
+                .agents
+                .get(agent)
+                .and_then(|a| a.snapshot.clone())
+            {
+                me = s;
+            }
             continue;
         }
-        let pre_merge_head = wt.head(&st.repo).unwrap_or_else(|_| st.agents[agent].base.clone());
-        match wt.merge_keep_conflicts(&st.repo, &head, &format!("seamlock: merge {peer} into {agent}")) {
+        let pre_merge_head = checkpoint.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            wt.head(&repo).unwrap_or_else(|_| {
+                shared
+                    .lock()
+                    .expect("state")
+                    .agents
+                    .get(agent)
+                    .map(|a| a.base.clone())
+                    .unwrap_or_default()
+            })
+        });
+        match wt.merge_keep_conflicts(&repo, &head, &format!("seamlock: merge {peer} into {agent}")) {
             Ok(out) => {
+                let mut st = shared.lock().expect("state");
                 if let Some(a) = st.agents.get_mut(agent) {
                     a.merged_producers.insert(peer.clone());
                     a.merged_revs.insert(peer.clone(), head.clone());
@@ -5360,33 +5566,46 @@ fn integrate_peers(st: &mut State, agent: &str) -> Option<String> {
                     json!({ "agent": agent, "peer": peer, "clean": out.clean, "files": out.conflicted_files }),
                 );
                 if out.clean {
-                    let base = st.agents[agent].base.clone();
-                    let new_base = st.advance_base(&base, &head);
-                    if let Some(a) = st.agents.get_mut(agent) {
-                        a.base = new_base;
+                    if let Some(base) = st.agents.get(agent).map(|a| a.base.clone()) {
+                        let new_base = st.advance_base(&base, &head);
+                        if let Some(a) = st.agents.get_mut(agent) {
+                            a.base = new_base;
+                        }
                     }
-                    let _ = st.refresh_inner(agent, true);
-                    return Some(format!(
-                        "[seamlock] Seamlock merged agent `{peer}`'s finished work into your worktree. Run the \
-                         tests on the merged code and fix anything that broke, then finish."
-                    ));
+                    drop(st);
+                    let _ = refresh_unlocked(shared, agent, true);
+                    st = shared.lock().expect("state");
+                    return (
+                        st,
+                        Some(format!(
+                            "[seamlock] Seamlock merged agent `{peer}`'s finished work into your worktree. Run the \
+                             tests on the merged code and fix anything that broke, then finish."
+                        )),
+                    );
                 }
                 if let Some(a) = st.agents.get_mut(agent) {
                     a.pending_conflicts = out.conflicted_files.clone();
                     a.pending_peer = Some((peer.clone(), head, pre_merge_head));
                 }
-                return Some(format!(
-                    "[seamlock] Agent `{peer}` finished work that conflicts with yours in: {}. Seamlock has merged \
-                     their work into your worktree; the files now contain git conflict markers (<<<<<<<, =======, \
-                     >>>>>>>). Edit these files so that both your feature and theirs are kept and work together \
-                     (remove all markers), run the tests, then finish. Do not discard their changes.",
-                    out.conflicted_files.join(", ")
-                ));
+                return (
+                    st,
+                    Some(format!(
+                        "[seamlock] Agent `{peer}` finished work that conflicts with yours in: {}. Seamlock has merged \
+                         their work into your worktree; the files now contain git conflict markers (<<<<<<<, =======, \
+                         >>>>>>>). Edit these files so that both your feature and theirs are kept and work together \
+                         (remove all markers), run the tests, then finish. Do not discard their changes.",
+                        out.conflicted_files.join(", ")
+                    )),
+                );
             }
-            Err(e) => st.log("error", json!({ "agent": agent, "error": e.to_string() })),
+            Err(e) => {
+                let mut st = shared.lock().expect("state");
+                st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+            }
         }
     }
-    None
+    st = shared.lock().expect("state");
+    (st, None)
 }
 
 /// Serve hook requests on `listener` until the process exits.
@@ -5990,6 +6209,215 @@ mod compact_notice_tests {
                 .matches("[seamlock]")
                 .count(),
             1
+        );
+    }
+}
+
+#[cfg(test)]
+mod gate_scaling_tests {
+    use super::*;
+    use crate::workspace::{LocalWorktree, MergeIntoOutcome, VerifyUnion, Workspace};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Wraps a local git worktree while reporting `local_path() == None` (like a
+    /// remote workspace implementation) and counting `snapshot` / `commit_if_dirty`
+    /// calls so tests can assert zero polling RPCs while agents wait at the gate.
+    #[derive(Debug)]
+    struct CountingRemoteWorkspace {
+        inner: LocalWorktree,
+        snapshots: Arc<AtomicUsize>,
+        commits: Arc<AtomicUsize>,
+    }
+
+    impl CountingRemoteWorkspace {
+        fn new(path: PathBuf) -> (Arc<Self>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let snapshots = Arc::new(AtomicUsize::new(0));
+            let commits = Arc::new(AtomicUsize::new(0));
+            (
+                Arc::new(Self {
+                    inner: LocalWorktree(path),
+                    snapshots: snapshots.clone(),
+                    commits: commits.clone(),
+                }),
+                snapshots,
+                commits,
+            )
+        }
+    }
+
+    impl Workspace for CountingRemoteWorkspace {
+        fn snapshot(&self, repo: &Repo) -> seamlock_git::Result<String> {
+            self.snapshots.fetch_add(1, Ordering::Relaxed);
+            self.inner.snapshot(repo)
+        }
+        fn commit_if_dirty(&self, repo: &Repo, msg: &str) -> seamlock_git::Result<String> {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+            self.inner.commit_if_dirty(repo, msg)
+        }
+        fn head(&self, repo: &Repo) -> seamlock_git::Result<String> {
+            self.inner.head(repo)
+        }
+        fn record_merge_parent(&self, repo: &Repo, peer_head: &str, msg: &str) -> seamlock_git::Result<String> {
+            self.inner.record_merge_parent(repo, peer_head, msg)
+        }
+        fn merge_into(&self, repo: &Repo, rev: &str, msg: &str) -> seamlock_git::Result<MergeIntoOutcome> {
+            self.inner.merge_into(repo, rev, msg)
+        }
+        fn merge_into_union(
+            &self,
+            repo: &Repo,
+            rev: &str,
+            msg: &str,
+            union_files: &[String],
+            theirs_first: bool,
+            verify: &VerifyUnion,
+        ) -> seamlock_git::Result<MergeIntoOutcome> {
+            self.inner
+                .merge_into_union(repo, rev, msg, union_files, theirs_first, verify)
+        }
+        fn merge_keep_conflicts(&self, repo: &Repo, rev: &str, msg: &str) -> seamlock_git::Result<MergeIntoOutcome> {
+            self.inner.merge_keep_conflicts(repo, rev, msg)
+        }
+        fn read_file(&self, file: &str) -> std::io::Result<String> {
+            self.inner.read_file(file)
+        }
+        fn diff_stat(&self, rev: &str) -> seamlock_git::Result<String> {
+            self.inner.diff_stat(rev)
+        }
+        fn run(&self, cmd: &str, timeout: Duration) -> std::io::Result<crate::shell::ShellOutput> {
+            self.inner.run(cmd, timeout)
+        }
+        fn relative(&self, path: &Path) -> Option<String> {
+            self.inner.relative(path)
+        }
+        fn local_path(&self) -> Option<&Path> {
+            None
+        }
+        fn describe(&self) -> String {
+            format!("remote:{}", self.inner.describe())
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(ok.success(), "git {args:?}");
+    }
+
+    /// Waiting at the region finish gate wakes immediately via `gate_notify` when
+    /// the running owner finishes (not on a 2s polling tick), and avoids
+    /// repeatedly calling `snapshot()` or `commit_if_dirty()` on remote workspaces.
+    #[test]
+    fn region_gate_wait_wakes_immediately_without_polling_remote_workspaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("shared.py"), "X = 0\n").unwrap();
+        std::fs::write(root.join("other.py"), "Y = 0\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+
+        let mut st = State::new(repo.clone(), base.clone(), Mode::Enforce, None, Duration::from_secs(10)).unwrap();
+        st.regions = true;
+
+        let wt_done = tmp.path().join("wt_done");
+        let wt_owner = tmp.path().join("wt_owner");
+        let wt_waiter = tmp.path().join("wt_waiter");
+        repo.worktree_add(&wt_done, "b/done", &base).unwrap();
+        repo.worktree_add(&wt_owner, "b/owner", &base).unwrap();
+        repo.worktree_add(&wt_waiter, "b/waiter", &base).unwrap();
+
+        let (ws_done, _, done_commits) = CountingRemoteWorkspace::new(wt_done.clone());
+        let (ws_owner, _, _) = CountingRemoteWorkspace::new(wt_owner.clone());
+        let (ws_waiter, waiter_snaps, _) = CountingRemoteWorkspace::new(wt_waiter.clone());
+
+        st.add_agent_with("done", ws_done, "b/done".into(), "edit other", None);
+        st.add_agent_with("owner", ws_owner, "b/owner".into(), "edit shared", None);
+        st.add_agent_with("waiter", ws_waiter, "b/waiter".into(), "also edit shared", None);
+        let shared: Shared = Arc::new(Mutex::new(st));
+
+        // 1. `done` edits an unrelated file and finishes cleanly.
+        let p_done = wt_done.join("other.py");
+        std::fs::write(&p_done, "Y = 1\n").unwrap();
+        handle(
+            &shared,
+            "done",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": p_done.to_string_lossy() } }),
+        );
+        let (out, _) = handle(&shared, "done", "Stop", &json!({ "session_id": "s-done" }));
+        assert!(out.is_empty(), "done should finish cleanly, got: {out}");
+        let done_commits_after_finish = done_commits.load(Ordering::Relaxed);
+
+        // 2. `owner` (rank 1) and `waiter` (rank 2) edit the same line in shared.py.
+        let p_owner = wt_owner.join("shared.py");
+        std::fs::write(&p_owner, "X = 1\n").unwrap();
+        handle(
+            &shared,
+            "owner",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": p_owner.to_string_lossy() } }),
+        );
+        let p_waiter = wt_waiter.join("shared.py");
+        std::fs::write(&p_waiter, "X = 2\n").unwrap();
+        handle(
+            &shared,
+            "waiter",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": p_waiter.to_string_lossy() } }),
+        );
+        let snaps_before_stop = waiter_snaps.load(Ordering::Relaxed);
+
+        // 3. `waiter` enters Stop and blocks waiting for `owner`.
+        let s_wait = shared.clone();
+        let t_wait = std::thread::spawn(move || handle(&s_wait, "waiter", "Stop", &json!({ "session_id": "s-w" })));
+
+        // Wait until `waiter` is recorded in `waiting`.
+        let wait_enter = Instant::now();
+        loop {
+            if shared.lock().unwrap().waiting.contains_key("waiter") {
+                break;
+            }
+            assert!(
+                wait_enter.elapsed() < Duration::from_secs(3),
+                "waiter never entered waiting"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 4. `owner` finishes; `waiter` must wake via `gate_notify` far faster than a 2s poll tick.
+        let wake_t0 = Instant::now();
+        let (owner_out, _) = handle(&shared, "owner", "Stop", &json!({ "session_id": "s-owner" }));
+        assert!(owner_out.is_empty(), "owner should finish cleanly, got: {owner_out}");
+        let (waiter_out, _) = t_wait.join().unwrap();
+        let wake_elapsed = wake_t0.elapsed();
+
+        let v: Value = serde_json::from_str(&waiter_out).unwrap();
+        assert_eq!(
+            v["decision"], "block",
+            "waiter should receive conflict markers / handoff: {v}"
+        );
+        assert!(
+            wake_elapsed < Duration::from_millis(1500),
+            "waiter took {wake_elapsed:?} to wake after owner finished (expected event-driven wakeup)"
+        );
+        assert_eq!(
+            done_commits.load(Ordering::Relaxed),
+            done_commits_after_finish,
+            "finished remote peer `done` must not be polled with commit_if_dirty during gate checks"
+        );
+        let waiter_stop_snaps = waiter_snaps.load(Ordering::Relaxed) - snaps_before_stop;
+        assert!(
+            waiter_stop_snaps <= 1,
+            "waiter Stop should reuse cached snapshot instead of polling snapshot() (got {waiter_stop_snaps} calls)"
         );
     }
 }

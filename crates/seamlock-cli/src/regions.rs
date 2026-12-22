@@ -28,12 +28,26 @@ use seamlock_git::{Hunk, Repo};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
+
+/// Maximum entries in [`State::region_pair_cache`] before clearing.
+const MAX_REGION_PAIR_CACHE: usize = 4096;
+
+/// Memoised result of checking two immutable commits `(me, peer)` in
+/// [`gate_unlocked`]. Because git commits are content-addressed, ancestry and
+/// merge-tree results for a given SHA pair never change.
+#[derive(Clone)]
+pub(crate) struct RegionPairCheck {
+    pub peer_is_ancestor: bool,
+    pub conflicts: Vec<FileConflict>,
+    pub clean_union: bool,
+}
 
 /// Most lines of the owner's code quoted per hunk in a notice.
 const QUOTE_LINES: usize = 6;
 
 /// One file in which two snapshots conflict, with the colliding hunks.
+#[derive(Clone)]
 pub struct FileConflict {
     pub file: String,
     pub mine: Vec<Hunk>,
@@ -241,33 +255,87 @@ fn can_union_cleanly(repo: &Repo, a: &str, b: &str) -> bool {
     repo.virtual_merge_union(a, b, &verify_union).ok().flatten().is_some()
 }
 
+fn cached_region_pair(shared: &Shared, repo: &Repo, me: &str, peer_rev: &str) -> RegionPairCheck {
+    let key = (me.to_owned(), peer_rev.to_owned());
+    {
+        let st = shared.lock().expect("state");
+        if let Some(hit) = st.region_pair_cache.get(&key) {
+            return hit.clone();
+        }
+    }
+    let check = if me == peer_rev || repo.is_ancestor(peer_rev, me) {
+        RegionPairCheck {
+            peer_is_ancestor: true,
+            conflicts: Vec::new(),
+            clean_union: true,
+        }
+    } else {
+        let found = conflicts(repo, me, peer_rev);
+        let clean_union = found.is_empty() || can_union_cleanly(repo, me, peer_rev);
+        RegionPairCheck {
+            peer_is_ancestor: false,
+            conflicts: found,
+            clean_union,
+        }
+    };
+    {
+        let mut st = shared.lock().expect("state");
+        if st.region_pair_cache.len() >= MAX_REGION_PAIR_CACHE {
+            st.region_pair_cache.clear();
+        }
+        st.region_pair_cache.insert(key, check.clone());
+    }
+    check
+}
+
 struct PeerEditCheck {
     peer: String,
     found: Vec<FileConflict>,
     unioned: BTreeSet<String>,
 }
 
-fn compute_peer_checks(repo: &Repo, me: &str, peers: &[(String, String)]) -> Vec<PeerEditCheck> {
-    let mut out = Vec::new();
-    for (peer, snap) in peers {
-        if repo.is_ancestor(snap, me) || repo.is_ancestor(me, snap) {
-            continue;
-        }
-        let found = conflicts(repo, me, snap);
-        let unioned = if found.is_empty() {
-            BTreeSet::new()
-        } else {
-            let paths: Vec<String> = found.iter().map(|f| f.file.clone()).collect();
-            repo.unionable_files(me, snap, &paths, &verify_union)
-                .unwrap_or_default()
-        };
-        out.push(PeerEditCheck {
-            peer: peer.clone(),
-            found,
-            unioned,
-        });
+fn check_one_peer(repo: &Repo, me: &str, peer: &str, snap: &str) -> Option<PeerEditCheck> {
+    if me == snap || repo.is_ancestor(snap, me) || repo.is_ancestor(me, snap) {
+        return None;
     }
-    out
+    let found = conflicts(repo, me, snap);
+    let unioned = if found.is_empty() {
+        BTreeSet::new()
+    } else {
+        let paths: Vec<String> = found.iter().map(|f| f.file.clone()).collect();
+        repo.unionable_files(me, snap, &paths, &verify_union)
+            .unwrap_or_default()
+    };
+    Some(PeerEditCheck {
+        peer: peer.to_owned(),
+        found,
+        unioned,
+    })
+}
+
+fn compute_peer_checks(repo: &Repo, me: &str, peers: &[(String, String)]) -> Vec<PeerEditCheck> {
+    if peers.len() < 4 {
+        return peers
+            .iter()
+            .filter_map(|(peer, snap)| check_one_peer(repo, me, peer, snap))
+            .collect();
+    }
+    let workers = peers.len().min(6);
+    let chunk_size = peers.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = peers
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|(peer, snap)| check_one_peer(repo, me, peer, snap))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
 }
 
 fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
@@ -717,6 +785,474 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
         Gate::Clear
     } else {
         Gate::Wait(owners, text)
+    }
+}
+
+/// Lock-free variant of [`merge_with_markers`]: drops `State`'s mutex around
+/// all workspace operations (`head`, `merge_keep_conflicts`, `read_file`).
+#[allow(clippy::too_many_arguments)]
+fn merge_with_markers_unlocked<'a>(
+    shared: &'a Shared,
+    st: MutexGuard<'a, State>,
+    agent: &str,
+    wt: &dyn Workspace,
+    peer: &str,
+    head: &str,
+    msg: &str,
+    known_pre_merge_head: Option<String>,
+) -> (MutexGuard<'a, State>, Option<Gate>) {
+    let repo = st.repo.clone();
+    let fallback_base = st
+        .agents
+        .get(agent)
+        .map(|a| a.base.clone())
+        .unwrap_or_else(|| st.base.clone());
+    drop(st);
+
+    let pre_merge_head = known_pre_merge_head
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| wt.head(&repo).unwrap_or(fallback_base));
+    let merge_res = wt.merge_keep_conflicts(&repo, head, msg);
+    let places = match &merge_res {
+        Ok(out) if !out.clean => out
+            .conflicted_files
+            .iter()
+            .map(|f| {
+                let n = wt
+                    .read_file(f)
+                    .map(|t| t.lines().filter(|l| l.starts_with("<<<<<<< ")).count())
+                    .unwrap_or(0);
+                format!("{f} ({n} conflict{})", if n == 1 { "" } else { "s" })
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+
+    let mut st = shared.lock().expect("state");
+    match merge_res {
+        Ok(out) if !out.clean => {
+            if let Some(a) = st.agents.get_mut(agent) {
+                a.pending_conflicts = out.conflicted_files.clone();
+                a.pending_peer = Some((peer.to_owned(), head.to_owned(), pre_merge_head));
+                a.merged_producers.insert(peer.to_owned());
+                a.stats.merges.push(peer.to_owned());
+            }
+            st.log(
+                "region_handoff_markers",
+                json!({ "agent": agent, "owner": peer, "files": out.conflicted_files }),
+            );
+            let theirs = st
+                .dir
+                .task_of(&seamlock_core::AgentId::new(peer))
+                .map(|t| format!(" Their ticket: \"{t}\"."))
+                .unwrap_or_default();
+            let block = Gate::Block(format!(
+                "[seamlock] `{peer}` finished, and its work overlaps yours. Seamlock merged it into your worktree and \
+                 left git's conflict markers in: {}. In each conflict, the part between `<<<<<<<` and `=======` is \
+                 yours and the part between `=======` and `>>>>>>>` is `{peer}`'s finished code.{theirs} Keep their \
+                 code working and add your change next to it or on top of it, remove all markers, do not run \
+                 `git merge --abort` or `git reset` (Seamlock commits the merge for you), run your check, then finish. \
+                 There is nothing else to investigate: the rest of their work merged cleanly.",
+                places.join(", ")
+            ));
+            (st, Some(block))
+        }
+        Ok(_) => {
+            if let Some(cur_base) = st.agents.get(agent).map(|a| a.base.clone()) {
+                let new_base = st.advance_base(&cur_base, head);
+                if let Some(a) = st.agents.get_mut(agent) {
+                    a.base = new_base;
+                    a.merged_producers.insert(peer.to_owned());
+                    a.merged_revs.insert(peer.to_owned(), head.to_owned());
+                }
+            }
+            (st, None)
+        }
+        Err(e) => {
+            st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+            (st, None)
+        }
+    }
+}
+
+/// Lock-free variant of [`gate`] for live finish-gate handling:
+/// - Drops `State`'s mutex around every workspace RPC and git operation so
+///   concurrent hooks from other agents never stall behind a waiting peer.
+/// - Reuses cached snapshots for non-local workspaces and skips redundant
+///   `commit_if_dirty` calls on finished remote peers whose branch already
+///   matches their latest snapshot.
+/// - Memoises pairwise `(me, peer)` merge-tree / union checks by commit SHA.
+pub fn gate_unlocked<'a>(
+    shared: &'a Shared,
+    mut st: MutexGuard<'a, State>,
+    agent: &str,
+    may_wait: bool,
+) -> (MutexGuard<'a, State>, Gate) {
+    let Some((wt, repo, cached_snap, my_rank)) = st
+        .agents
+        .get(agent)
+        .map(|a| (a.workspace.clone(), st.repo.clone(), a.snapshot.clone(), a.rank))
+    else {
+        return (st, Gate::Clear);
+    };
+
+    let me = if wt.local_path().is_none()
+        && let Some(s) = cached_snap
+    {
+        s
+    } else {
+        drop(st);
+        let snap_res = wt.snapshot(&repo);
+        st = shared.lock().expect("state");
+        match snap_res {
+            Ok(c) => {
+                if let Some(a) = st.agents.get_mut(agent)
+                    && a.snapshot.is_none()
+                {
+                    a.snapshot = Some(c.clone());
+                }
+                c
+            }
+            Err(e) => {
+                st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+                return (st, Gate::Clear);
+            }
+        }
+    };
+
+    // Order finished peers topologically (producers before consumers) so
+    // transitive hand-offs compose cleanly without ordering conflicts.
+    let order = crate::run::merge_order(&st);
+    #[allow(clippy::type_complexity)]
+    let finished: Vec<(String, Arc<dyn Workspace>, String, Option<String>)> = order
+        .into_iter()
+        .filter_map(|name| st.agents.get(&name))
+        .filter(|p| p.name != agent && p.status.done())
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.workspace.clone(),
+                p.branch.clone(),
+                p.snapshot.clone(),
+            )
+        })
+        .collect();
+    drop(st);
+
+    // Resolve each finished peer's head and pair-check outside `State`'s mutex.
+    let finished_checked: Vec<(String, String, RegionPairCheck)> = if finished.len() < 4 {
+        finished
+            .into_iter()
+            .filter_map(|(peer, p_wt, p_branch, p_snap)| {
+                let existing = repo.rev_parse(&p_branch).ok();
+                let needs_commit =
+                    p_wt.local_path().is_some() || existing.is_none() || (p_snap.is_some() && p_snap != existing);
+                if needs_commit {
+                    let _ = p_wt.commit_if_dirty(&repo, &format!("agent {peer}: work committed by seamlock"));
+                }
+                let head = repo.rev_parse(&p_branch).ok()?;
+                let pair = cached_region_pair(shared, &repo, &me, &head);
+                Some((peer, head, pair))
+            })
+            .collect()
+    } else {
+        let workers = finished.len().min(6);
+        let chunk_size = finished.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = finished
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let repo = &repo;
+                    let me = &me;
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .filter_map(|(peer, p_wt, p_branch, p_snap)| {
+                                let existing = repo.rev_parse(p_branch).ok();
+                                let needs_commit = p_wt.local_path().is_some()
+                                    || existing.is_none()
+                                    || (p_snap.is_some() && p_snap != &existing);
+                                if needs_commit {
+                                    let _ = p_wt
+                                        .commit_if_dirty(repo, &format!("agent {peer}: work committed by seamlock"));
+                                }
+                                let head = repo.rev_parse(p_branch).ok()?;
+                                let pair = cached_region_pair(shared, repo, me, &head);
+                                Some((peer.clone(), head, pair))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        })
+    };
+
+    let mut ancestors = Vec::new();
+    let mut heads = Vec::new();
+    let mut first_conflict: Option<(String, String, Vec<FileConflict>)> = None;
+    for (peer, head, pair) in finished_checked {
+        if pair.peer_is_ancestor {
+            ancestors.push((peer, head));
+            continue;
+        }
+        if !pair.conflicts.is_empty() && !pair.clean_union {
+            first_conflict = Some((peer, head, pair.conflicts));
+            break;
+        }
+        let union: Vec<String> = pair.conflicts.into_iter().map(|f| f.file).collect();
+        heads.push((peer, head, union));
+    }
+
+    st = shared.lock().expect("state");
+    if !st.agents.contains_key(agent) {
+        return (st, Gate::Clear);
+    }
+    if let Some(a) = st.agents.get_mut(agent) {
+        for (peer, head) in ancestors {
+            a.merged_producers.insert(peer.clone());
+            a.merged_revs.entry(peer).or_insert(head);
+        }
+    }
+    if let Some((peer, head, found)) = first_conflict {
+        st.log(
+            "stop",
+            json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
+        );
+        st.region_yields.insert((agent.to_owned(), peer.clone()));
+        drop(st);
+        let pre_head = wt
+            .commit_if_dirty(
+                &repo,
+                &format!("seamlock: checkpoint of {agent} before {peer}'s finished work"),
+            )
+            .ok();
+        st = shared.lock().expect("state");
+        let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
+        let (st2, maybe_gate) =
+            merge_with_markers_unlocked(shared, st, agent, wt.as_ref(), &peer, &head, &msg, pre_head);
+        if let Some(g) = maybe_gate {
+            return (st2, g);
+        }
+        let real: Vec<FileConflict> = if found.iter().any(|f| !insert_only(f)) {
+            found.into_iter().filter(|f| !insert_only(f)).collect()
+        } else {
+            found
+        };
+        return (st2, Gate::Block(render(&peer, true, &real)));
+    }
+
+    // Running owners (lower rank): wait for them.
+    let running: Vec<(String, String)> = st
+        .agents
+        .values()
+        .filter(|p| p.name != agent && p.status == Status::Running && p.rank < my_rank)
+        .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
+        .collect();
+    drop(st);
+
+    let running_checked: Vec<(String, RegionPairCheck)> = if running.len() < 4 {
+        running
+            .into_iter()
+            .map(|(peer, snap)| {
+                let pair = cached_region_pair(shared, &repo, &me, &snap);
+                (peer, pair)
+            })
+            .collect()
+    } else {
+        let workers = running.len().min(6);
+        let chunk_size = running.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = running
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let repo = &repo;
+                    let me = &me;
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(peer, snap)| (peer.clone(), cached_region_pair(shared, repo, me, snap)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        })
+    };
+
+    st = shared.lock().expect("state");
+    if !st.agents.contains_key(agent) {
+        return (st, Gate::Clear);
+    }
+    let mut owners = Vec::new();
+    let mut text = String::new();
+    for (peer, pair) in running_checked {
+        if !st.agents.get(&peer).is_some_and(|p| p.status == Status::Running) {
+            continue;
+        }
+        if pair.peer_is_ancestor {
+            continue;
+        }
+        if !pair.conflicts.is_empty() && pair.clean_union {
+            // Verified union (pure insertions / additive imports): integration combines them.
+            continue;
+        } else if !pair.conflicts.is_empty() {
+            for f in &pair.conflicts {
+                st.region_alerted
+                    .insert((agent.to_owned(), peer.clone(), f.file.clone()));
+            }
+            st.region_yields.insert((agent.to_owned(), peer.clone()));
+            text.push_str(&render(&peer, false, &pair.conflicts));
+            owners.push(peer);
+        } else if st.region_yields.contains(&(agent.to_owned(), peer.clone()))
+            && !st.agents[agent].merged_producers.contains(&peer)
+        {
+            let _ = writeln!(
+                text,
+                "[seamlock] You yielded lines to agent `{peer}`, which is still working. Do not wait, poll or \
+                 schedule anything: finish the rest of your work and try to finish again. When `{peer}` finishes, \
+                 Seamlock merges their version into your worktree, and you then add any change your feature needs \
+                 to those lines on top of it."
+            );
+            owners.push(peer);
+        }
+    }
+    if !owners.is_empty() && may_wait {
+        return (st, Gate::Wait(owners, text));
+    }
+
+    // Pending hand-offs: bring finished peers' versions in sequentially,
+    // dropping `State`'s mutex around every workspace RPC.
+    let mut handed = Vec::new();
+    let mut combined = false;
+    let mut before: Option<String> = None;
+    let mut yielded_any = false;
+    for (peer, head, initial_union) in heads {
+        let yielded = st.region_yields.contains(&(agent.to_owned(), peer.clone()));
+        if (!yielded && initial_union.is_empty()) || st.has_latest(agent, &peer, &head) {
+            continue;
+        }
+        drop(st);
+        let cur_wt = match wt.commit_if_dirty(
+            &repo,
+            &format!("seamlock: checkpoint of {agent} before hand-off from {peer}"),
+        ) {
+            Ok(h) if !h.is_empty() => h,
+            _ => wt.head(&repo).unwrap_or_default(),
+        };
+        if !cur_wt.is_empty() && repo.is_ancestor(&head, &cur_wt) {
+            st = shared.lock().expect("state");
+            if let Some(cur_base) = st.agents.get(agent).map(|a| a.base.clone()) {
+                let new_base = st.advance_base(&cur_base, &head);
+                if let Some(a) = st.agents.get_mut(agent) {
+                    a.base = new_base;
+                    a.merged_producers.insert(peer.clone());
+                    a.merged_revs.insert(peer, head);
+                }
+            }
+            continue;
+        }
+        if before.is_none() && !cur_wt.is_empty() {
+            before = Some(cur_wt.clone());
+        }
+        let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
+        let mut used_union = false;
+        let merged = match wt.merge_into(&repo, &head, &msg) {
+            Ok(m) if m.clean => Ok(m),
+            Ok(m) => {
+                used_union = true;
+                wt.merge_into_union(&repo, &head, &msg, &m.conflicted_files, true, &verify_union)
+            }
+            Err(e) => Err(e),
+        };
+        st = shared.lock().expect("state");
+        match merged {
+            Ok(m) if m.clean => {
+                if let Some(cur_base) = st.agents.get(agent).map(|a| a.base.clone()) {
+                    let new_base = st.advance_base(&cur_base, &head);
+                    if let Some(a) = st.agents.get_mut(agent) {
+                        a.base = new_base;
+                        a.merged_producers.insert(peer.clone());
+                        a.merged_revs.insert(peer.clone(), head.clone());
+                        a.stats.merges.push(peer.clone());
+                    }
+                }
+                st.log(
+                    "region_handoff",
+                    json!({ "agent": agent, "owner": peer, "combined": used_union }),
+                );
+                combined |= used_union;
+                yielded_any |= yielded;
+                handed.push(format!("`{peer}`"));
+            }
+            Ok(m) => {
+                st.log(
+                    "region_handoff_conflict",
+                    json!({ "agent": agent, "owner": peer, "files": m.conflicted_files }),
+                );
+                if !handed.is_empty() {
+                    break;
+                }
+                st.region_yields.insert((agent.to_owned(), peer.clone()));
+                let (st2, maybe_gate) = merge_with_markers_unlocked(
+                    shared,
+                    st,
+                    agent,
+                    wt.as_ref(),
+                    &peer,
+                    &head,
+                    &msg,
+                    (!cur_wt.is_empty()).then_some(cur_wt),
+                );
+                st = st2;
+                if let Some(g) = maybe_gate {
+                    return (st, g);
+                }
+                handed.push(format!("`{peer}`"));
+                continue;
+            }
+            Err(e) => {
+                st.log("error", json!({ "agent": agent, "error": e.to_string() }));
+                if !handed.is_empty() {
+                    break;
+                }
+                return (
+                    st,
+                    Gate::Block(format!(
+                        "[seamlock] Could not merge finished agent `{peer}` into your worktree ({e}). \
+                         Check `git status`, ensure your worktree is clean, run tests, and finish again."
+                    )),
+                );
+            }
+        }
+    }
+    if !handed.is_empty() {
+        drop(st);
+        let _ = crate::live::refresh_unlocked(shared, agent, false);
+        st = shared.lock().expect("state");
+        let how = if combined {
+            "Where you and they added code at the same places, both additions are kept (theirs first)."
+        } else {
+            "The merges were clean: you had left their lines alone."
+        };
+        return (
+            st,
+            Gate::Handoff(Handoff {
+                text: format!(
+                    "[seamlock] {} finished, and Seamlock merged their finished work into your worktree. {how} If your \
+                     feature needs to change the lines they own, do it now, on top of their version. Run the tests and \
+                     finish.",
+                    handed.join(", ")
+                ),
+                before,
+                yielded: yielded_any,
+            }),
+        );
+    }
+    if owners.is_empty() {
+        (st, Gate::Clear)
+    } else {
+        (st, Gate::Wait(owners, text))
     }
 }
 

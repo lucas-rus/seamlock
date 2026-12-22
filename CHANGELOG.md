@@ -2,6 +2,16 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.48] - 2026-12-22
+
+### Changed
+- **Lock-free finish gate & event-driven waits:** `regions::gate_unlocked`, `finish_unlocked`, `finish_pending_merge_unlocked`, `integrate_peers_unlocked`, `peer_check_gate`, `together`, and contract-handoff merges now release `State`'s mutex around all workspace operations and git subprocesses. Replaced 2-second finish-gate polling sleeps with a `Condvar` (`gate_notify`) signalled on finish, exit, takeover, and session removal.
+- **Single-flight revision indexing & unchanged-snapshot short-circuit:** `State::revisions` now single-flights concurrent `build_snapshot` calls per commit SHA so simultaneous agent startups index the base repo once instead of stamping CPU, and unchanged `(base, snapshot, merged_revs)` refreshes (such as read-only shell commands) short-circuit without re-running AST diffs or pairwise merge-tree checks.
+- **Memoised region-pair & peer-check baselines:** pairwise `(me, peer)` region checks are memoised by immutable commit SHA and parallelised for larger agent counts; `peer_check_gate` caches `peers_only` failure baselines.
+
+### Fixed
+- **Group commit ordering & clean-union silent hand-offs:** `regions::gate` / `gate_unlocked` now checks running lower-rank owners before leaving conflict markers from already-finished peers so overlapping agents wait and reconcile once, and clean verified insertion-union merges no longer mark the agent as having yielded lines, keeping `--lean` hand-offs silent when checks pass.
+
 ## [0.4.47] - 2026-12-22
 
 ### Changed

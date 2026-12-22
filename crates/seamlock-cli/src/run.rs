@@ -513,6 +513,219 @@ struct AgentCtx<'a> {
 /// Start an OpenCode agent: a controller thread runs `opencode run` and, each
 /// time the agent stops, asks Seamlock's finish gate (the equivalent of Claude
 /// Code's Stop hook). A block continues the session with the gate's reason.
+fn sanitize_isolated_key(key: &str) -> String {
+    let clean: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if clean.is_empty() { "agent".into() } else { clean }
+}
+
+fn default_opencode_data_root() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("opencode"));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".local").join("share").join("opencode"))
+}
+
+fn ensure_owner_only_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn link_or_copy_file(src: &Path, dst: &Path) {
+    if !src.is_file() || dst.exists() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(src, dst);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::copy(src, dst);
+    }
+}
+
+/// Seed a private per-agent `opencode.db` containing only OpenCode's schema
+/// and tiny auth/config/migration tables (skipping historical session rows), so
+/// many concurrent `opencode run --standalone` processes never contend on a
+/// single shared SQLite database (`Failed to execute statement`).
+fn seed_isolated_opencode_db(src_db: &Path, dst_db: &Path) -> bool {
+    if dst_db.is_file() {
+        return true;
+    }
+    let Some(src_str) = src_db.to_str() else { return false };
+    if src_str.contains('\0') || src_str.contains('\n') || src_str.contains('\r') {
+        return false;
+    }
+    let run_sqlite = |db: &Path, sql: &str| -> Option<String> {
+        let mut child = Command::new("sqlite3")
+            .arg(db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = std::io::Write::write_all(&mut stdin, sql.as_bytes());
+        }
+        let out = child.wait_with_output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    let schema = run_sqlite(
+        src_db,
+        "PRAGMA query_only=ON;\nPRAGMA busy_timeout=5000;\nSELECT sql || ';' FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%';\n",
+    );
+    let Some(schema) = schema.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let tables_raw = run_sqlite(
+        src_db,
+        "PRAGMA query_only=ON;\nPRAGMA busy_timeout=5000;\nSELECT name FROM sqlite_master WHERE type='table' AND name IN ('__drizzle_migrations','migration','account','account_state','control_account','credential','kv','permission');\n",
+    );
+    let Some(tables_raw) = tables_raw else {
+        return false;
+    };
+    let tables: Vec<&str> = tables_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+
+    let tmp_db = dst_db.with_extension(format!("db.tmp.{}", std::process::id()));
+    // Pre-create owner-only before writing credentials.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_db)
+            .is_err()
+        {
+            return false;
+        }
+    }
+    let escaped_src = src_str.replace('\'', "''");
+    let mut init_sql = String::with_capacity(schema.len() + 1024);
+    init_sql.push_str("PRAGMA journal_mode=WAL;\nPRAGMA busy_timeout=5000;\n");
+    init_sql.push_str(&schema);
+    init_sql.push('\n');
+    init_sql.push_str(&format!("ATTACH DATABASE '{escaped_src}' AS src;\n"));
+    for t in &tables {
+        init_sql.push_str(&format!(
+            "INSERT OR IGNORE INTO main.\"{t}\" SELECT * FROM src.\"{t}\";\n"
+        ));
+    }
+    init_sql.push_str("DETACH DATABASE src;\n");
+    let ok = run_sqlite(&tmp_db, &init_sql).is_some();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(tmp_db.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp_db.with_extension("db-shm"));
+        return false;
+    }
+    let _ = std::fs::remove_file(tmp_db.with_extension("db-wal"));
+    let _ = std::fs::remove_file(tmp_db.with_extension("db-shm"));
+    if std::fs::rename(&tmp_db, dst_db).is_err() {
+        let _ = std::fs::remove_file(&tmp_db);
+        return false;
+    }
+    true
+}
+
+/// Prepare an isolated `(XDG_DATA_HOME, XDG_STATE_HOME)` pair for an OpenCode
+/// agent outside any repository directory (under the user's OpenCode data root
+/// in `.seamlock-isolated/<key>`). Returns `None` if seeding fails so callers
+/// transparently fall back to the default shared environment.
+pub fn prepare_isolated_opencode_env(key: &str) -> Option<(PathBuf, PathBuf)> {
+    let src_root = default_opencode_data_root()?;
+    let isolated_root = src_root.join(".seamlock-isolated");
+    ensure_owner_only_dir(&isolated_root).ok()?;
+    // Best-effort sweep of stale isolated dirs older than 24h.
+    if let Ok(entries) = std::fs::read_dir(&isolated_root) {
+        let cutoff = Duration::from_secs(24 * 3600);
+        for e in entries.flatten() {
+            if let Ok(meta) = e.metadata()
+                && meta.is_dir()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > cutoff)
+            {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let agent_root = isolated_root.join(sanitize_isolated_key(key));
+    let data_home = agent_root.join("data");
+    let data_oc = data_home.join("opencode");
+    let state_home = agent_root.join("state");
+    let state_oc = state_home.join("opencode");
+    ensure_owner_only_dir(&agent_root).ok()?;
+    ensure_owner_only_dir(&data_oc).ok()?;
+    ensure_owner_only_dir(&state_oc).ok()?;
+
+    for fname in ["auth.json", "antigravity-accounts.json"] {
+        link_or_copy_file(&src_root.join(fname), &data_oc.join(fname));
+    }
+    let src_db = src_root.join("opencode.db");
+    if src_db.is_file() && !seed_isolated_opencode_db(&src_db, &data_oc.join("opencode.db")) {
+        return None;
+    }
+    Some((data_home, state_home))
+}
+
+/// Remove a previously created isolated OpenCode environment for `key`.
+pub fn cleanup_isolated_opencode_env(key: &str) {
+    if let Some(src_root) = default_opencode_data_root() {
+        let dir = src_root.join(".seamlock-isolated").join(sanitize_isolated_key(key));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn opencode_startup_transient(events: &str, saw_progress: bool, session: Option<&str>) -> bool {
+    if events.contains(OPENCODE_START_FAILURE) {
+        return true;
+    }
+    if saw_progress || session.is_some() {
+        return false;
+    }
+    let lower = events.to_ascii_lowercase();
+    [
+        "failed to execute statement",
+        "database is locked",
+        "unexpectedstatus: 500",
+        "unexpectedstatus: 502",
+        "unexpectedstatus: 503",
+        "econnreset",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
 fn spawn_opencode(
     cfg: &RunConfig,
     agent: AgentCtx<'_>,
@@ -566,6 +779,15 @@ fn spawn_opencode(
         .find(|t| t.name == name)
         .map(|t| t.prompt.clone())
         .unwrap_or_default();
+    let isolated_key = format!(
+        "{}-{name}",
+        out_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("run")
+    );
+    let isolated_xdg = prepare_isolated_opencode_env(&isolated_key);
     let job = OpencodeJob {
         exe: cfg.opencode.clone(),
         model: cfg.model.clone(),
@@ -581,6 +803,7 @@ fn spawn_opencode(
         // agent through: gate blocks, check blocks and one hand-off per peer.
         max_turns: 1 + live::MAX_GATE_BLOCKS + live::MAX_CHECK_BLOCKS + cfg.tasks.len() as u32,
         cfg_dir,
+        isolated_xdg,
         worktree: agent.worktree.to_path_buf(),
         shared: agent.shared.clone(),
         addr: agent.addr.to_owned(),
@@ -615,6 +838,7 @@ struct OpencodeJob {
     gate: bool,
     max_turns: u32,
     cfg_dir: PathBuf,
+    isolated_xdg: Option<(PathBuf, PathBuf)>,
     worktree: PathBuf,
     shared: Shared,
     addr: String,
@@ -798,6 +1022,9 @@ impl OpencodeJob {
             return ((None, String::new(), 0.0, false), false);
         };
         let mut cmd = Command::new(&self.exe);
+        if let Some((data_home, state_home)) = &self.isolated_xdg {
+            cmd.env("XDG_DATA_HOME", data_home).env("XDG_STATE_HOME", state_home);
+        }
         cmd.current_dir(&self.worktree)
             // OpenCode takes its project directory from $PWD, which
             // current_dir() does not update: without this the agent works in
@@ -851,12 +1078,15 @@ impl OpencodeJob {
             std::thread::sleep(Duration::from_millis(500));
         };
         let events = std::fs::read_to_string(&log).unwrap_or_default();
-        let startup_failed = !ok && events.contains(OPENCODE_START_FAILURE);
-        let (sid, text, cost) = parse_opencode_events(&events);
-        (
-            (sid.or_else(|| session.map(str::to_owned)), text, cost, ok),
-            startup_failed,
-        )
+        let (sid, text, cost, saw_progress) = parse_opencode_events_ex(&events);
+        let startup_failed = !ok && opencode_startup_transient(&events, saw_progress, session);
+        // Never latch a dead 0-step session ID from a failed Turn 1.
+        let effective_sid = if !ok && !saw_progress && session.is_none() {
+            None
+        } else {
+            sid.or_else(|| session.map(str::to_owned))
+        };
+        ((effective_sid, text, cost, ok), startup_failed)
     }
 }
 
@@ -869,7 +1099,7 @@ impl OpencodeJob {
 /// definitions and emphasis/escape utilities). Wave 2 branches directly from
 /// Wave 1's integrated head so downstream agents see finalized types, APIs,
 /// and helper functions on Step 1 instead of duplicating them and colliding.
-fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
+pub fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
     if tasks.len() < 4 {
         return (tasks.to_vec(), Vec::new());
     }
@@ -1123,10 +1353,17 @@ fn stream_tokens(prefix: &Path) -> u64 {
 }
 
 /// `opencode run --format json` output (one JSON event per line).
+#[cfg(test)]
 fn parse_opencode_events(jsonl: &str) -> (Option<String>, String, f64) {
+    let (sid, text, cost, _) = parse_opencode_events_ex(jsonl);
+    (sid, text, cost)
+}
+
+fn parse_opencode_events_ex(jsonl: &str) -> (Option<String>, String, f64, bool) {
     let mut sid = None;
     let mut text = String::new();
     let mut cost = 0.0;
+    let mut saw_progress = false;
     for line in jsonl.lines() {
         let Ok(e) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -1140,16 +1377,23 @@ fn parse_opencode_events(jsonl: &str) -> (Option<String>, String, f64) {
         {
             sid = Some(s.to_owned());
         }
-        if e.get("type").and_then(Value::as_str) == Some("text")
+        let etype = e.get("type").and_then(Value::as_str);
+        if etype == Some("text")
             && let Some(t) = part.get("text").and_then(Value::as_str)
         {
+            if !t.is_empty() {
+                saw_progress = true;
+            }
             text = t.to_owned();
+        }
+        if etype == Some("step_finish") {
+            saw_progress = true;
         }
         if let Some(c) = part.get("cost").and_then(Value::as_f64) {
             cost += c;
         }
     }
-    (sid, text, cost)
+    (sid, text, cost, saw_progress)
 }
 
 enum SessionArg<'a> {
@@ -2180,6 +2424,11 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
         wall_seconds: started.elapsed().as_secs_f64(),
         run_dir: run_dir.clone(),
     };
+    if cfg.agent_cli == AgentCli::Opencode {
+        for t in &cfg.tasks {
+            cleanup_isolated_opencode_env(&format!("{}-{name}", report.run_id, name = t.name));
+        }
+    }
     beating.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_file(&heartbeat);
     let _ = std::fs::remove_file(run_dir.join("daemon.addr"));
@@ -2531,5 +2780,27 @@ mod provider_stop_tests {
         let (dw1, dw2) = partition_consumer_waves(&disjoint);
         assert_eq!(dw1.len(), 4);
         assert!(dw2.is_empty());
+    }
+
+    #[test]
+    fn zero_step_opencode_startup_errors_retry_fresh_without_latching_session() {
+        let sqlite_err = r#"{"type":"error","sessionID":"ses_dead","error":{"type":"unknown","message":"Failed to execute statement"}}"#;
+        let (sid, text, _, saw_progress) = parse_opencode_events_ex(sqlite_err);
+        assert_eq!(sid.as_deref(), Some("ses_dead"));
+        assert!(text.is_empty());
+        assert!(!saw_progress);
+        assert!(opencode_startup_transient(sqlite_err, saw_progress, None));
+        assert!(!opencode_startup_transient(sqlite_err, saw_progress, Some("ses_prev")));
+
+        let ok_turn = concat!(
+            r#"{"type":"step_finish","sessionID":"ses_ok","part":{"cost":0.01}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_ok","part":{"text":"done"}}"#
+        );
+        let (sid2, text2, _, saw_progress2) = parse_opencode_events_ex(ok_turn);
+        assert_eq!(sid2.as_deref(), Some("ses_ok"));
+        assert_eq!(text2, "done");
+        assert!(saw_progress2);
+        assert!(!opencode_startup_transient(ok_turn, saw_progress2, None));
     }
 }

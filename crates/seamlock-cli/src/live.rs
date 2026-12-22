@@ -161,6 +161,9 @@ pub struct AgentInfo {
     /// `(base, snapshot, merged_revs.len())` of the last completed refresh so
     /// unchanged snapshots (e.g. read-only Bash calls) short-circuit in O(1).
     last_indexed: Option<(String, String, usize)>,
+    /// All paths changed in `base..snapshot` (including non-code files), used
+    /// for lossless disjoint-file pre-filtering in region and peer-check gates.
+    pub(crate) diff_files_from_base: BTreeSet<String>,
 }
 
 impl AgentInfo {
@@ -183,6 +186,32 @@ fn build_snapshot(repo: &Repo, rev: &str) -> Result<Arc<Snapshot>> {
     Ok(Arc::new(Snapshot { files, index }))
 }
 
+/// Maximum commits scanned per snapshot when building the ancestry-disjointness
+/// index for `shared_history` and region pre-filtering; deeper histories fall
+/// back transparently to `git merge-base`.
+const MAX_COMMITS_SINCE_BASE: usize = 64;
+const MAX_COMMITS_SINCE_BASE_CACHE: usize = 2048;
+
+pub(crate) fn compute_commits_since_base(repo: &Repo, orig_base: &str, snap: &str) -> Option<Arc<BTreeSet<String>>> {
+    if snap == orig_base {
+        return Some(Arc::new(BTreeSet::new()));
+    }
+    if !repo.is_ancestor(orig_base, snap) {
+        return None;
+    }
+    let range = format!("{orig_base}..{snap}");
+    let limit = (MAX_COMMITS_SINCE_BASE + 1).to_string();
+    let out = repo.git(&["rev-list", "--max-count", &limit, &range]).ok()?;
+    let mut set = BTreeSet::new();
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if set.len() >= MAX_COMMITS_SINCE_BASE {
+            return None;
+        }
+        set.insert(line.to_owned());
+    }
+    Some(Arc::new(set))
+}
+
 struct RefreshInputs {
     repo: Repo,
     wt: Arc<dyn Workspace>,
@@ -195,10 +224,15 @@ struct RefreshInputs {
     cached: HashMap<String, Arc<Snapshot>>,
     all_contracts: bool,
     contracts: bool,
+    regions: bool,
     overlap_warnings: bool,
     overlap_peers: Vec<(String, String)>,
-    /// Peers' latest snapshots, when `State::shared_history` is on.
-    history_peers: Vec<(String, String)>,
+    /// Peers' latest snapshots (and cached commit sets since `orig_base`),
+    /// when `State::shared_history` is on.
+    #[allow(clippy::type_complexity)]
+    history_peers: Vec<(String, String, Option<Option<Arc<BTreeSet<String>>>>)>,
+    /// Cached commit set since `orig_base` for `precomputed_snap`, if known.
+    my_cached_commits: Option<Option<Arc<BTreeSet<String>>>>,
     /// The agent's last parse of the files it changed, for files that stop parsing mid-edit.
     previous_files: BTreeMap<String, Vec<seamlock_core::Symbol>>,
 }
@@ -212,6 +246,8 @@ struct ComputedRefresh {
     file_statuses: Option<Vec<seamlock_git::ChangedFile>>,
     overlap_hits: Vec<(String, String)>,
     new_revisions: Vec<(String, Arc<Snapshot>)>,
+    /// Newly computed `commits_since_base` entries to insert into `State`.
+    new_commits_since_base: Vec<(String, Option<Arc<BTreeSet<String>>>)>,
     /// `(peer, merge-base snapshot)` for peers this tree shares git history
     /// with beyond the run's base (`State::shared_history`).
     shared_ancestry_snaps: Vec<(String, Arc<Snapshot>)>,
@@ -232,9 +268,11 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         mut cached,
         all_contracts,
         contracts,
+        regions,
         overlap_warnings,
         overlap_peers,
         history_peers,
+        my_cached_commits,
         previous_files,
     } = inputs;
 
@@ -337,7 +375,7 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         }
     }
 
-    let file_statuses = if contracts {
+    let file_statuses = if contracts || regions {
         repo.changed_files(&base, &snap_commit).ok()
     } else {
         None
@@ -352,26 +390,62 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         }
     }
 
+    // Compute commits reachable from `snap_commit` beyond `orig_base` once per
+    // immutable snapshot so both `shared_history` and `regions` can prove
+    // merge-base == `orig_base` in O(1) memory without O(N) git subprocesses.
+    let mut new_commits_since_base: Vec<(String, Option<Arc<BTreeSet<String>>>)> = Vec::new();
+    let my_commits = if regions || !history_peers.is_empty() {
+        match my_cached_commits {
+            Some(c) => c,
+            None => {
+                let c = compute_commits_since_base(&repo, &orig_base, &snap_commit);
+                new_commits_since_base.push((snap_commit.clone(), c.clone()));
+                c
+            }
+        }
+    } else {
+        None
+    };
+
     // Shared history: commits this tree got from a peer outside the engine's
     // hand-offs (a `git pull` or `git merge` of the peer's branch).
     let mut shared_ancestry_snaps = Vec::new();
     let mut merged_ancestor_peers = Vec::new();
     if contracts {
-        for (peer, psnap) in history_peers {
-            if psnap != orig_base
-                && psnap != base
-                && !repo.is_ancestor(&psnap, &orig_base)
-                && repo.is_ancestor(&psnap, &snap_commit)
-            {
-                merged_ancestor_peers.push(peer.clone());
+        for (peer, psnap, peer_cached_commits) in history_peers {
+            if psnap == orig_base {
+                continue;
             }
-            if let Ok(mb) = repo.merge_base(&snap_commit, &psnap)
-                && mb != orig_base
-                && mb != base
-                && !repo.is_ancestor(&mb, &orig_base)
-                && let Ok(mb_snap) = get_snap(&mb)
+            let peer_commits = match peer_cached_commits {
+                Some(c) => c,
+                None => {
+                    let c = compute_commits_since_base(&repo, &orig_base, &psnap);
+                    new_commits_since_base.push((psnap.clone(), c.clone()));
+                    c
+                }
+            };
+            // Proof: if C(snap) ∩ C(psnap) == ∅ where C(x) = rev-list(orig_base..x),
+            // every common ancestor of snap and psnap is an ancestor of orig_base,
+            // so neither `is_ancestor(psnap, snap)` (for psnap not in orig_base) nor
+            // `mb != orig_base && !is_ancestor(mb, orig_base)` can hold.
+            if let (Some(mc), Some(pc)) = (&my_commits, &peer_commits)
+                && mc.is_disjoint(pc)
             {
-                shared_ancestry_snaps.push((peer, mb_snap));
+                continue;
+            }
+            // One `merge-base` call answers both `is_ancestor(psnap, snap)` (`mb == psnap`)
+            // and shared-ancestry snapshot lookup instead of 3-4 separate git calls.
+            if let Ok(mb) = repo.merge_base(&snap_commit, &psnap) {
+                let mb_outside_orig = mb != orig_base && !repo.is_ancestor(&mb, &orig_base);
+                if mb == psnap && psnap != base && mb_outside_orig {
+                    merged_ancestor_peers.push(peer.clone());
+                }
+                if mb != base
+                    && mb_outside_orig
+                    && let Ok(mb_snap) = get_snap(&mb)
+                {
+                    shared_ancestry_snaps.push((peer, mb_snap));
+                }
             }
         }
     }
@@ -385,6 +459,7 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
         file_statuses,
         overlap_hits,
         new_revisions,
+        new_commits_since_base,
         shared_ancestry_snaps,
         merged_ancestor_peers,
     })
@@ -487,7 +562,9 @@ pub(crate) fn refresh_unlocked(shared: &Shared, agent: &str, force_publish: bool
     }
     let mut inputs = {
         let st = shared.lock().expect("state");
-        st.collect_refresh_inputs(agent)?
+        let mut inp = st.collect_refresh_inputs(agent)?;
+        inp.my_cached_commits = st.commits_since_base_cache.get(&snap_commit).cloned();
+        inp
     };
     inputs.precomputed_snap = Some(snap_commit);
     let computed = compute_refresh(inputs)?;
@@ -617,6 +694,10 @@ pub struct State {
     revisions_inflight: HashMap<String, Arc<(Mutex<bool>, std::sync::Condvar)>>,
     /// Memoised `peers_only` failing test IDs keyed by `(peer, peers_only_sha, cmd)`.
     peer_only_check_cache: HashMap<(String, String, String), Vec<String>>,
+    /// Memoised `rev-list(orig_base..snap)` commit sets per immutable snapshot SHA
+    /// (`Some(set)` when `orig_base` is an ancestor and `<= 64` commits ahead; `None`
+    /// otherwise), eliminating O(N) `merge-base`/`merge-tree` calls for disjoint peers.
+    pub(crate) commits_since_base_cache: HashMap<String, Option<Arc<BTreeSet<String>>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -797,6 +878,7 @@ impl State {
             region_pair_cache: HashMap::new(),
             revisions_inflight: HashMap::new(),
             peer_only_check_cache: HashMap::new(),
+            commits_since_base_cache: HashMap::new(),
         })
     }
 
@@ -1299,6 +1381,7 @@ impl State {
                 peer_check_blocks: 0,
                 taken_over_by: None,
                 last_indexed: None,
+                diff_files_from_base: BTreeSet::new(),
             },
         );
     }
@@ -1419,7 +1502,12 @@ impl State {
             self.agents
                 .values()
                 .filter(|p| p.name != agent)
-                .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
+                .filter_map(|p| {
+                    p.snapshot.clone().map(|s| {
+                        let cached_commits = self.commits_since_base_cache.get(&s).cloned();
+                        (p.name.clone(), s, cached_commits)
+                    })
+                })
                 .collect()
         } else {
             Vec::new()
@@ -1445,9 +1533,11 @@ impl State {
             cached,
             all_contracts: self.all_contracts,
             contracts: self.contracts,
+            regions: self.regions,
             overlap_warnings: self.overlap_warnings,
             overlap_peers,
             history_peers,
+            my_cached_commits: None,
             previous_files,
         })
     }
@@ -1530,6 +1620,12 @@ impl State {
     fn apply_computed_refresh(&mut self, agent: &str, force_publish: bool, c: ComputedRefresh) {
         for (rev, snap) in c.new_revisions {
             self.revisions.entry(rev).or_insert(snap);
+        }
+        if self.commits_since_base_cache.len() + c.new_commits_since_base.len() > MAX_COMMITS_SINCE_BASE_CACHE {
+            self.commits_since_base_cache.clear();
+        }
+        for (rev, commits) in c.new_commits_since_base {
+            self.commits_since_base_cache.entry(rev).or_insert(commits);
         }
         if self.agents.get(agent).is_none_or(|a| a.base != c.base) {
             return;
@@ -1634,6 +1730,14 @@ impl State {
             a.last_indexed = Some((base.clone(), snap_commit.clone(), a.merged_revs.len()));
             a.snapshot = Some(snap_commit);
             a.touched_files.extend(fp.changed_files.iter().cloned());
+            a.diff_files_from_base = match file_statuses.as_deref() {
+                Some(statuses) => statuses
+                    .iter()
+                    .filter(|cf| !is_os_metadata(&cf.path))
+                    .map(|cf| cf.path.clone())
+                    .collect(),
+                None => fp.changed_files.clone(),
+            };
         }
         self.check_file_layers(
             agent,
@@ -3913,7 +4017,9 @@ pub fn refresh_from_snapshot_unlocked(
     }
     let mut inputs = {
         let st = shared.lock().expect("state");
-        st.collect_refresh_inputs(agent)?
+        let mut inp = st.collect_refresh_inputs(agent)?;
+        inp.my_cached_commits = st.commits_since_base_cache.get(snap_commit).cloned();
+        inp
     };
     inputs.precomputed_snap = Some(snap_commit.to_owned());
     let computed = compute_refresh(inputs)?;
@@ -4033,6 +4139,112 @@ struct PeerSpec {
     baseline_fails: BTreeSet<String>,
 }
 
+/// Module/package directory bucket for conservative peer-check filtering.
+/// Returns `None` for root-level or shared config/manifest/test files (which
+/// conservatively interact with every peer).
+fn module_bucket(path: &str) -> Option<String> {
+    let norm = path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let file_lower = parts.last()?.to_ascii_lowercase();
+    if file_lower.contains("test")
+        || file_lower.contains("spec")
+        || file_lower == "makefile"
+        || file_lower == "dockerfile"
+        || [
+            ".json", ".toml", ".yaml", ".yml", ".lock", ".cfg", ".ini", ".sh", ".mk", ".sql",
+        ]
+        .iter()
+        .any(|ext| file_lower.ends_with(ext))
+    {
+        return None;
+    }
+    const CONTAINERS: &[&str] = &[
+        "src", "packages", "apps", "services", "crates", "modules", "libs", "plugins", "internal", "cmd",
+    ];
+    if CONTAINERS.contains(&parts[0].to_ascii_lowercase().as_str()) && parts.len() >= 3 {
+        Some(format!("{}/{}", parts[0], parts[1]))
+    } else {
+        Some(parts[0].to_owned())
+    }
+}
+
+fn is_cross_stack_pair(a_buckets: &BTreeSet<String>, b_buckets: &BTreeSet<String>) -> bool {
+    const FRONT: &[&str] = &["frontend", "client", "web", "ui", "app"];
+    const BACK: &[&str] = &["backend", "server", "api", "service", "services"];
+    let has = |buckets: &BTreeSet<String>, words: &[&str]| {
+        buckets.iter().any(|b| {
+            let l = b.to_ascii_lowercase();
+            words
+                .iter()
+                .any(|w| l == *w || l.starts_with(&format!("{w}/")) || l.ends_with(&format!("/{w}")))
+        })
+    };
+    (has(a_buckets, FRONT) && has(b_buckets, BACK)) || (has(a_buckets, BACK) && has(b_buckets, FRONT))
+}
+
+fn index_refs_any_file(
+    ix: Option<&RepoIndex>,
+    my_files: &BTreeSet<String>,
+    other_files: &BTreeSet<String>,
+    other_ix: Option<&RepoIndex>,
+) -> bool {
+    let (Some(ix), Some(other_ix)) = (ix, other_ix) else {
+        return false;
+    };
+    let target_syms: BTreeSet<SymbolId> = other_files
+        .iter()
+        .filter_map(|p| other_ix.file(p))
+        .flat_map(|fi| fi.symbols.iter().map(|s| s.id.clone()))
+        .collect();
+    if target_syms.is_empty() {
+        return false;
+    }
+    for path in my_files {
+        let Some(fi) = ix.file(path) else { continue };
+        for r in &fi.refs {
+            if let Some(sym) = ix.resolve(fi, r)
+                && target_syms.contains(&sym)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Conservative check for whether `agent`'s diff could affect a finished peer's
+/// distinct acceptance check. Returns `true` whenever there is any plausible
+/// interaction (file overlap, shared module/package directory, root/config/test
+/// edits, cross-stack frontend/backend pair, or cross-file symbol reference).
+fn peers_may_interact(
+    me_files: &BTreeSet<String>,
+    me_ix: Option<&RepoIndex>,
+    peer_files: &BTreeSet<String>,
+    peer_ix: Option<&RepoIndex>,
+) -> bool {
+    if me_files.is_empty() || peer_files.is_empty() || !me_files.is_disjoint(peer_files) {
+        return true;
+    }
+    let mut me_buckets = BTreeSet::new();
+    for f in me_files {
+        let Some(b) = module_bucket(f) else { return true };
+        me_buckets.insert(b);
+    }
+    let mut peer_buckets = BTreeSet::new();
+    for f in peer_files {
+        let Some(b) = module_bucket(f) else { return true };
+        peer_buckets.insert(b);
+    }
+    if !me_buckets.is_disjoint(&peer_buckets) || is_cross_stack_pair(&me_buckets, &peer_buckets) {
+        return true;
+    }
+    index_refs_any_file(me_ix, me_files, peer_files, peer_ix)
+        || index_refs_any_file(peer_ix, peer_files, me_files, me_ix)
+}
+
 /// Cross-agent acceptance regression gate (enforce mode): ensures that `agent`
 /// does not break tests that already passed in a finished peer's `check`. When
 /// a regression is detected, Seamlock merges that finished peer into `agent`'s
@@ -4054,9 +4266,15 @@ fn peer_check_gate<'a>(
     }
     let wt = a.workspace.clone();
     let my_snap = a.snapshot.clone();
+    let my_diff_files = if a.diff_files_from_base.is_empty() {
+        a.touched_files.clone()
+    } else {
+        a.diff_files_from_base.clone()
+    };
+    let my_index = a.index.clone();
     let order = crate::run::merge_order(&st);
     #[allow(clippy::type_complexity)]
-    let candidates: Vec<(
+    let raw_candidates: Vec<(
         String,
         Arc<dyn Workspace>,
         String,
@@ -4064,6 +4282,7 @@ fn peer_check_gate<'a>(
         String,
         bool,
         BTreeSet<String>,
+        bool,
     )> = order
         .into_iter()
         .filter_map(|n| st.agents.get(&n))
@@ -4071,6 +4290,12 @@ fn peer_check_gate<'a>(
         .filter_map(|p| {
             let cmd = p.check.clone()?;
             let (passed_alone, baseline) = p.check_baseline.clone()?;
+            let peer_diff = if p.diff_files_from_base.is_empty() {
+                &p.touched_files
+            } else {
+                &p.diff_files_from_base
+            };
+            let interacts = peers_may_interact(&my_diff_files, my_index.as_ref(), peer_diff, p.index.as_ref());
             Some((
                 p.name.clone(),
                 p.workspace.clone(),
@@ -4079,8 +4304,20 @@ fn peer_check_gate<'a>(
                 cmd,
                 passed_alone,
                 baseline,
+                interacts,
             ))
         })
+        .collect();
+    // On large multi-module repos (>4 finished peers with distinct checks), skip
+    // running unrelated modules' distinct checks while still keeping every peer
+    // whose check command is shared with an interacting peer.
+    let interacting_cmds: BTreeSet<String> = raw_candidates.iter().filter(|c| c.7).map(|c| c.4.clone()).collect();
+    let distinct_cmds: BTreeSet<&str> = raw_candidates.iter().map(|c| c.4.as_str()).collect();
+    let filter_unrelated = raw_candidates.len() > 4 && distinct_cmds.len() > 1;
+    let candidates: Vec<_> = raw_candidates
+        .into_iter()
+        .filter(|c| !filter_unrelated || c.7 || interacting_cmds.contains(&c.4))
+        .map(|(n, w, b, s, cmd, pa, bl, _)| (n, w, b, s, cmd, pa, bl))
         .collect();
     if candidates.is_empty() {
         return (st, None);
@@ -4140,40 +4377,63 @@ fn peer_check_gate<'a>(
         return (shared.lock().expect("state"), None);
     };
 
-    // Each check runs on the combined commits in its owner's workspace
-    // (`Workspace::run_at`: a scratch worktree of the repository by default),
-    // in parallel across finished peers so wall time scales with the slowest
-    // check rather than the sum of all peers.
+    // Group finished peers by identical check command so shared project-wide
+    // test suites run ONCE on `with_me` (and at most once on `peers_only`)
+    // instead of repeating N identical executions. Distinct commands still run
+    // in parallel across peers' workspaces.
+    let mut cmd_order: Vec<String> = Vec::new();
+    let mut cmd_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, sp) in specs.iter().enumerate() {
+        let entry = cmd_groups.entry(sp.cmd.clone()).or_insert_with(|| {
+            cmd_order.push(sp.cmd.clone());
+            Vec::new()
+        });
+        entry.push(idx);
+    }
+    let groups: Vec<(String, Vec<usize>)> = cmd_order
+        .into_iter()
+        .filter_map(|cmd| cmd_groups.remove(&cmd).map(|idxs| (cmd, idxs)))
+        .collect();
+
     let timeout = crate::shell::check_timeout();
     let culprits: Vec<(String, String, String, Vec<String>, String)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = specs
+        let handles: Vec<_> = groups
             .iter()
-            .map(|sp| {
+            .map(|(cmd, idxs)| {
                 let repo = &repo;
                 let with_me = &with_me;
                 let peers_only = &peers_only;
+                let specs = &specs;
                 scope.spawn(move || {
-                    let Ok(out) = sp.workspace.run_at(repo, with_me, &sp.cmd, timeout) else {
-                        return None;
+                    let runner = &specs[idxs[0]];
+                    let Ok(out) = runner.workspace.run_at(repo, with_me, cmd, timeout) else {
+                        return Vec::new();
                     };
                     if out.ok {
-                        return None;
+                        return Vec::new();
                     }
                     let text = out.output;
                     let fails_merged = crate::together::failing_tests(&text);
-                    let mut regressed: BTreeSet<String> = if !fails_merged.is_empty() {
-                        fails_merged.difference(&sp.baseline_fails).cloned().collect()
-                    } else if sp.passed_alone {
-                        ["(acceptance check failed when merged with your changes)".to_owned()].into()
-                    } else {
-                        BTreeSet::new()
-                    };
-                    if regressed.is_empty() {
-                        return None;
+                    let mut group_hits: Vec<(usize, BTreeSet<String>)> = Vec::new();
+                    for &idx in idxs {
+                        let sp = &specs[idx];
+                        let regressed: BTreeSet<String> = if !fails_merged.is_empty() {
+                            fails_merged.difference(&sp.baseline_fails).cloned().collect()
+                        } else if sp.passed_alone {
+                            ["(acceptance check failed when merged with your changes)".to_owned()].into()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        if !regressed.is_empty() {
+                            group_hits.push((idx, regressed));
+                        }
+                    }
+                    if group_hits.is_empty() {
+                        return Vec::new();
                     }
                     // Confirm `peers_only` (without `me`) did not already fail these tests,
-                    // memoised per `(peer, peers_only, cmd)` so repeated stops skip re-running it.
-                    let cache_key = (sp.name.clone(), peers_only.to_owned(), sp.cmd.clone());
+                    // memoised per `(peers_only, cmd)` across all peers sharing `cmd`.
+                    let cache_key = (String::new(), peers_only.to_owned(), cmd.clone());
                     let cached_pre = shared
                         .lock()
                         .expect("state")
@@ -4183,7 +4443,7 @@ fn peer_check_gate<'a>(
                     let pre_fails = match cached_pre {
                         Some(v) => v,
                         None => {
-                            let computed: Vec<String> = match sp.workspace.run_at(repo, peers_only, &sp.cmd, timeout) {
+                            let computed: Vec<String> = match runner.workspace.run_at(repo, peers_only, cmd, timeout) {
                                 Ok(p_out) if !p_out.ok => {
                                     crate::together::failing_tests(&p_out.output).into_iter().collect()
                                 }
@@ -4197,22 +4457,27 @@ fn peer_check_gate<'a>(
                             computed
                         }
                     };
-                    for pre in pre_fails {
-                        regressed.remove(&pre);
+                    let mut out_culprits = Vec::new();
+                    for (idx, mut regressed) in group_hits {
+                        for pre in &pre_fails {
+                            regressed.remove(pre);
+                        }
+                        if !regressed.is_empty() {
+                            let sp = &specs[idx];
+                            out_culprits.push((
+                                sp.name.clone(),
+                                sp.head.clone(),
+                                sp.cmd.clone(),
+                                regressed.into_iter().collect(),
+                                text.clone(),
+                            ));
+                        }
                     }
-                    (!regressed.is_empty()).then(|| {
-                        (
-                            sp.name.clone(),
-                            sp.head.clone(),
-                            sp.cmd.clone(),
-                            regressed.into_iter().collect(),
-                            text,
-                        )
-                    })
+                    out_culprits
                 })
             })
             .collect();
-        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
 
     if culprits.is_empty() {
@@ -6712,5 +6977,174 @@ mod gate_scaling_tests {
             v["decision"], "block",
             "y should now get conflict resolution block: {v}"
         );
+    }
+
+    #[test]
+    fn disjoint_files_skip_region_conflicts_while_overlapping_files_still_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "t"]);
+        git(&root, &["config", "user.email", "t@t"]);
+        std::fs::write(root.join("a.py"), "A = 1\n").unwrap();
+        std::fs::write(root.join("b.py"), "B = 1\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let wt_a = tmp.path().join("wt_a");
+        let wt_b = tmp.path().join("wt_b");
+        repo.worktree_add(&wt_a, "agent/a", &base).unwrap();
+        repo.worktree_add(&wt_b, "agent/b", &base).unwrap();
+
+        let mut st = State::new(repo.clone(), base.clone(), Mode::Enforce, None, Duration::from_secs(1)).unwrap();
+        st.regions = true;
+        st.shared_history = true;
+        st.add_agent("a", wt_a.clone(), "agent/a".into(), "edit a");
+        st.add_agent("b", wt_b.clone(), "agent/b".into(), "edit b");
+        let shared = Arc::new(Mutex::new(st));
+
+        // Disjoint files: a edits a.py, b edits b.py -> disjoint_from_base skips merge-tree with zero alerts.
+        std::fs::write(wt_a.join("a.py"), "A = 2\n").unwrap();
+        std::fs::write(wt_b.join("b.py"), "B = 2\n").unwrap();
+        handle(
+            &shared,
+            "a",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": wt_a.join("a.py").to_string_lossy() } }),
+        );
+        handle(
+            &shared,
+            "b",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": wt_b.join("b.py").to_string_lossy() } }),
+        );
+        {
+            let st = shared.lock().unwrap();
+            assert!(st.region_alerted.is_empty(), "disjoint files must not alert");
+            assert!(st.agents["a"].diff_files_from_base.contains("a.py"));
+            assert!(st.agents["b"].diff_files_from_base.contains("b.py"));
+            assert!(
+                st.commits_since_base_cache
+                    .contains_key(st.agents["a"].snapshot.as_deref().unwrap())
+            );
+            assert!(
+                st.commits_since_base_cache
+                    .contains_key(st.agents["b"].snapshot.as_deref().unwrap())
+            );
+        }
+
+        // Now b also edits a.py on the same line -> overlapping files trigger region conflict!
+        std::fs::write(wt_b.join("a.py"), "A = 99\n").unwrap();
+        let (out, _) = handle(
+            &shared,
+            "b",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": wt_b.join("a.py").to_string_lossy() } }),
+        );
+        assert!(out.contains("region conflict"), "overlapping edit must alert: {out}");
+
+        // Revert b's edit to a.py -> back to disjoint files, stale region alert clears!
+        std::fs::write(wt_b.join("a.py"), "A = 1\n").unwrap();
+        handle(
+            &shared,
+            "b",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": wt_b.join("a.py").to_string_lossy() } }),
+        );
+        assert!(
+            shared.lock().unwrap().region_alerted.is_empty(),
+            "reverting to disjoint files must clear stale region_alerted"
+        );
+    }
+
+    #[test]
+    fn peer_check_gate_deduplicates_identical_commands_and_filters_disjoint_modules() {
+        // Module-disjoint helper checks.
+        let s1: BTreeSet<String> = ["services/billing/invoice.ts".to_owned()].into();
+        let s2: BTreeSet<String> = ["services/auth/login.ts".to_owned()].into();
+        assert!(!peers_may_interact(&s1, None, &s2, None));
+
+        // Same module directory (e.g. src/cmark/*) always interacts.
+        let c1: BTreeSet<String> = ["src/cmark/blocks.py".to_owned()].into();
+        let c2: BTreeSet<String> = ["src/cmark/inlines.py".to_owned()].into();
+        assert!(peers_may_interact(&c1, None, &c2, None));
+
+        // Cross-stack frontend/backend always interacts.
+        let f1: BTreeSet<String> = ["frontend/src/App.tsx".to_owned()].into();
+        let b1: BTreeSet<String> = ["backend/routes.py".to_owned()].into();
+        assert!(peers_may_interact(&f1, None, &b1, None));
+
+        // Root/config files always interact.
+        let cfg: BTreeSet<String> = ["Cargo.toml".to_owned()].into();
+        assert!(peers_may_interact(&s1, None, &cfg, None));
+
+        // Identical check command deduplication in peer_check_gate:
+        // Two finished peers share the same check script -> when agent c stops,
+        // `with_me` runs the check command ONCE (not twice!).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "t"]);
+        git(&root, &["config", "user.email", "t@t"]);
+        std::fs::write(root.join("a.py"), "A = 1\n").unwrap();
+        std::fs::write(root.join("b.py"), "B = 1\n").unwrap();
+        std::fs::write(root.join("c.py"), "C = 1\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let wt_a = tmp.path().join("wt_a");
+        let wt_b = tmp.path().join("wt_b");
+        let wt_c = tmp.path().join("wt_c");
+        repo.worktree_add(&wt_a, "agent/a", &base).unwrap();
+        repo.worktree_add(&wt_b, "agent/b", &base).unwrap();
+        repo.worktree_add(&wt_c, "agent/c", &base).unwrap();
+
+        let count_file = repo.root().join(".check_runs");
+        let check_cmd = if cfg!(windows) {
+            format!("echo x >> \"{}\"", count_file.display())
+        } else {
+            format!("echo x >> '{}'", count_file.display())
+        };
+
+        let mut st = State::new(repo.clone(), base.clone(), Mode::Enforce, None, Duration::from_secs(1)).unwrap();
+        st.regions = true;
+        st.lean = true;
+        st.add_agent("a", wt_a.clone(), "agent/a".into(), "edit a");
+        st.add_agent("b", wt_b.clone(), "agent/b".into(), "edit b");
+        st.add_agent("c", wt_c.clone(), "agent/c".into(), "edit c");
+        for name in ["a", "b", "c"] {
+            st.agents.get_mut(name).unwrap().check = Some(check_cmd.clone());
+        }
+        let shared = Arc::new(Mutex::new(st));
+
+        std::fs::write(wt_a.join("a.py"), "A = 2\n").unwrap();
+        assert!(
+            handle(&shared, "a", "Stop", &json!({ "session_id": "sa" }))
+                .0
+                .is_empty()
+        );
+        std::fs::write(wt_b.join("b.py"), "B = 2\n").unwrap();
+        assert!(
+            handle(&shared, "b", "Stop", &json!({ "session_id": "sb" }))
+                .0
+                .is_empty()
+        );
+
+        // Reset counter right before c stops; a and b are both finished with the same `check_cmd`.
+        let _ = std::fs::remove_file(&count_file);
+        std::fs::write(wt_c.join("c.py"), "C = 2\n").unwrap();
+        assert!(
+            handle(&shared, "c", "Stop", &json!({ "session_id": "sc" }))
+                .0
+                .is_empty()
+        );
+
+        // c ran its own check once + deduplicated peer_check_gate once = 2 total (NOT 3).
+        let runs = std::fs::read_to_string(&count_file).unwrap_or_default().lines().count();
+        assert_eq!(runs, 2, "expected 1 own check + 1 deduplicated peer check, got {runs}");
     }
 }

@@ -294,7 +294,63 @@ struct PeerEditCheck {
     unioned: BTreeSet<String>,
 }
 
-fn check_one_peer(repo: &Repo, me: &str, peer: &str, snap: &str) -> Option<PeerEditCheck> {
+struct PeerEditTarget {
+    peer: String,
+    snap: String,
+    /// True when both agents share `orig_base` with disjoint commit histories
+    /// beyond `orig_base` and completely disjoint changed file sets: a 3-way
+    /// merge cannot conflict, so `git merge-tree` can be skipped losslessly.
+    disjoint_from_base: bool,
+}
+
+fn collect_peer_targets(st: &State, agent: &str) -> Option<(String, Vec<PeerEditTarget>)> {
+    let a = st.agents.get(agent)?;
+    let me = a.snapshot.clone()?;
+    let orig_base = st.base.as_str();
+    let me_at_orig = a.base == orig_base;
+    let me_commits = if me_at_orig {
+        st.commits_since_base_cache.get(&me).and_then(|c| c.as_ref())
+    } else {
+        None
+    };
+    let me_files = &a.diff_files_from_base;
+    let peers: Vec<PeerEditTarget> = st
+        .agents
+        .values()
+        .filter(|p| p.name != agent)
+        .filter_map(|p| {
+            let snap = p.snapshot.clone()?;
+            let peer_commits = if p.base == orig_base {
+                st.commits_since_base_cache.get(&snap).and_then(|c| c.as_ref())
+            } else {
+                None
+            };
+            let disjoint_from_base = me_at_orig
+                && p.base == orig_base
+                && !me_files.is_empty()
+                && !p.diff_files_from_base.is_empty()
+                && me_files.is_disjoint(&p.diff_files_from_base)
+                && matches!((me_commits, peer_commits), (Some(mc), Some(pc)) if mc.is_disjoint(pc));
+            Some(PeerEditTarget {
+                peer: p.name.clone(),
+                snap,
+                disjoint_from_base,
+            })
+        })
+        .collect();
+    Some((me, peers))
+}
+
+fn check_one_peer(repo: &Repo, me: &str, target: &PeerEditTarget) -> Option<PeerEditCheck> {
+    if target.disjoint_from_base {
+        return Some(PeerEditCheck {
+            peer: target.peer.clone(),
+            found: Vec::new(),
+            unioned: BTreeSet::new(),
+        });
+    }
+    let peer = target.peer.as_str();
+    let snap = target.snap.as_str();
     if me == snap || repo.is_ancestor(snap, me) || repo.is_ancestor(me, snap) {
         return None;
     }
@@ -313,29 +369,42 @@ fn check_one_peer(repo: &Repo, me: &str, peer: &str, snap: &str) -> Option<PeerE
     })
 }
 
-fn compute_peer_checks(repo: &Repo, me: &str, peers: &[(String, String)]) -> Vec<PeerEditCheck> {
-    if peers.len() < 4 {
-        return peers
-            .iter()
-            .filter_map(|(peer, snap)| check_one_peer(repo, me, peer, snap))
-            .collect();
+fn compute_peer_checks(repo: &Repo, me: &str, peers: &[PeerEditTarget]) -> Vec<PeerEditCheck> {
+    let mut results = Vec::with_capacity(peers.len());
+    let mut need_git: Vec<&PeerEditTarget> = Vec::new();
+    for target in peers {
+        if target.disjoint_from_base {
+            results.push(PeerEditCheck {
+                peer: target.peer.clone(),
+                found: Vec::new(),
+                unioned: BTreeSet::new(),
+            });
+        } else {
+            need_git.push(target);
+        }
     }
-    let workers = peers.len().min(6);
-    let chunk_size = peers.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = peers
+    if need_git.len() < 4 {
+        results.extend(need_git.into_iter().filter_map(|t| check_one_peer(repo, me, t)));
+        return results;
+    }
+    let workers = need_git.len().min(6);
+    let chunk_size = need_git.len().div_ceil(workers);
+    let parallel: Vec<PeerEditCheck> = std::thread::scope(|scope| {
+        let handles: Vec<_> = need_git
             .chunks(chunk_size)
             .map(|chunk| {
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .filter_map(|(peer, snap)| check_one_peer(repo, me, peer, snap))
+                        .filter_map(|t| check_one_peer(repo, me, t))
                         .collect::<Vec<_>>()
                 })
             })
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    })
+    });
+    results.extend(parallel);
+    results
 }
 
 fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
@@ -437,15 +506,9 @@ fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
 /// After an edit of `agent`: check its latest snapshot against every peer's,
 /// and queue a notice for the yielding side of every new collision.
 pub fn after_edit(st: &mut State, agent: &str) {
-    let Some(me) = st.agents.get(agent).and_then(|a| a.snapshot.clone()) else {
+    let Some((me, peers)) = collect_peer_targets(st, agent) else {
         return;
     };
-    let peers: Vec<(String, String)> = st
-        .agents
-        .values()
-        .filter(|p| p.name != agent)
-        .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
-        .collect();
     let checks = compute_peer_checks(&st.repo, &me, &peers);
     apply_peer_checks(st, agent, checks);
 }
@@ -456,15 +519,9 @@ pub fn after_edit(st: &mut State, agent: &str) {
 pub fn after_edit_unlocked(shared: &Shared, agent: &str) {
     let (repo, me, peers) = {
         let st = shared.lock().expect("state");
-        let Some(me) = st.agents.get(agent).and_then(|a| a.snapshot.clone()) else {
+        let Some((me, peers)) = collect_peer_targets(&st, agent) else {
             return;
         };
-        let peers: Vec<(String, String)> = st
-            .agents
-            .values()
-            .filter(|p| p.name != agent)
-            .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
-            .collect();
         (st.repo.clone(), me, peers)
     };
     if peers.is_empty() {

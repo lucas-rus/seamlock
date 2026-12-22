@@ -591,6 +591,7 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
         .map(|p| (p.name.clone(), p.workspace.clone(), p.branch.clone()))
         .collect();
     let mut heads = Vec::new();
+    let mut first_conflict: Option<(String, String, Vec<FileConflict>)> = None;
     for (peer, p_wt, p_branch) in finished {
         let _ = p_wt.commit_if_dirty(&st.repo, &format!("agent {peer}: work committed by seamlock"));
         let Ok(head) = st.repo.rev_parse(&p_branch) else {
@@ -605,30 +606,15 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
         }
         let found = conflicts(&st.repo, &me, &head);
         if !found.is_empty() && !can_union_cleanly(&st.repo, &me, &head) {
-            st.log(
-                "stop",
-                json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
-            );
-            st.region_yields.insert((agent.to_owned(), peer.clone()));
-            let _ = wt.commit_if_dirty(
-                &st.repo,
-                &format!("seamlock: checkpoint of {agent} before {peer}'s finished work"),
-            );
-            let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
-            if let Some(g) = merge_with_markers(st, agent, wt.as_ref(), &peer, &head, &msg) {
-                return g;
-            }
-            let real: Vec<FileConflict> = if found.iter().any(|f| !insert_only(f)) {
-                found.into_iter().filter(|f| !insert_only(f)).collect()
-            } else {
-                found
-            };
-            return Gate::Block(render(&peer, true, &real));
+            first_conflict = Some((peer, head, found));
+            break;
         }
         let union: Vec<String> = found.into_iter().map(|f| f.file).collect();
         heads.push((peer, head, union));
     }
-    // Running owners (lower rank): wait for them.
+    // Running owners (lower rank): check BEFORE handing off or leaving conflict
+    // markers from already-finished peers so group commit batches all overlapping
+    // owners into one reconciliation turn instead of one per peer.
     let running: Vec<(String, String)> = st
         .agents
         .values()
@@ -665,6 +651,30 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
             );
             owners.push(peer);
         }
+    }
+    if may_wait && owners.iter().any(|o| st.may_wait(agent, o)) {
+        return Gate::Wait(owners, text);
+    }
+    if let Some((peer, head, found)) = first_conflict {
+        st.log(
+            "stop",
+            json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
+        );
+        st.region_yields.insert((agent.to_owned(), peer.clone()));
+        let _ = wt.commit_if_dirty(
+            &st.repo,
+            &format!("seamlock: checkpoint of {agent} before {peer}'s finished work"),
+        );
+        let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
+        if let Some(g) = merge_with_markers(st, agent, wt.as_ref(), &peer, &head, &msg) {
+            return g;
+        }
+        let real: Vec<FileConflict> = if found.iter().any(|f| !insert_only(f)) {
+            found.into_iter().filter(|f| !insert_only(f)).collect()
+        } else {
+            found
+        };
+        return Gate::Block(render(&peer, true, &real));
     }
     if !owners.is_empty() && may_wait {
         return Gate::Wait(owners, text);
@@ -723,8 +733,11 @@ pub fn gate(st: &mut State, agent: &str, may_wait: bool) -> Gate {
                     "region_handoff",
                     json!({ "agent": agent, "owner": peer, "combined": used_union }),
                 );
+                st.region_yields.remove(&(agent.to_owned(), peer.clone()));
                 combined |= used_union;
-                yielded_any |= yielded;
+                // When `merge_into_union` combined both sides' additions, the
+                // agent kept its own change and did not leave lines out.
+                yielded_any |= yielded && !used_union;
                 handed.push(format!("`{peer}`"));
             }
             Ok(m) => {
@@ -1014,35 +1027,10 @@ pub fn gate_unlocked<'a>(
             a.merged_revs.entry(peer).or_insert(head);
         }
     }
-    if let Some((peer, head, found)) = first_conflict {
-        st.log(
-            "stop",
-            json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
-        );
-        st.region_yields.insert((agent.to_owned(), peer.clone()));
-        drop(st);
-        let pre_head = wt
-            .commit_if_dirty(
-                &repo,
-                &format!("seamlock: checkpoint of {agent} before {peer}'s finished work"),
-            )
-            .ok();
-        st = shared.lock().expect("state");
-        let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
-        let (st2, maybe_gate) =
-            merge_with_markers_unlocked(shared, st, agent, wt.as_ref(), &peer, &head, &msg, pre_head);
-        if let Some(g) = maybe_gate {
-            return (st2, g);
-        }
-        let real: Vec<FileConflict> = if found.iter().any(|f| !insert_only(f)) {
-            found.into_iter().filter(|f| !insert_only(f)).collect()
-        } else {
-            found
-        };
-        return (st2, Gate::Block(render(&peer, true, &real)));
-    }
 
-    // Running owners (lower rank): wait for them.
+    // Running owners (lower rank): check BEFORE merging conflict markers from
+    // already-finished peers so group commit waits silently for running owners
+    // and reconciles once instead of taking one conflict turn per peer.
     let running: Vec<(String, String)> = st
         .agents
         .values()
@@ -1117,6 +1105,36 @@ pub fn gate_unlocked<'a>(
             owners.push(peer);
         }
     }
+    if may_wait && owners.iter().any(|o| st.may_wait(agent, o)) {
+        return (st, Gate::Wait(owners, text));
+    }
+    if let Some((peer, head, found)) = first_conflict {
+        st.log(
+            "stop",
+            json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
+        );
+        st.region_yields.insert((agent.to_owned(), peer.clone()));
+        drop(st);
+        let pre_head = wt
+            .commit_if_dirty(
+                &repo,
+                &format!("seamlock: checkpoint of {agent} before {peer}'s finished work"),
+            )
+            .ok();
+        st = shared.lock().expect("state");
+        let msg = format!("seamlock: hand-off of {peer}'s regions to {agent}");
+        let (st2, maybe_gate) =
+            merge_with_markers_unlocked(shared, st, agent, wt.as_ref(), &peer, &head, &msg, pre_head);
+        if let Some(g) = maybe_gate {
+            return (st2, g);
+        }
+        let real: Vec<FileConflict> = if found.iter().any(|f| !insert_only(f)) {
+            found.into_iter().filter(|f| !insert_only(f)).collect()
+        } else {
+            found
+        };
+        return (st2, Gate::Block(render(&peer, true, &real)));
+    }
     if !owners.is_empty() && may_wait {
         return (st, Gate::Wait(owners, text));
     }
@@ -1181,8 +1199,11 @@ pub fn gate_unlocked<'a>(
                     "region_handoff",
                     json!({ "agent": agent, "owner": peer, "combined": used_union }),
                 );
+                st.region_yields.remove(&(agent.to_owned(), peer.clone()));
                 combined |= used_union;
-                yielded_any |= yielded;
+                // When `merge_into_union` combined both sides' additions, the
+                // agent kept its own change and did not leave lines out.
+                yielded_any |= yielded && !used_union;
                 handed.push(format!("`{peer}`"));
             }
             Ok(m) => {

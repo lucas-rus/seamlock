@@ -158,6 +158,9 @@ pub struct AgentInfo {
     pub check_baseline: Option<(bool, BTreeSet<String>)>,
     /// Times `peer_check_gate` sent this agent back for regressing a finished peer.
     pub peer_check_blocks: u32,
+    /// `(base, snapshot, merged_revs.len())` of the last completed refresh so
+    /// unchanged snapshots (e.g. read-only Bash calls) short-circuit in O(1).
+    last_indexed: Option<(String, String, usize)>,
 }
 
 impl AgentInfo {
@@ -387,29 +390,110 @@ fn compute_refresh(inputs: RefreshInputs) -> Result<ComputedRefresh> {
     })
 }
 
-fn ensure_revision_unlocked(shared: &Shared, rev: &str) {
-    let repo = {
-        let st = shared.lock().expect("state");
-        if st.revisions.contains_key(rev) {
-            return;
+struct InflightGuard<'a> {
+    shared: &'a Shared,
+    rev: String,
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.revisions_inflight.remove(&self.rev);
         }
-        st.repo.clone()
-    };
-    if let Ok(snap) = build_snapshot(&repo, rev) {
-        let mut st = shared.lock().expect("state");
-        st.revisions.entry(rev.to_owned()).or_insert(snap);
+        let mut done = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.gate.1.notify_all();
     }
 }
 
-pub(crate) fn refresh_unlocked(shared: &Shared, agent: &str, force_publish: bool) -> Result<()> {
-    let inputs = {
+/// Single-flight `build_snapshot(repo, rev)` across all concurrent hook threads:
+/// when N agents start simultaneously on the same base revision, one thread
+/// indexes the repo once while the others wait on its condvar instead of
+/// triggering an N-way AST indexing stampede.
+fn get_or_build_revision_unlocked(shared: &Shared, rev: &str) -> Result<Arc<Snapshot>> {
+    loop {
+        let (wait_gate, build_task) = {
+            let mut st = shared.lock().expect("state");
+            if let Some(s) = st.revisions.get(rev) {
+                return Ok(s.clone());
+            }
+            if let Some(g) = st.revisions_inflight.get(rev) {
+                (Some(g.clone()), None)
+            } else {
+                let g = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                st.revisions_inflight.insert(rev.to_owned(), g.clone());
+                (None, Some((st.repo.clone(), g)))
+            }
+        };
+        if let Some(gate) = wait_gate {
+            let mut done = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                done = gate.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+            continue;
+        }
+        let (repo, gate) = build_task.expect("build task");
+        let _guard = InflightGuard {
+            shared,
+            rev: rev.to_owned(),
+            gate,
+        };
+        let snap = build_snapshot(&repo, rev)?;
+        let mut st = shared.lock().expect("state");
+        st.revisions.insert(rev.to_owned(), snap.clone());
+        return Ok(snap);
+    }
+}
+
+fn ensure_revision_unlocked(shared: &Shared, rev: &str) {
+    let _ = get_or_build_revision_unlocked(shared, rev);
+}
+
+/// Lock-free refresh of `agent`'s tree. Returns `Ok(true)` when the tree or
+/// base changed since the last refresh (and was re-indexed), or `Ok(false)` on
+/// an unchanged snapshot (e.g. a read-only shell command), where only debounced
+/// contract publishes are flushed.
+pub(crate) fn refresh_unlocked(shared: &Shared, agent: &str, force_publish: bool) -> Result<bool> {
+    let (wt, repo, prev_indexed, needed_revs) = {
+        let st = shared.lock().expect("state");
+        let a = st.agents.get(agent).context("unknown agent")?;
+        let mut revs = Vec::new();
+        for rev in std::iter::once(a.base.as_str())
+            .chain(std::iter::once(st.base.as_str()))
+            .chain(a.merged_revs.values().map(String::as_str))
+        {
+            if !st.revisions.contains_key(rev) && !revs.iter().any(|r| r == rev) {
+                revs.push(rev.to_owned());
+            }
+        }
+        (
+            a.workspace.clone(),
+            st.repo.clone(),
+            (a.last_indexed.clone(), a.base.clone(), a.merged_revs.len()),
+            revs,
+        )
+    };
+    let snap_commit = wt.snapshot(&repo)?;
+    if prev_indexed.0.as_ref() == Some(&(prev_indexed.1, snap_commit.clone(), prev_indexed.2)) {
+        if force_publish {
+            let mut st = shared.lock().expect("state");
+            st.flush_publish(agent);
+        }
+        return Ok(false);
+    }
+    for rev in needed_revs {
+        let _ = get_or_build_revision_unlocked(shared, &rev);
+    }
+    let mut inputs = {
         let st = shared.lock().expect("state");
         st.collect_refresh_inputs(agent)?
     };
+    inputs.precomputed_snap = Some(snap_commit);
     let computed = compute_refresh(inputs)?;
     let mut st = shared.lock().expect("state");
     st.apply_computed_refresh(agent, force_publish, computed);
-    Ok(())
+    Ok(true)
 }
 
 pub struct State {
@@ -529,6 +613,10 @@ pub struct State {
     pub(crate) gate_notify: Arc<(Mutex<u64>, std::sync::Condvar)>,
     /// Memoised pairwise `(me_sha, peer_sha)` region checks (immutable per commit SHA).
     pub(crate) region_pair_cache: HashMap<(String, String), crate::regions::RegionPairCheck>,
+    /// Single-flight gates for concurrent `build_snapshot` calls on the same rev.
+    revisions_inflight: HashMap<String, Arc<(Mutex<bool>, std::sync::Condvar)>>,
+    /// Memoised `peers_only` failing test IDs keyed by `(peer, peers_only_sha, cmd)`.
+    peer_only_check_cache: HashMap<(String, String, String), Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -707,6 +795,8 @@ impl State {
             on_event: None,
             gate_notify: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             region_pair_cache: HashMap::new(),
+            revisions_inflight: HashMap::new(),
+            peer_only_check_cache: HashMap::new(),
         })
     }
 
@@ -1208,6 +1298,7 @@ impl State {
                 finish_seq: None,
                 peer_check_blocks: 0,
                 taken_over_by: None,
+                last_indexed: None,
             },
         );
     }
@@ -1444,6 +1535,7 @@ impl State {
             return;
         }
         let ComputedRefresh {
+            base,
             snap_commit,
             mut fp,
             index,
@@ -1539,6 +1631,7 @@ impl State {
         if let Some(a) = self.agents.get_mut(agent) {
             a.index = Some(index);
             a.stats.footprint_refreshes += 1;
+            a.last_indexed = Some((base.clone(), snap_commit.clone(), a.merged_revs.len()));
             a.snapshot = Some(snap_commit);
             a.touched_files.extend(fp.changed_files.iter().cloned());
         }
@@ -3250,10 +3343,10 @@ fn post_tool_use(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                     let mut st = shared.lock().expect("state");
                     st.log("error", json!({ "agent": agent, "error": e.to_string() }));
                 }
-                Ok(()) if run_regions => {
+                Ok(true) if run_regions => {
                     crate::regions::after_edit_unlocked(shared, agent);
                 }
-                Ok(()) => {}
+                Ok(_) => {}
             }
         }
         _ => {}
@@ -3787,13 +3880,37 @@ pub(crate) fn check_found_no_tests(out: &str) -> bool {
 }
 
 /// Lock-free refresh from an already-landed snapshot commit in `repo`:
-/// runs incremental AST indexing and pairwise region checks outside `shared.lock()`.
+/// runs incremental AST indexing and pairwise region checks outside `shared.lock()`,
+/// short-circuiting unchanged snapshots and single-flighting base revision indexing.
 pub fn refresh_from_snapshot_unlocked(
     shared: &Shared,
     agent: &str,
     snap_commit: &str,
     force_publish: bool,
 ) -> Result<()> {
+    let needed_revs = {
+        let mut st = shared.lock().expect("state");
+        let a = st.agents.get(agent).context("unknown agent")?;
+        if a.last_indexed.as_ref() == Some(&(a.base.clone(), snap_commit.to_owned(), a.merged_revs.len())) {
+            if force_publish {
+                st.flush_publish(agent);
+            }
+            return Ok(());
+        }
+        let mut revs = Vec::new();
+        for rev in std::iter::once(a.base.as_str())
+            .chain(std::iter::once(st.base.as_str()))
+            .chain(a.merged_revs.values().map(String::as_str))
+        {
+            if !st.revisions.contains_key(rev) && !revs.iter().any(|r| r == rev) {
+                revs.push(rev.to_owned());
+            }
+        }
+        revs
+    };
+    for rev in needed_revs {
+        let _ = get_or_build_revision_unlocked(shared, &rev);
+    }
     let mut inputs = {
         let st = shared.lock().expect("state");
         st.collect_refresh_inputs(agent)?
@@ -4054,13 +4171,34 @@ fn peer_check_gate<'a>(
                     if regressed.is_empty() {
                         return None;
                     }
-                    // Confirm `peers_only` (without `me`) did not already fail these tests.
-                    if let Ok(p_out) = sp.workspace.run_at(repo, peers_only, &sp.cmd, timeout)
-                        && !p_out.ok
-                    {
-                        for pre in crate::together::failing_tests(&p_out.output) {
-                            regressed.remove(&pre);
+                    // Confirm `peers_only` (without `me`) did not already fail these tests,
+                    // memoised per `(peer, peers_only, cmd)` so repeated stops skip re-running it.
+                    let cache_key = (sp.name.clone(), peers_only.to_owned(), sp.cmd.clone());
+                    let cached_pre = shared
+                        .lock()
+                        .expect("state")
+                        .peer_only_check_cache
+                        .get(&cache_key)
+                        .cloned();
+                    let pre_fails = match cached_pre {
+                        Some(v) => v,
+                        None => {
+                            let computed: Vec<String> = match sp.workspace.run_at(repo, peers_only, &sp.cmd, timeout) {
+                                Ok(p_out) if !p_out.ok => {
+                                    crate::together::failing_tests(&p_out.output).into_iter().collect()
+                                }
+                                _ => Vec::new(),
+                            };
+                            let mut st = shared.lock().expect("state");
+                            if st.peer_only_check_cache.len() >= 512 {
+                                st.peer_only_check_cache.clear();
+                            }
+                            st.peer_only_check_cache.insert(cache_key, computed.clone());
+                            computed
                         }
+                    };
+                    for pre in pre_fails {
+                        regressed.remove(&pre);
                     }
                     (!regressed.is_empty()).then(|| {
                         (
@@ -6418,6 +6556,161 @@ mod gate_scaling_tests {
         assert!(
             waiter_stop_snaps <= 1,
             "waiter Stop should reuse cached snapshot instead of polling snapshot() (got {waiter_stop_snaps} calls)"
+        );
+    }
+
+    /// Read-only Bash PostToolUse hooks on an unchanged working tree short-circuit
+    /// without re-running AST indexing or pairwise region merge-tree checks.
+    #[test]
+    fn unchanged_snapshot_post_tool_use_short_circuits_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("app.py"), "def f():\n    return 1\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(repo.clone(), base.clone(), Mode::Enforce, None, Duration::from_secs(5)).unwrap();
+        st.regions = true;
+        let wt = tmp.path().join("wt_a");
+        repo.worktree_add(&wt, "b/a", &base).unwrap();
+        st.add_agent("a", wt.clone(), "b/a".into(), "edit app");
+        let shared: Shared = Arc::new(Mutex::new(st));
+
+        // 1. Real edit triggers refresh #1.
+        let p = wt.join("app.py");
+        std::fs::write(&p, "def f():\n    return 2\n").unwrap();
+        handle(
+            &shared,
+            "a",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": p.to_string_lossy() } }),
+        );
+        let after_edit = shared.lock().unwrap().agents["a"].stats.footprint_refreshes;
+        assert_eq!(after_edit, 1);
+
+        // 2. Read-only Bash calls do not change the tree: must short-circuit.
+        for cmd in ["pytest -q", "git diff", "sed -n '1,10p' app.py"] {
+            handle(
+                &shared,
+                "a",
+                "PostToolUse",
+                &json!({ "tool_name": "Bash", "tool_input": { "command": cmd } }),
+            );
+        }
+        let after_bash = shared.lock().unwrap().agents["a"].stats.footprint_refreshes;
+        assert_eq!(
+            after_bash, after_edit,
+            "unchanged snapshot on Bash must not trigger redundant AST refreshes"
+        );
+
+        // 3. Another real edit changes the snapshot and triggers refresh #2.
+        std::fs::write(&p, "def f():\n    return 3\n").unwrap();
+        handle(
+            &shared,
+            "a",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": p.to_string_lossy() } }),
+        );
+        assert_eq!(shared.lock().unwrap().agents["a"].stats.footprint_refreshes, 2);
+    }
+
+    /// Group commit: when an agent conflicts with an already-finished peer AND
+    /// a still-running lower-rank owner, it waits for the running owner first
+    /// instead of immediately entering a conflict-marker turn for the finished peer.
+    #[test]
+    fn group_commit_waits_for_running_owner_before_merging_finished_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.py"), "A = 0\n").unwrap();
+        std::fs::write(root.join("b.py"), "B = 0\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+
+        let repo = Repo::open(&root).unwrap();
+        let base = repo.rev_parse("HEAD").unwrap();
+        let mut st = State::new(repo.clone(), base.clone(), Mode::Enforce, None, Duration::from_secs(8)).unwrap();
+        st.regions = true;
+
+        let wt_o1 = tmp.path().join("wt_o1");
+        let wt_o2 = tmp.path().join("wt_o2");
+        let wt_y = tmp.path().join("wt_y");
+        repo.worktree_add(&wt_o1, "b/o1", &base).unwrap();
+        repo.worktree_add(&wt_o2, "b/o2", &base).unwrap();
+        repo.worktree_add(&wt_y, "b/y", &base).unwrap();
+        st.add_agent("o1", wt_o1.clone(), "b/o1".into(), "edit a");
+        st.add_agent("o2", wt_o2.clone(), "b/o2".into(), "edit b");
+        st.add_agent("y", wt_y.clone(), "b/y".into(), "edit a and b");
+        let shared: Shared = Arc::new(Mutex::new(st));
+
+        // o1 (rank 0) edits a.py and finishes.
+        std::fs::write(wt_o1.join("a.py"), "A = 1\n").unwrap();
+        handle(
+            &shared,
+            "o1",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": wt_o1.join("a.py").to_string_lossy() } }),
+        );
+        assert!(
+            handle(&shared, "o1", "Stop", &json!({ "session_id": "s1" }))
+                .0
+                .is_empty()
+        );
+
+        // o2 (rank 1) edits b.py and stays running.
+        std::fs::write(wt_o2.join("b.py"), "B = 1\n").unwrap();
+        handle(
+            &shared,
+            "o2",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": wt_o2.join("b.py").to_string_lossy() } }),
+        );
+
+        // y (rank 2) collides with BOTH finished o1 (a.py) and running o2 (b.py).
+        std::fs::write(wt_y.join("a.py"), "A = 2\n").unwrap();
+        std::fs::write(wt_y.join("b.py"), "B = 2\n").unwrap();
+        handle(
+            &shared,
+            "y",
+            "PostToolUse",
+            &json!({ "tool_name": "Edit", "tool_input": { "file_path": wt_y.join("b.py").to_string_lossy() } }),
+        );
+
+        let s_y = shared.clone();
+        let t_y = std::thread::spawn(move || handle(&s_y, "y", "Stop", &json!({ "session_id": "sy" })));
+
+        // y must wait on running owner o2 BEFORE receiving conflict markers from o1.
+        let t0 = Instant::now();
+        loop {
+            let st = shared.lock().unwrap();
+            if st.waiting.get("y").is_some_and(|w| w.contains("o2")) {
+                assert!(
+                    st.agents["y"].pending_peer.is_none(),
+                    "y must not have received o1 conflict markers while waiting on o2"
+                );
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(3), "y did not wait on running o2");
+            drop(st);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Now o2 finishes -> y wakes immediately and proceeds to conflict resolution.
+        assert!(
+            handle(&shared, "o2", "Stop", &json!({ "session_id": "s2" }))
+                .0
+                .is_empty()
+        );
+        let (out, _) = t_y.join().unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["decision"], "block",
+            "y should now get conflict resolution block: {v}"
         );
     }
 }

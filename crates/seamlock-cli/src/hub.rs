@@ -71,7 +71,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/update", "Check for new Seamlock releases and upgrade"),
     ("/help", "Show slash commands and CLI reference"),
     ("/quit", "Exit Seamlock interactive hub"),
-    ("/login", "Sign in to Seamlock (private beta)"),
+    ("/login", "Sign in to Seamlock Teams"),
     // Direct editor/agent launchers
     ("/open claude", "Start Seamlock and launch Claude Code in this repo"),
     ("/open opencode", "Start Seamlock and launch OpenCode in this repo"),
@@ -2250,22 +2250,12 @@ impl App {
                 self.selected = 0;
             }
             "login" => {
-                let beta_enabled = std::env::var("SEAMLOCK_TEAMS_BETA")
-                    .ok()
-                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-                if crate::plugin::is_teams_active() || beta_enabled {
-                    let mut fwd = vec!["login".to_owned()];
-                    fwd.extend(parts.into_iter().skip(1).map(str::to_owned));
-                    self.pending_external = Some(ExternalAction::Teams {
-                        args: fwd,
-                        dir: self.cwd.clone(),
-                    });
-                } else {
-                    self.push_log(
-                        false,
-                        "Sign-in is currently in private beta (invite-only). Early access: https://seamlock.io",
-                    );
-                }
+                let mut fwd = vec!["login".to_owned()];
+                fwd.extend(parts.into_iter().skip(1).map(str::to_owned));
+                self.pending_external = Some(ExternalAction::Teams {
+                    args: fwd,
+                    dir: self.cwd.clone(),
+                });
             }
             "team" | "teams" | "init" | "join" | "invite" | "members" | "who" | "teammates" | "say" | "kick"
             | "spawn" | "swarm" | "agents" | "prune" | "handoff" | "takeover" | "integrate" | "sync" | "negotiate"

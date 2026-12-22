@@ -2,6 +2,11 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.49] - 2026-12-22
+
+### Fixed
+- **Deterministic worktree snapshots:** `Repo::snapshot_worktree` now returns `HEAD` directly when the working tree matches `HEAD^{tree}` and uses fixed `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE` timestamps on `commit-tree`, so repeated snapshots of an unchanged tree always hash to the same commit SHA across seconds and platforms (avoiding redundant loose commits and preserving unchanged-snapshot short-circuits and region-pair cache hits).
+
 ## [0.4.48] - 2026-12-22
 
 ### Changed

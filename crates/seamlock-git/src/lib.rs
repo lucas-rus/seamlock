@@ -1238,6 +1238,16 @@ impl Repo {
             )?;
             let tree = run_env(wt, &["write-tree"], &env)?.trim().to_owned();
             let head = run(wt, &["rev-parse", "HEAD"], None)?.trim().to_owned();
+            if let Ok(head_tree) = run(wt, &["rev-parse", &format!("{head}^{{tree}}")], None)
+                && head_tree.trim() == tree
+            {
+                return Ok(head);
+            }
+            let commit_env = [
+                ("GIT_INDEX_FILE", tmp_index.to_string_lossy().into_owned()),
+                ("GIT_AUTHOR_DATE", "1700000000 +0000".to_owned()),
+                ("GIT_COMMITTER_DATE", "1700000000 +0000".to_owned()),
+            ];
             let commit = run_env(
                 wt,
                 &[
@@ -1252,7 +1262,7 @@ impl Repo {
                     "-m",
                     "seamlock snapshot",
                 ],
-                &env,
+                &commit_env,
             )?;
             Ok(commit.trim().to_owned())
         })();

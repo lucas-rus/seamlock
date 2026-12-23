@@ -16,7 +16,6 @@ pub fn run_teams(args: &[String]) -> Result<i32> {
     let forward = if upgrade { &args[1..] } else { args };
 
     let bin = if !upgrade { find_existing_teams_bin() } else { None };
-
     let bin = match bin {
         Some(p) => p,
         None => install_teams_plugin()?,

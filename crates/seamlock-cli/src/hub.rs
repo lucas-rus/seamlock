@@ -71,7 +71,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/update", "Check for new Seamlock releases and upgrade"),
     ("/help", "Show slash commands and CLI reference"),
     ("/quit", "Exit Seamlock interactive hub"),
-    ("/login", "Sign in to Seamlock Teams"),
+    ("/login", "Sign in to Seamlock"),
     // Direct editor/agent launchers
     ("/open claude", "Start Seamlock and launch Claude Code in this repo"),
     ("/open opencode", "Start Seamlock and launch OpenCode in this repo"),

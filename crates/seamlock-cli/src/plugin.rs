@@ -12,20 +12,10 @@ use std::process::{Command, Stdio};
 const DEFAULT_TEAMS_DIST_URL: &str = "https://teams.seamlock.io";
 
 pub fn run_teams(args: &[String]) -> Result<i32> {
-    let beta_enabled = std::env::var("SEAMLOCK_TEAMS_BETA")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let upgrade = args.first().is_some_and(|a| a == "--upgrade-plugin");
     let forward = if upgrade { &args[1..] } else { args };
 
     let bin = if !upgrade { find_existing_teams_bin() } else { None };
-
-    if bin.is_none() && !beta_enabled {
-        eprintln!("Seamlock Teams is currently in private beta.");
-        eprintln!("Early access & updates: https://seamlock.io");
-        return Ok(1);
-    }
-
     let bin = match bin {
         Some(p) => p,
         None => install_teams_plugin()?,

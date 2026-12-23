@@ -65,7 +65,7 @@ pub fn signed_in_badge() -> Option<String> {
         && let Ok(v) = serde_json::from_str::<Value>(&raw)
         && let Some(u) = v["username"].as_str().filter(|s| !s.is_empty())
     {
-        let plan = v["plan"].as_str().unwrap_or("free");
+        let plan = v["plan"].as_str().unwrap_or("starter");
         return Some(format!("{u} ({plan})"));
     }
     Some("signed in".into())

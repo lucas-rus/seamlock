@@ -8,7 +8,14 @@ All notable changes to **Seamlock** are documented in this file.
 - **Seamlock Teams on Windows:** `seamlock teams` installs the plugin on Windows (x64, and ARM through emulation) once a Windows build is published. A plugin that is running can be updated.
 - **`SEAMLOCK_SHELL` (Windows):** the path of an `sh.exe`, such as the one of Git for Windows, to run test and check commands with instead of `cmd`.
 
+### Changed
+- **Whoever is ready first finishes first (`--lean`):** agents that changed the same lines no longer wait for one fixed agent, which could be the slowest. The later one combines both versions, and an agent that is already combining is not overtaken again.
+- **One turn instead of several:** an agent whose work collides with several finished agents gets all of it in one merge, together with the calls it has to update.
+- An agent is no longer told to update calls it does not have, nor sent notes about shared lines while it works.
+
 ### Fixed
+- **An OpenCode agent that used the project folder instead of its own worktree** changed your files and lost its own work. Such paths now lead to its worktree.
+- Keeping a version that already contained the other agent's change was reported as dropped work.
 - A Python test that checks a wrong call is refused (`pytest.raises(TypeError)`, `assertRaises(TypeError)`, or `try`/`except TypeError` in a test file) is no longer reported as a broken call.
 - An agent whose files differ only in line endings, or only in left-out caches, no longer gets an empty commit that other agents are then told to take over.
 - **Windows:** `seamlock.exe` runs on a PC without the Visual C++ runtime installed.

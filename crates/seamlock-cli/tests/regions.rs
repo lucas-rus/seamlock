@@ -1539,6 +1539,36 @@ fn colliding_with_several_finished_teammates_takes_one_turn() {
     assert!(repo.is_ancestor("b/x", "b/last") && repo.is_ancestor("b/y", "b/last"));
 }
 
+/// The one merge an agent gets holds all finished work, also what does not
+/// collide with its own, and brings no warnings about the files it added.
+#[test]
+fn the_merge_to_resolve_holds_all_finished_work() {
+    let (_tmp, _repo, shared, wts) = lean_agents(&["x", "helper", "last"], Duration::from_secs(5));
+    edit(&shared, "last", &wts[2], &BASE.replace("return 1", "return 100"));
+    edit(&shared, "x", &wts[0], &BASE.replace("return 1", "return 10"));
+    let new_file = wts[1].join("helper.py");
+    fs::write(&new_file, "def helper():\n    return 3\n").unwrap();
+    let written = json!({
+        "session_id": "s-helper",
+        "tool_name": "Write",
+        "tool_input": { "file_path": new_file.to_string_lossy() },
+    });
+    live::handle(&shared, "helper", "PostToolUse", &written);
+    assert_eq!(stop(&shared, "x"), None);
+    assert_eq!(stop(&shared, "helper"), None);
+    let reason = stop(&shared, "last").expect("x's version");
+    assert!(reason.contains("`x` finished"), "{reason}");
+    assert!(wts[2].join("helper.py").is_file());
+    let told = edit(&shared, "last", &wts[2], &BASE.replace("return 1", "return 10 + 100"));
+    assert!(!format!("{told:?}").contains("file-existence"), "{told:?}");
+    {
+        let st = shared.lock().unwrap();
+        assert!(st.agents["last"].merged_producers.contains("helper"));
+        assert!(st.agents["last"].file_notes.is_empty());
+    }
+    assert_eq!(stop(&shared, "last"), None);
+}
+
 /// An agent that is resolving a conflict is not overtaken again by one that has
 /// resolved none: that one waits the short while and then combines both.
 #[test]

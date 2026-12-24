@@ -118,6 +118,22 @@ pub const CHECK_TIMEOUT_SECS: u64 = 300;
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
 
 const OPENCODE_IDLE: Duration = Duration::from_secs(300);
+/// How long a command the AI left running may hold up a turn that is over.
+pub const LEFTOVER_GRACE: Duration = Duration::from_secs(30);
+
+/// The AI gave its final answer, and OpenCode only waits for a command it left
+/// running in the background (a server, a search of the whole disk): its last
+/// event is `background_wait`, right after a step that ended with `stop`.
+pub fn only_waits_for_leftovers(events: &str) -> bool {
+    let mut last = events
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+    last.next().is_some_and(|v| v["type"] == "background_wait")
+        && last
+            .find(|v| v["type"] != "background_wait")
+            .is_some_and(|v| v["type"] == "step_finish" && v["part"]["reason"] == "stop")
+}
 /// How often a turn is retried when OpenCode's server fails to start.
 const OPENCODE_START_RETRIES: u64 = 4;
 const OPENCODE_START_FAILURE: &str = "exited before reporting readiness";
@@ -1083,11 +1099,15 @@ impl OpencodeJob {
             if len != last_len {
                 last_len = len;
                 last_change = Instant::now();
-            } else if last_change.elapsed() > OPENCODE_IDLE {
-                crate::shell::kill_process_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
+            } else {
+                let over = last_change.elapsed() > LEFTOVER_GRACE
+                    && std::fs::read_to_string(&log).is_ok_and(|e| only_waits_for_leftovers(&e));
+                if over || last_change.elapsed() > OPENCODE_IDLE {
+                    crate::shell::kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break over;
+                }
             }
             std::thread::sleep(Duration::from_millis(500));
         };
@@ -2617,6 +2637,21 @@ pub fn render(r: &RunReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_turn_only_waiting_for_a_leftover_command_is_over() {
+        let stop = r#"{"type":"step_finish","part":{"reason":"stop"}}"#;
+        let tools = r#"{"type":"step_finish","part":{"reason":"tool-calls"}}"#;
+        let wait = r#"{"type":"background_wait","jobs":[{"id":"sh_1","kind":"shell","title":"find /"}]}"#;
+        let start = r#"{"type":"step_start","part":{}}"#;
+        assert!(only_waits_for_leftovers(&format!("{start}\n{stop}\n{wait}\n")));
+        assert!(only_waits_for_leftovers(&format!("{stop}\n{wait}\n{wait}\n")));
+        // Still working: mid-turn, or the command ended and the AI goes on.
+        assert!(!only_waits_for_leftovers(&format!("{tools}\n{wait}\n")));
+        assert!(!only_waits_for_leftovers(&format!("{stop}\n{wait}\n{start}\n")));
+        assert!(!only_waits_for_leftovers(&format!("{start}\n{stop}\n")));
+        assert!(!only_waits_for_leftovers(""));
+    }
 
     #[test]
     fn unreachable_host_is_read_from_the_error() {

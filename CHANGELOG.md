@@ -25,6 +25,7 @@ All notable changes to **Seamlock** are documented in this file.
 - **Windows:** a check that runs into its time limit, or leaves a program in the background, ends everything it started; its output is kept.
 - When the test command itself cannot run (a program that is not installed), smart merge says so instead of blaming a branch.
 - An agent that got only part of the finished work in a merge could spend its time rebuilding the rest. The merge now holds all of it.
+- An OpenCode agent that was done but had left a command running in the background (a server, a search of the whole disk) held up the run for five minutes and was then treated as crashed. It now counts as finished after 30 seconds, and the command is stopped.
 - Work that did not merge at its turn in the final integration is tried again at the end, before an agent is asked to resolve it.
 - Files that a hand-over added were reported as "already created by another agent".
 - `seamlock_brief` said it searched `HEAD` by default; it searches the files on disk, including uncommitted edits.

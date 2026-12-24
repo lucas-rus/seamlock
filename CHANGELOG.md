@@ -2,6 +2,15 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Clearer MCP tools:** every tool now says when to use it and which tool to use instead, what it changes, what it returns and how it fails. All parameters are described, and tools carry the standard read-only and destructive annotations, so AI clients can tell safe calls from risky ones.
+
+### Fixed
+- `seamlock_brief` said it searched `HEAD` by default; it searches the files on disk, including uncommitted edits.
+- `seamlock_cancel` on a run that has already finished no longer signals the run's old process id.
+
 ## [0.4.51] - 2026-12-23
 
 ### Changed

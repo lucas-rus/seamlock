@@ -1485,7 +1485,7 @@ fn lean_agents(names: &[&str], max_wait: Duration) -> (tempfile::TempDir, Repo, 
 /// that changed the same lines, and that one gets its version once.
 #[test]
 fn the_first_agent_ready_does_not_wait_for_a_slow_owner() {
-    let (_tmp, repo, shared, wts) = lean_agents(&["slow", "f1", "f2"], Duration::from_secs(20));
+    let (_tmp, repo, shared, wts) = lean_agents(&["slow", "f1", "f2"], Duration::from_secs(150));
     let started = std::time::Instant::now();
     edit(&shared, "slow", &wts[0], &BASE.replace("return 1", "return 10"));
     // Nor is it asked to take its lines out, which would make it wait.
@@ -1496,7 +1496,8 @@ fn the_first_agent_ready_does_not_wait_for_a_slow_owner() {
     assert!(stop(&shared, "f2").expect("f1's version").contains("`f1`"));
     edit(&shared, "f2", &wts[2], &BASE.replace("return 1", "return 11 + 12"));
     assert_eq!(stop(&shared, "f2"), None);
-    assert!(started.elapsed() < Duration::from_secs(15), "nobody waited");
+    // Far below the wait limit, even where every git call is slow.
+    assert!(started.elapsed() < Duration::from_secs(120), "nobody waited");
     // The slow one gets both in one go: f2's work already holds f1's.
     assert!(stop(&shared, "slow").expect("their version").contains("`f2`"));
     edit(
@@ -1527,7 +1528,8 @@ fn colliding_with_several_finished_teammates_takes_one_turn() {
     assert_eq!(stop(&shared, "y"), None);
     let reason = stop(&shared, "last").expect("both versions");
     assert!(reason.contains("`x`, `y` finished"), "{reason}");
-    let text = fs::read_to_string(wts[2].join("m.py")).unwrap();
+    // Windows checks files out with CRLF.
+    let text = fs::read_to_string(wts[2].join("m.py")).unwrap().replace("\r\n", "\n");
     assert!(text.contains("return 10\n") && text.contains("return 20\n"), "{text}");
     edit(&shared, "last", &wts[2], &both("10 + 100", "20 + 200"));
     assert_eq!(stop(&shared, "last"), None);

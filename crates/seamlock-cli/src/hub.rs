@@ -10,10 +10,11 @@
 use crate::{ambient, setup};
 use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor};
 use crossterm::terminal::{
-    self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap, EndSynchronizedUpdate,
+    EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::{execute, queue};
 use serde::{Deserialize, Serialize};
@@ -724,7 +725,8 @@ fn shorten_home(path: &Path) -> String {
     if let Some(home) = user_home()
         && let Ok(rel) = path.strip_prefix(&home)
     {
-        return format!("~/{}", rel.display());
+        let rel = rel.display().to_string();
+        return format!("~/{}", if cfg!(windows) { rel.replace('\\', "/") } else { rel });
     }
     path.display().to_string()
 }
@@ -741,6 +743,95 @@ fn git_branch(root: &Path) -> Option<String> {
     }
 }
 
+/// Folders that hold no projects: caches, media, and what the system owns.
+fn never_holds_repos(name: &str) -> bool {
+    const SKIP: &[&str] = &[
+        "node_modules",
+        "target",
+        "vendor",
+        "dist",
+        "build",
+        "library",
+        "applications",
+        "appdata",
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "system volume information",
+        "recovery",
+        "perflogs",
+        "users",
+        "downloads",
+        "pictures",
+        "movies",
+        "videos",
+        "music",
+        "public",
+    ];
+    name.starts_with(['.', '$']) || SKIP.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// Where projects usually are, with how deep to look: the usual folders of the
+/// home folder (also where OneDrive moved them), the home folder itself, and
+/// on Windows the local drives.
+fn project_places(home: Option<&Path>) -> Vec<(PathBuf, usize)> {
+    let mut places = Vec::new();
+    if let Some(home) = home {
+        for sub in [
+            "Projects",
+            "dev",
+            "code",
+            "src",
+            "workspace",
+            "repos",
+            "git",
+            "GitHub",
+            "source",
+            "BSc",
+            "Desktop",
+            "Documents",
+        ] {
+            // Case differs between systems; the same folder is found once.
+            for name in [sub.to_owned(), sub.to_ascii_lowercase(), capitalised(sub)] {
+                places.push((home.join(name), 2));
+            }
+        }
+        for sub in ["Desktop", "Documents"] {
+            places.push((home.join("OneDrive").join(sub), 2));
+        }
+        places.push((home.to_path_buf(), 1));
+    }
+    #[cfg(windows)]
+    places.extend(local_drives().into_iter().map(|d| (d, 2)));
+    let mut seen = std::collections::BTreeSet::new();
+    places.retain(|(p, _)| std::fs::canonicalize(p).is_ok_and(|c| c.is_dir() && seen.insert(c)));
+    places
+}
+
+fn capitalised(s: &str) -> String {
+    s[..1].to_ascii_uppercase() + &s[1..]
+}
+
+/// The drives in this PC. Network drives (one that is gone blocks for a long
+/// time) and removable ones are left out.
+#[cfg(windows)]
+fn local_drives() -> Vec<PathBuf> {
+    const DRIVE_FIXED: u32 = 3;
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    (b'A'..=b'Z')
+        .map(|l| format!("{}:\\", l as char))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated string that outlives the call.
+            unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+        })
+        .map(PathBuf::from)
+        .collect()
+}
+
 fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
     use std::collections::BTreeSet;
     let mut seen = BTreeSet::<PathBuf>::new();
@@ -750,7 +841,7 @@ fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
         if !p.join(".git").exists() {
             return;
         }
-        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        let canon = ambient::clean_canonical(&p);
         if seen.insert(canon.clone()) {
             roots.push(canon);
         }
@@ -792,12 +883,7 @@ fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if name.starts_with('.')
-                || matches!(
-                    name,
-                    "node_modules" | "target" | "vendor" | "dist" | "build" | "Library" | "Applications" | ".Trash"
-                )
-            {
+            if never_holds_repos(name) {
                 continue;
             }
             if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
@@ -812,30 +898,10 @@ fn scan_repos(cwd: &Path) -> Vec<RepoEntry> {
         }
     }
 
-    let mut budget = 250usize;
-    walk_for_repos(cwd, 2, &mut push_repo, &mut budget);
-
-    if let Some(home) = user_home() {
-        for sub in [
-            "Projects",
-            "projects",
-            "dev",
-            "Dev",
-            "code",
-            "Code",
-            "src",
-            "workspace",
-            "Workspace",
-            "repos",
-            "BSc",
-            "Desktop",
-            "Documents",
-        ] {
-            let cand = home.join(sub);
-            if cand.is_dir() {
-                walk_for_repos(&cand, 2, &mut push_repo, &mut budget);
-            }
-        }
+    // Each place has its own limit, so a full one does not hide the others.
+    walk_for_repos(cwd, 2, &mut push_repo, &mut 250);
+    for (place, depth) in project_places(user_home().as_deref()) {
+        walk_for_repos(&place, depth, &mut push_repo, &mut 250);
     }
 
     let active_key = ambient::repo_identity(cwd).map(|(k, _, _)| k);
@@ -1390,19 +1456,98 @@ struct TermGuard;
 impl TermGuard {
     fn enter() -> Result<Self> {
         terminal::enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+        // `Screen` places and wraps the lines itself.
+        execute!(io::stdout(), EnterAlternateScreen, Hide, DisableLineWrap)?;
         Ok(Self)
     }
 }
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen, ResetColor);
+        let _ = execute!(io::stdout(), EnableLineWrap, Show, LeaveAlternateScreen, ResetColor);
         let _ = terminal::disable_raw_mode();
     }
 }
 
+/// What is on the screen, line by line. Only lines that changed are written:
+/// erasing and redrawing everything flickers in terminals that show each step
+/// (the Windows console).
+#[derive(Default)]
+struct Screen {
+    size: (u16, u16),
+    lines: Vec<String>,
+}
+
+impl Screen {
+    /// The output that turns what is shown into `frame` (lines end in `\r\n`);
+    /// empty when nothing changed.
+    fn update(&mut self, frame: &str, size: (u16, u16)) -> Result<Vec<u8>> {
+        // Each line starts with the colours still set at the end of the one
+        // before; one too long for the window goes on in the next.
+        let width = size.0.max(1) as usize;
+        let mut colours = String::new();
+        let mut lines: Vec<String> = Vec::new();
+        for text in frame.split("\r\n") {
+            let (mut line, mut used) = (colours.clone(), 0);
+            let mut rest = text;
+            while let Some(c) = rest.chars().next() {
+                let code = rest
+                    .strip_prefix("\x1b[")
+                    .and_then(|r| r.find(|c: char| c.is_ascii_alphabetic()));
+                if let Some(end) = code.map(|i| i + 3) {
+                    match &rest[..end] {
+                        "\x1b[0m" | "\x1b[m" => colours.clear(),
+                        sgr if sgr.ends_with('m') => colours.push_str(sgr),
+                        _ => {}
+                    }
+                    line.push_str(&rest[..end]);
+                    rest = &rest[end..];
+                    continue;
+                }
+                if used == width {
+                    lines.push(std::mem::replace(&mut line, colours.clone()));
+                    used = 0;
+                }
+                line.push(c);
+                used += 1;
+                rest = &rest[c.len_utf8()..];
+            }
+            lines.push(line);
+        }
+        // A frame higher than the window shows its end, where the prompt is.
+        let hidden = lines.len().saturating_sub(size.1.max(1) as usize);
+        lines.drain(..hidden);
+
+        let mut out = Vec::new();
+        let redraw = self.size != size;
+        if redraw {
+            queue!(out, ResetColor, Clear(ClearType::All))?;
+            self.lines.clear();
+        }
+        for (i, line) in lines.iter().enumerate() {
+            if self.lines.get(i) != Some(line) {
+                queue!(out, MoveTo(0, i as u16), ResetColor)?;
+                out.extend_from_slice(line.as_bytes());
+                queue!(out, ResetColor, Clear(ClearType::UntilNewLine))?;
+            }
+        }
+        if self.lines.len() > lines.len() {
+            queue!(
+                out,
+                MoveTo(0, lines.len() as u16),
+                ResetColor,
+                Clear(ClearType::FromCursorDown)
+            )?;
+        }
+        self.size = size;
+        self.lines = lines;
+        Ok(out)
+    }
+}
+
 struct App {
+    /// Emptied whenever another program may have written to the terminal.
+    screen: std::cell::RefCell<Screen>,
     exe: PathBuf,
     cwd: PathBuf,
     help_text: String,
@@ -1463,6 +1608,7 @@ impl App {
             notified_update: None,
             tz_offset_s: crate::watch::local_offset(),
             tick: 0,
+            screen: Default::default(),
             quit: false,
             pending_external: None,
         }
@@ -2443,14 +2589,12 @@ impl App {
     }
 
     fn render(&self) -> Result<()> {
-        let mut out = io::stdout();
+        let mut out = Vec::<u8>::new();
         let (cols, rows) = terminal::size().unwrap_or((100, 30));
         // Scale dynamically with the full terminal width across macOS, Linux, and Windows.
         let width = (cols as usize).saturating_sub(4).max(24);
         let rule = "─".repeat(width);
         let spin = SPINNER[self.tick % SPINNER.len()];
-
-        queue!(out, BeginSynchronizedUpdate, MoveTo(0, 0), Clear(ClearType::All))?;
 
         // Header bar (seamlock.io cobalt + native high-contrast foreground)
         queue!(
@@ -2743,7 +2887,7 @@ impl App {
                 )?;
                 let list_focused = self.input.is_empty();
                 let detail_max = width.saturating_sub(28).max(12);
-                let render_launch_row = |out: &mut io::Stdout,
+                let render_launch_row = |out: &mut Vec<u8>,
                                          active: bool,
                                          badge: &str,
                                          col: Color,
@@ -3047,7 +3191,7 @@ impl App {
                     crossterm::style::Print("(↑/↓ select · Enter install · press Esc to go back)\r\n\r\n"),
                 )?;
                 let detail_max = width.saturating_sub(27).max(12);
-                let render_row = |out: &mut io::Stdout,
+                let render_row = |out: &mut Vec<u8>,
                                   active: bool,
                                   badge: &str,
                                   badge_c: Color,
@@ -3396,8 +3540,19 @@ impl App {
                 queue!(out, SetForegroundColor(C_MUTE), crossterm::style::Print(footer))?;
             }
         }
-        queue!(out, ResetColor, EndSynchronizedUpdate)?;
-        out.flush()?;
+        let changes = self
+            .screen
+            .borrow_mut()
+            .update(&String::from_utf8_lossy(&out), (cols, rows))?;
+        if !changes.is_empty() {
+            let mut all = Vec::with_capacity(changes.len() + 32);
+            queue!(all, BeginSynchronizedUpdate)?;
+            all.extend_from_slice(&changes);
+            queue!(all, EndSynchronizedUpdate)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&all)?;
+            stdout.flush()?;
+        }
         Ok(())
     }
 }
@@ -3413,6 +3568,7 @@ pub fn run_hub(help_text: &str) -> Result<()> {
 
     loop {
         let _guard = TermGuard::enter()?;
+        app.screen.take();
         while !app.quit && app.pending_external.is_none() {
             if app.last_poll.elapsed() >= Duration::from_millis(STATUS_POLL_MS) {
                 app.snap = LiveSnap::poll(&app.cwd);
@@ -3433,6 +3589,8 @@ pub fn run_hub(help_text: &str) -> Result<()> {
             app.render()?;
             if event::poll(Duration::from_millis(TICK_MS))? {
                 match event::read()? {
+                    // Windows also reports the release of a key: it is no second press.
+                    Event::Key(k) if k.kind == KeyEventKind::Release => {}
                     Event::Key(k) => app.handle_key(k),
                     Event::Resize(_, _) => {
                         // Immediate redraw at the new terminal dimensions (macOS, Linux SIGWINCH, Windows Console).
@@ -3603,6 +3761,65 @@ mod tests {
         assert_eq!(mine.len(), 2, "{mine:?}");
         assert!(mine.contains(&format!("{tag}-app")), "{mine:?}");
         assert!(mine.contains(&format!("{tag}-other")), "{mine:?}");
+    }
+
+    #[test]
+    fn projects_are_found_in_home_and_in_onedrive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        for d in ["OneDrive/Documents", "projects", "AppData"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let places = project_places(Some(home));
+        let depth = |p: PathBuf| {
+            places
+                .iter()
+                .filter(|(q, _)| *q == p)
+                .map(|(_, d)| *d)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(depth(home.to_path_buf()), [1], "a project right in the home folder");
+        assert_eq!(depth(home.join("OneDrive").join("Documents")), [2]);
+        let mine = places
+            .iter()
+            .filter(|(p, _)| p.starts_with(home) && p.to_string_lossy().to_ascii_lowercase().ends_with("projects"));
+        assert_eq!(mine.count(), 1, "one folder, whatever its case");
+        for skipped in ["AppData", "$RECYCLE.BIN", ".cache", "Program Files", "node_modules"] {
+            assert!(never_holds_repos(skipped), "{skipped}");
+        }
+        assert!(!never_holds_repos("company-data-hub"));
+        #[cfg(windows)]
+        assert!(local_drives().contains(&PathBuf::from("C:\\")));
+    }
+
+    #[test]
+    fn the_screen_is_only_written_where_it_changed() {
+        let mut screen = Screen::default();
+        let first = String::from_utf8(screen.update("\x1b[31mhead\r\nspin 1\r\nfoot\r\n", (40, 10)).unwrap()).unwrap();
+        assert!(first.contains("\x1b[2J") && first.contains("head") && first.contains("foot"));
+        let same = screen.update("\x1b[31mhead\r\nspin 1\r\nfoot\r\n", (40, 10)).unwrap();
+        assert!(same.is_empty(), "nothing changed, nothing is written");
+        let next = String::from_utf8(screen.update("\x1b[31mhead\r\nspin 2\r\nfoot\r\n", (40, 10)).unwrap()).unwrap();
+        // The line keeps the colour set on the line before it.
+        assert!(next.contains("\x1b[2;1H\x1b[0m\x1b[31mspin 2"), "{next:?}");
+        assert!(
+            !next.contains("head") && !next.contains("foot") && !next.contains("\x1b[2J"),
+            "{next:?}"
+        );
+        let shorter = String::from_utf8(screen.update("\x1b[31mhead\r\n", (40, 10)).unwrap()).unwrap();
+        assert!(
+            shorter.contains("\x1b[2;1H") && shorter.contains("\x1b[J"),
+            "{shorter:?}"
+        );
+        // Too wide for the window: it goes on in the next line, in its colour.
+        let wide = String::from_utf8(screen.update("\x1b[31mabcdef\r\n", (4, 10)).unwrap()).unwrap();
+        assert!(
+            wide.contains("abcd") && wide.contains("\x1b[2;1H\x1b[0m\x1b[31mef"),
+            "{wide:?}"
+        );
+        // Too high for the window: its end is shown.
+        let low = String::from_utf8(screen.update("a\r\nb\r\nc", (40, 2)).unwrap()).unwrap();
+        assert!(!low.contains('a') && low.contains('b') && low.contains('c'), "{low:?}");
     }
 
     #[test]

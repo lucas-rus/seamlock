@@ -41,7 +41,7 @@ fn stable_key(s: &str) -> String {
 
 /// Canonicalize a path while stripping Windows's `\\?\` verbatim prefix so
 /// external tools like Git for Windows (`git worktree add`) accept it cleanly.
-fn clean_canonical(path: &Path) -> PathBuf {
+pub(crate) fn clean_canonical(path: &Path) -> PathBuf {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     {

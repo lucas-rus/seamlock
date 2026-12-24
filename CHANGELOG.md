@@ -4,6 +4,12 @@ All notable changes to **Seamlock** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Windows:** the project list (`/repos`) missed projects outside a few folders with Mac-like names. It now also finds those right in your home folder, in the Desktop and Documents folders that OneDrive moved, and on the PC's other local drives, and shows their paths without `\\?\`.
+- **Windows:** the start screen (`seamlock`) no longer flickers. Only lines that changed are drawn, on every system.
+- **Windows:** a key pressed in the start screen counted twice.
+- Many projects in one folder no longer keep those in the other folders off the list.
+
 ## [0.4.52] - 2026-12-24
 
 ### Added

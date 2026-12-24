@@ -2,6 +2,14 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Seamlock Teams on Windows:** `seamlock teams` installs the plugin on Windows (x64, and ARM through emulation) once a Windows build is published. A plugin that is running can be updated.
+
+### Security
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659).
+
 ## [0.4.51] - 2026-12-23
 
 ### Changed

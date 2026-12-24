@@ -4714,7 +4714,8 @@ fn announce_built_unlocked(shared: &Shared, st: std::sync::MutexGuard<'_, State>
     let lines = built.lines(6);
     let note = format!(
         "[seamlock] Agent `{agent}` finished work in files you are editing. It adds:\n  {}\nUse these instead of \
-         writing your own versions; if your feature needs one changed, change it on top of theirs.",
+         writing your own versions. Seamlock merges their code into your worktree after you finish: do not wait for it \
+         or copy it. If your feature needs one changed, change it on top of theirs.",
         lines.join("\n  ")
     );
     let mut st = shared.lock().expect("state");

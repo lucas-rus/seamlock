@@ -6,6 +6,12 @@ All notable changes to **Seamlock** are documented in this file.
 
 ### Added
 - **Seamlock Teams on Windows:** `seamlock teams` installs the plugin on Windows (x64, and ARM through emulation) once a Windows build is published. A plugin that is running can be updated.
+- **`SEAMLOCK_SHELL` (Windows):** the path of an `sh.exe`, such as the one of Git for Windows, to run test and check commands with instead of `cmd`.
+
+### Fixed
+- An agent whose files differ only in line endings, or only in left-out caches, no longer gets an empty commit that other agents are then told to take over.
+- **Windows:** a check that runs into its time limit, or leaves a program in the background, ends everything it started; its output is kept.
+- When the test command itself cannot run (a program that is not installed), smart merge says so instead of blaming a branch.
 
 ### Security
 - `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659).

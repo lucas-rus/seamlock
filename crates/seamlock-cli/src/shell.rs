@@ -68,19 +68,105 @@ pub fn kill_process_group(pid: u32) {
     }
 }
 
+/// Everything a command starts, ended together when this is dropped.
+///
+/// `taskkill /T` follows parent processes, and the `sh` of Git for Windows
+/// starts programs whose parent is already gone. A job keeps them all.
+#[cfg(windows)]
+struct Job(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl Job {
+    fn holding(child: &std::process::Child) -> Option<Job> {
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(security: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        }
+        /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`; only the flags are used.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Limits {
+            times: [i64; 2],
+            flags: u32,
+            working_set: [usize; 2],
+            processes: u32,
+            affinity: usize,
+            classes: [u32; 2],
+            io: [u64; 6],
+            memory: [usize; 4],
+        }
+        const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        let limits = Limits {
+            flags: KILL_ON_JOB_CLOSE,
+            ..Default::default()
+        };
+        // SAFETY: a new job is owned here and closed once, by `OwnedHandle`;
+        // `limits` outlives the call and has the size passed; the handle of
+        // the child is open while `child` is borrowed.
+        unsafe {
+            let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if raw.is_null() {
+                return None;
+            }
+            let job = Job(OwnedHandle::from_raw_handle(raw));
+            let size = std::mem::size_of::<Limits>() as u32;
+            let ready = SetInformationJobObject(raw, EXTENDED_LIMIT_INFORMATION, (&raw const limits).cast(), size) != 0
+                && AssignProcessToJobObject(job.0.as_raw_handle(), child.as_raw_handle()) != 0;
+            ready.then_some(job)
+        }
+    }
+}
+
+/// `cmd` as one argument of a Windows command line, always in quotes: the `sh`
+/// of Git for Windows expands patterns such as `*` in an argument without them.
+#[cfg(any(windows, test))]
+fn quoted(cmd: &str) -> String {
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for ch in cmd.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        // Backslashes count double only in front of a quote.
+        let n = if ch == '"' { backslashes * 2 + 1 } else { backslashes };
+        out.push_str(&"\\".repeat(n));
+        out.push(ch);
+        backslashes = 0;
+    }
+    // Those at the end are in front of the closing quote.
+    out.extend(std::iter::repeat_n('\\', 2 * backslashes));
+    out.push('"');
+    out
+}
+
 /// Run a shell command in `dir` with a hard wall-clock `timeout`.
 ///
-/// Uses `sh -c <cmd>` on Unix and `cmd /C <cmd>` on Windows. The child runs in
+/// Uses `sh -c <cmd>` on Unix and `cmd /C <cmd>` on Windows, where
+/// `SEAMLOCK_SHELL` may name an `sh.exe` (such as the one of Git for Windows)
+/// so that one command works for people on every system. The child runs in
 /// its own process group so grandchildren (such as `pytest` or `python`) are
 /// killed together on timeout rather than left spinning as orphans.
 pub fn run_shell_timeout(cmd: &str, dir: &Path, timeout: Duration) -> std::io::Result<ShellOutput> {
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
-        let mut c = Command::new("cmd");
-        // Use raw_arg so Rust does not backslash-escape quotes inside the shell command string.
-        c.arg("/C").raw_arg(cmd);
-        c
+        if let Some(sh) = std::env::var_os("SEAMLOCK_SHELL").filter(|s| !s.is_empty()) {
+            let mut c = Command::new(sh);
+            c.arg("-c").raw_arg(quoted(cmd));
+            c
+        } else {
+            let mut c = Command::new("cmd");
+            // Use raw_arg so Rust does not backslash-escape quotes inside the shell command string.
+            c.arg("/C").raw_arg(cmd);
+            c
+        }
     };
     #[cfg(not(windows))]
     let mut command = {
@@ -109,6 +195,8 @@ pub fn run_shell_timeout(cmd: &str, dir: &Path, timeout: Duration) -> std::io::R
 
     let mut child = command.spawn()?;
     let pid = child.id();
+    #[cfg(windows)]
+    let job = Job::holding(&child);
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -152,6 +240,8 @@ pub fn run_shell_timeout(cmd: &str, dir: &Path, timeout: Duration) -> std::io::R
     if !timed_out {
         kill_process_group(pid);
     }
+    #[cfg(windows)]
+    drop(job);
     // A process that left the group (setsid, a daemon) may still hold the pipes: read what came, then stop waiting.
     let drain = Duration::from_secs(5);
     let out_bytes = out_rx.recv_timeout(drain).unwrap_or_default();
@@ -175,6 +265,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_is_one_quoted_windows_argument() {
+        assert_eq!(quoted("ls *.py"), r#""ls *.py""#);
+        assert_eq!(quoted(r#"python -c "import m""#), r#""python -c \"import m\"""#);
+        assert_eq!(quoted(r#"a\b \"c\"#), r#""a\b \\\"c\\""#);
+    }
+
+    #[test]
     fn shell_timeout_success_and_failure() {
         let dir = std::env::temp_dir();
         let ok = run_shell_timeout("echo hello && echo err >&2", &dir, Duration::from_secs(5)).unwrap();
@@ -187,6 +284,20 @@ mod tests {
         assert!(!fail.ok);
         assert!(!fail.timed_out);
         assert!(fail.output.contains("bad"));
+    }
+
+    /// What a command leaves running ends with it, and its output is kept.
+    #[test]
+    fn a_program_left_in_the_background_does_not_hold_the_output() {
+        let cmd = if cfg!(windows) {
+            "start /b ping -n 30 127.0.0.1 & echo done"
+        } else {
+            "sleep 30 & echo done"
+        };
+        let start = Instant::now();
+        let res = run_shell_timeout(cmd, &std::env::temp_dir(), Duration::from_secs(20)).unwrap();
+        assert!(res.ok && res.output.contains("done"), "{res:?}");
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
     }
 
     #[test]

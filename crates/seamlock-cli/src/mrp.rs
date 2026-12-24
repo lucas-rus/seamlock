@@ -385,6 +385,24 @@ fn run_shell(cmd: &str, dir: &Path) -> (bool, String) {
     }
 }
 
+/// Starts the test output when no branch can be blamed for the failure.
+pub const FAILS_WITHOUT_BRANCHES: &str = "[seamlock] The test command fails the same way without any of the branches, so none \
+     of them is to blame. Check that the command runs on this computer.";
+
+/// Whether `test_cmd` fails on `base` with the very message it gave after the
+/// merge (`tail`), as a program that is not installed does. A real failure
+/// says more than a few lines, so it does not cost another run of the tests.
+pub fn fails_without_branches(repo: &Repo, base: &str, test_cmd: &str, tail: &str) -> bool {
+    if tail.trim().is_empty() || tail.lines().count() > 3 {
+        return false;
+    }
+    let Ok(scratch) = crate::scratch::Scratch::add(repo, base, "base-tests") else {
+        return false;
+    };
+    let (ok, base_tail) = run_shell(test_cmd, scratch.path());
+    !ok && base_tail.trim() == tail.trim()
+}
+
 /// Binary bisection over prefix commits `prefix_commits = [(branch_name, integrated_sha), ...]`
 /// to find the first branch whose integration broke `test_cmd`.
 pub fn bisect_prefix_failure(repo: &Repo, prefix_commits: &[(String, String)], test_cmd: &str) -> Option<String> {
@@ -481,8 +499,11 @@ pub fn smart_merge(cfg: &SmartMergeConfig) -> Result<SmartMergeReport> {
 
     let (tests_passed, tests_output_tail, bisected_culprit) = match &cfg.test_cmd {
         Some(cmd) => {
-            let (ok, tail) = run_shell(cmd, &wt);
-            let culprit = if !ok && conflicts.is_empty() && prefix_commits.len() > 1 {
+            let (ok, mut tail) = run_shell(cmd, &wt);
+            let culprit = if !ok && fails_without_branches(&repo, &base_commit, cmd, &tail) {
+                tail = format!("{FAILS_WITHOUT_BRANCHES}\n{tail}");
+                None
+            } else if !ok && conflicts.is_empty() && prefix_commits.len() > 1 {
                 bisect_prefix_failure(&repo, &prefix_commits, cmd)
             } else if !ok && prefix_commits.len() == 1 {
                 Some(prefix_commits[0].0.clone())
@@ -589,6 +610,11 @@ pub fn render_smart_merge(r: &SmartMergeReport) -> String {
         let _ = writeln!(s, "  Test suite: {}", if ok { "PASS" } else { "FAIL" });
         if let Some(c) = &r.bisected_culprit {
             let _ = writeln!(s, "  Bisected culprit branch: `{c}`");
+        }
+        if r.tests_output_tail.starts_with(FAILS_WITHOUT_BRANCHES) {
+            for line in r.tests_output_tail.lines() {
+                let _ = writeln!(s, "    {line}");
+            }
         }
     }
     if let Some(mc) = &r.merged_commit {

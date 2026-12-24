@@ -2402,7 +2402,13 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
             .collect();
     }
     integration.tests_output_tail = tail;
-    if !ok && integration.conflicts.is_empty() && prefix_commits.len() > 1 {
+    if !ok && crate::mrp::fails_without_branches(&repo, &base, &cfg.test_cmd, &integration.tests_output_tail) {
+        integration.tests_output_tail = format!(
+            "{}\n{}",
+            crate::mrp::FAILS_WITHOUT_BRANCHES,
+            integration.tests_output_tail
+        );
+    } else if !ok && integration.conflicts.is_empty() && prefix_commits.len() > 1 {
         integration.bisected_culprit = crate::mrp::bisect_prefix_failure(&repo, &prefix_commits, &cfg.test_cmd);
     }
     let integrated_commit = Repo::open(&iwt).and_then(|r| r.rev_parse("HEAD")).ok();

@@ -108,6 +108,8 @@ pub struct AgentInfo {
     pub pending_conflicts: Vec<String>,
     /// Peer whose merge is in progress: `(peer_name, peer_head, agent_pre_merge_head)`.
     pub pending_peer: Option<(String, String, String)>,
+    /// Turns spent on resolving conflicts with finished teammates' work.
+    pub conflict_turns: u32,
     /// Position in the task list; the lower rank owns contested regions.
     pub rank: usize,
     /// Latest snapshot commit of the worktree (region coherence).
@@ -1364,6 +1366,7 @@ impl State {
                 stats: AgentStats::default(),
                 pending_conflicts: Vec::new(),
                 pending_peer: None,
+                conflict_turns: 0,
                 rank,
                 snapshot: None,
                 region_notes: Vec::new(),
@@ -1434,6 +1437,24 @@ impl State {
     /// Otherwise the lower rank owns the places and the other waits for it.
     pub(crate) fn first_ready_goes_first(&self) -> bool {
         self.lean && !self.finish_without_waiting
+    }
+
+    /// Whether `agent`, ready to finish, lets `peer`, which changed the same
+    /// places, finish before it: `peer` is finishing right now, or it is
+    /// resolving a conflict and has spent more turns on them (as many, if
+    /// somebody waits for its work). Without this, the agent that changes what
+    /// everybody else changes is overtaken again and again, one turn each time.
+    pub(crate) fn lets_go_first(&self, agent: &str, peer: &str) -> bool {
+        if self.passing.contains(peer) {
+            return true;
+        }
+        let (Some(me), Some(p)) = (self.agents.get(agent), self.agents.get(peer)) else {
+            return false;
+        };
+        let wanted = self.waiting.iter().any(|(w, on)| w != agent && on.contains(peer));
+        p.pending_peer.is_some()
+            && !self.waiting.contains_key(peer)
+            && (p.conflict_turns > me.conflict_turns || wanted && p.conflict_turns == me.conflict_turns)
     }
 
     /// Whether `from` is (transitively) waiting for `to` in the finish gate.
@@ -5439,6 +5460,13 @@ fn stop_gate(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                     ));
                     st.log("merge", json!({ "agent": agent, "producer": p, "clean": true }));
                 }
+                // Merged below with everything else that collides.
+                Ok(m) if st.regions && st.first_ready_goes_first() => {
+                    st.log(
+                        "merge",
+                        json!({ "agent": agent, "producer": p, "clean": false, "files": m.conflicted_files, "deferred": true }),
+                    );
+                }
                 Ok(m) => {
                     if let Some(a) = st.agents.get_mut(agent) {
                         a.merged_producers.insert(p.clone());
@@ -5575,20 +5603,39 @@ fn stop_gate(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
             );
             return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
         }
-        reason.push_str(
-            "Another agent changed a contract your code depends on, and your code does not conform to it yet.\n",
-        );
+        let mut changed = String::new();
         for (s, problems) in &remaining {
             let now = st
                 .dir
                 .published_contract(s)
                 .map(|c| c.map(|c| c.display.clone()).unwrap_or_else(|| "(removed)".into()))
                 .unwrap_or_default();
-            reason.push_str(&format!("  {s} is now: {now}\n"));
+            changed.push_str(&format!("  {s} is now: {now}\n"));
             for p in problems {
-                reason.push_str(&format!("    {p}\n"));
+                changed.push_str(&format!("    {p}\n"));
             }
         }
+        // Finished work that collides with this agent's comes in the same turn:
+        // told only of the contracts, an agent rewrote its teammates' functions
+        // by hand, and got the merge two turns later (2026-12-24).
+        if st.regions && st.first_ready_goes_first() {
+            let (guard, outcome) = crate::regions::gate_unlocked(shared, st, agent, false);
+            st = guard;
+            if let crate::regions::Gate::Block(text) = outcome {
+                if let Some(a) = st.agents.get_mut(agent) {
+                    a.stats.gate_blocks += 1;
+                }
+                let _ = st.take_outbox(agent);
+                let reason = format!(
+                    "{text}\nIn the same turn, update your code to the contracts that finished work changed:\n{changed}"
+                );
+                return (json!({ "decision": "block", "reason": reason }).to_string(), 0);
+            }
+        }
+        reason.push_str(
+            "Another agent changed a contract your code depends on, and your code does not conform to it yet.\n",
+        );
+        reason.push_str(&changed);
         reason.push_str("Update these call sites (and any tests that use them), run the test suite, then finish.");
         // Lean progress rule (as for the acceptance check): held again with
         // exactly the same problems after a turn, the agent cannot fix them

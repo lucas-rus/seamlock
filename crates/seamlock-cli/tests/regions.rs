@@ -1539,6 +1539,71 @@ fn colliding_with_several_finished_teammates_takes_one_turn() {
     assert!(repo.is_ancestor("b/x", "b/last") && repo.is_ancestor("b/y", "b/last"));
 }
 
+/// An agent that is resolving a conflict is not overtaken again by one that has
+/// resolved none: that one waits the short while and then combines both.
+#[test]
+fn an_agent_resolving_a_conflict_is_not_overtaken_again() {
+    let (_tmp, _repo, shared, wts) = lean_agents(&["late", "slow", "f"], Duration::from_secs(20));
+    edit(&shared, "slow", &wts[1], &BASE.replace("return 1", "return 10"));
+    edit(&shared, "f", &wts[2], &BASE.replace("return 1", "return 11"));
+    assert_eq!(stop(&shared, "f"), None);
+    assert!(stop(&shared, "slow").expect("f's version").contains("`f`"));
+    // `slow` is at it when `late`, of whatever rank, is ready on the same line.
+    edit(&shared, "late", &wts[0], &BASE.replace("return 1", "return 12"));
+    let s2 = shared.clone();
+    let late = std::thread::spawn(move || stop(&s2, "late"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!late.is_finished(), "waits for the short while");
+    edit(&shared, "slow", &wts[1], &BASE.replace("return 1", "return 11 + 10"));
+    assert_eq!(stop(&shared, "slow"), None, "one conflict turn only");
+    let reason = late.join().unwrap().expect("both versions, in one turn");
+    assert!(reason.contains("`slow`"), "{reason}");
+    edit(
+        &shared,
+        "late",
+        &wts[0],
+        &BASE.replace("return 1", "return 11 + 10 + 12"),
+    );
+    assert_eq!(stop(&shared, "late"), None);
+}
+
+/// A teammate's finished work changes a function this agent calls and collides
+/// with its code: one turn, with the merge to resolve and the calls to update.
+#[test]
+fn a_changed_contract_that_collides_comes_with_the_merge() {
+    let (_tmp, _repo, shared, wts) = lean_agents(&["producer", "other", "user"], Duration::from_secs(5));
+    let read = json!({
+        "session_id": "s-user",
+        "tool_name": "Read",
+        "tool_input": { "file_path": wts[2].join("m.py").to_string_lossy() },
+    });
+    live::handle(&shared, "user", "PostToolUse", &read);
+    // `user` calls a() in a file of its own, and changes b() as `other` does.
+    fs::write(
+        wts[2].join("u.py"),
+        "from m import a\n\n\ndef mine():\n    return a()\n",
+    )
+    .unwrap();
+    edit(&shared, "user", &wts[2], &BASE.replace("return 2", "return 200"));
+    let theirs = BASE.replace("def a():\n    return 1", "def a(x):\n    return x");
+    edit(&shared, "producer", &wts[0], &theirs);
+    edit(&shared, "other", &wts[1], &BASE.replace("return 2", "return 20"));
+    assert_eq!(stop(&shared, "producer"), None);
+    assert_eq!(stop(&shared, "other"), None);
+    let reason = stop(&shared, "user").expect("one turn for all of it");
+    assert!(reason.contains("`other` finished"), "{reason}");
+    assert!(reason.contains("m.a is now: def a(x)"), "{reason}");
+    assert!(!reason.contains("by hand"), "{reason}");
+    assert!(fs::read_to_string(wts[2].join("m.py")).unwrap().contains("<<<<<<<"));
+    fs::write(
+        wts[2].join("u.py"),
+        "from m import a\n\n\ndef mine():\n    return a(1)\n",
+    )
+    .unwrap();
+    edit(&shared, "user", &wts[2], &theirs.replace("return 2", "return 20 + 200"));
+    assert_eq!(stop(&shared, "user"), None);
+}
+
 /// Two colliding agents that finish at the same moment never both pass
 /// without one having the other's work.
 #[test]

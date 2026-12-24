@@ -917,6 +917,7 @@ fn merge_with_markers_unlocked<'a>(
             if let Some(a) = st.agents.get_mut(agent) {
                 a.pending_conflicts = out.conflicted_files.clone();
                 a.pending_peer = Some((peer.to_owned(), head.to_owned(), pre_merge_head));
+                a.conflict_turns += 1;
                 for p in peer.split("`, `") {
                     a.merged_producers.insert(p.to_owned());
                     a.stats.merges.push(p.to_owned());
@@ -1145,7 +1146,9 @@ pub fn gate_unlocked<'a>(
         .agents
         .values()
         .filter(|p| {
-            p.name != agent && p.status == Status::Running && (p.rank < my_rank || st.passing.contains(&p.name))
+            p.name != agent
+                && p.status == Status::Running
+                && (p.rank < my_rank || st.first_ready_goes_first() && st.lets_go_first(agent, &p.name))
         })
         .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
         .collect();
@@ -1198,7 +1201,7 @@ pub fn gate_unlocked<'a>(
             // Verified union (pure insertions / additive imports): integration combines them.
             continue;
         } else if !pair.conflicts.is_empty() && st.first_ready_goes_first() {
-            if st.passing.contains(&peer) {
+            if st.lets_go_first(agent, &peer) {
                 text.push_str(&render(&peer, false, &pair.conflicts));
                 owners.push(peer);
             } else {

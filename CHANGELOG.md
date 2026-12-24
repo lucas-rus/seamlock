@@ -9,6 +9,7 @@ All notable changes to **Seamlock** are documented in this file.
 - **`SEAMLOCK_SHELL` (Windows):** the path of an `sh.exe`, such as the one of Git for Windows, to run test and check commands with instead of `cmd`.
 
 ### Fixed
+- A Python test that checks a wrong call is refused (`pytest.raises(TypeError)`, `assertRaises(TypeError)`, or `try`/`except TypeError` in a test file) is no longer reported as a broken call.
 - An agent whose files differ only in line endings, or only in left-out caches, no longer gets an empty commit that other agents are then told to take over.
 - **Windows:** a check that runs into its time limit, or leaves a program in the background, ends everything it started; its output is kept.
 - When the test command itself cannot run (a program that is not installed), smart merge says so instead of blaming a branch.

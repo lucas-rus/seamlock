@@ -610,6 +610,11 @@ pub struct State {
     /// Pairs (yielder, owner) with a region yielded at some point: the owner's
     /// finished work is handed over to the yielder.
     pub(crate) region_yields: BTreeSet<(String, String)>,
+    /// Agents past the shared-lines step of the finish gate, whose finish is
+    /// being made final (checks, commit). Whoever collides with one waits.
+    pub(crate) passing: BTreeSet<String>,
+    /// Changes whenever an agent starts passing or has finished.
+    pub(crate) passing_gen: u64,
     /// Counter for `AgentInfo::finish_seq`.
     pub(crate) finishes: u64,
     /// Waits-for graph of the finish gate, across the contract and region
@@ -848,6 +853,8 @@ impl State {
             region_alerted: BTreeSet::new(),
             region_unioned: BTreeSet::new(),
             region_yields: BTreeSet::new(),
+            passing: BTreeSet::new(),
+            passing_gen: 0,
             finishes: 0,
             waiting: BTreeMap::new(),
             file_owners: BTreeMap::new(),
@@ -1419,6 +1426,14 @@ impl State {
     pub(crate) fn may_wait(&self, agent: &str, target: &str) -> bool {
         let rank = |a: &str| self.agents.get(a).map(|x| x.rank).unwrap_or(usize::MAX);
         !(rank(target) > rank(agent) && self.waits_for(target, agent))
+    }
+
+    /// Of two agents that changed the same places, the first one ready goes
+    /// first and the other combines both changes once, when it finishes (lean):
+    /// nobody waits for a slow teammate, and nobody is asked to take lines out.
+    /// Otherwise the lower rank owns the places and the other waits for it.
+    pub(crate) fn first_ready_goes_first(&self) -> bool {
+        self.lean && !self.finish_without_waiting
     }
 
     /// Whether `from` is (transitively) waiting for `to` in the finish gate.
@@ -3870,7 +3885,7 @@ pub(crate) fn render_notices(notices: &[Notice], gated: bool) -> String {
         if seen.insert(r.clone()) {
             out.push_str(&r);
         }
-        any_breaking |= matches!(n.kind, NoticeKind::ContractChanged { breaking: true, .. });
+        any_breaking |= matches!(n.kind, NoticeKind::ContractChanged { breaking: true, .. }) && !n.sites.is_empty();
     }
     for (by, syms) in heads {
         // Fold columns into their table: `db.dishes (+7 columns)`.
@@ -4637,6 +4652,7 @@ fn finish_unlocked(shared: &Shared, st: std::sync::MutexGuard<'_, State>, agent:
 
     let mut st = shared.lock().expect("state");
     st.finishes += 1;
+    st.passing_gen += 1;
     let seq = st.finishes;
     if let Some(a) = st.agents.get_mut(agent) {
         a.finish_seq = Some(seq);
@@ -4746,6 +4762,16 @@ impl State {
 }
 
 fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
+    let out = stop_gate(shared, agent, input);
+    // Finished or sent back: whoever waited for this finish looks again.
+    let mut st = shared.lock().expect("state");
+    if st.passing.remove(agent) {
+        st.notify_gate_waiters();
+    }
+    out
+}
+
+fn stop_gate(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
     {
         let mut st = shared.lock().expect("state");
         if !st.agents.contains_key(agent) {
@@ -4911,10 +4937,18 @@ fn stop(shared: &Shared, agent: &str, input: &Value) -> (String, i32) {
                 }
             }
             if st.regions {
+                let passing_gen = st.passing_gen;
                 let (guard, gate_outcome) = crate::regions::gate_unlocked(shared, st, agent, Instant::now() < deadline);
                 st = guard;
                 match gate_outcome {
-                    crate::regions::Gate::Clear => {}
+                    // A teammate started or completed its finish meanwhile, and
+                    // was not compared with as such: look again, so that of two
+                    // colliding agents one always sees the other's work.
+                    crate::regions::Gate::Clear if st.passing_gen != passing_gen => continue,
+                    crate::regions::Gate::Clear => {
+                        st.passing.insert(agent.to_owned());
+                        st.passing_gen += 1;
+                    }
                     // Finish without waiting: the owner is still working; this agent
                     // finishes now and the owner's version reaches it when the
                     // owner finishes (`needs_resume` → `resume_due`).
@@ -5788,7 +5822,10 @@ fn finish_pending_merge_unlocked<'a>(
             )),
         );
     }
-    let commit_msg = format!("seamlock: merge {peer} into {agent} (conflicts resolved)");
+    let commit_msg = format!(
+        "seamlock: merge {} into {agent} (conflicts resolved)",
+        peer.replace('`', "")
+    );
     let mut commit_err: Option<String> = None;
     match wt.commit_if_dirty(&repo, &commit_msg) {
         Ok(cur_head) => {
@@ -5813,7 +5850,10 @@ fn finish_pending_merge_unlocked<'a>(
         let new_base = st.advance_base(&base, &head);
         if let Some(a) = st.agents.get_mut(agent) {
             a.base = new_base;
-            a.merged_revs.insert(peer.clone(), head);
+            // The combined work of several: the gate records each on its next pass.
+            if !peer.contains('`') {
+                a.merged_revs.insert(peer.clone(), head);
+            }
             a.pending_conflicts.clear();
             a.pending_peer = None;
         }
@@ -6575,6 +6615,30 @@ mod compact_notice_tests {
             },
             sites: Vec::new(),
         }
+    }
+
+    /// An agent whose code does not call the changed function was told to update
+    /// its call sites: it switched an existing caller to a function its tree did
+    /// not have yet and spent four turns on the failing test (2026-12-24).
+    #[test]
+    fn an_agent_that_does_not_call_a_changed_function_has_nothing_to_do() {
+        let notice = Notice {
+            to: AgentId::new("ana"),
+            symbol: SymbolId::new("store.close"),
+            kind: NoticeKind::ContractChanged {
+                by: AgentId::new("bob"),
+                version: 1,
+                before: None,
+                after: None,
+                rationale: None,
+                breaking: true,
+                reasons: Vec::new(),
+            },
+            sites: Vec::new(),
+        };
+        let text = render_notices(&[notice], true);
+        assert!(text.contains("nothing to change"), "{text}");
+        assert!(!text.contains("gated") && !text.contains("action:"), "{text}");
     }
 
     /// A teammate rewriting a table sent one four-line heads-up per column; it

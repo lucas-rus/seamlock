@@ -171,7 +171,13 @@ impl Notice {
                     out.push_str(&format!("  reason: {by}'s task is \"{r}\"\n"));
                 }
                 self.push_sites(&mut out);
-                if *breaking && gated {
+                if *breaking && gated && self.sites.is_empty() {
+                    // Its adapted calls would only fail until the change arrives.
+                    out.push_str(&format!(
+                        "  status: nothing to change: your code does not call it, and {by} updates the existing \
+                         callers. Only a new call that your task needs has to use v{version}.\n"
+                    ));
+                } else if *breaking && gated {
                     out.push_str(&format!(
                         "  status: completion of your task is gated until your uses conform to v{version} \
                          or the change is negotiated with {by}.\n"

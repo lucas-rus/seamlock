@@ -1456,7 +1456,7 @@ struct TermGuard;
 impl TermGuard {
     fn enter() -> Result<Self> {
         terminal::enable_raw_mode()?;
-        // Lines are placed one by one: a long one is cut, not wrapped into the next.
+        // `Screen` places and wraps the lines itself.
         execute!(io::stdout(), EnterAlternateScreen, Hide, DisableLineWrap)?;
         Ok(Self)
     }
@@ -1482,32 +1482,39 @@ impl Screen {
     /// The output that turns what is shown into `frame` (lines end in `\r\n`);
     /// empty when nothing changed.
     fn update(&mut self, frame: &str, size: (u16, u16)) -> Result<Vec<u8>> {
-        // Each line starts with the colours still set at the end of the one before.
+        // Each line starts with the colours still set at the end of the one
+        // before; one too long for the window goes on in the next.
+        let width = size.0.max(1) as usize;
         let mut colours = String::new();
         let mut lines: Vec<String> = Vec::new();
-        for line in frame.split("\r\n") {
-            lines.push(format!("{colours}{line}"));
-            let mut rest = line;
-            while let Some(start) = rest.find("\x1b[") {
-                rest = &rest[start..];
-                let Some(end) = rest[2..].find(|c: char| c.is_ascii_alphabetic()).map(|i| i + 3) else {
-                    break;
-                };
-                match &rest[..end] {
-                    "\x1b[0m" | "\x1b[m" => colours.clear(),
-                    sgr if sgr.ends_with('m') => colours.push_str(sgr),
-                    _ => {}
+        for text in frame.split("\r\n") {
+            let (mut line, mut used) = (colours.clone(), 0);
+            let mut rest = text;
+            while let Some(c) = rest.chars().next() {
+                let code = rest
+                    .strip_prefix("\x1b[")
+                    .and_then(|r| r.find(|c: char| c.is_ascii_alphabetic()));
+                if let Some(end) = code.map(|i| i + 3) {
+                    match &rest[..end] {
+                        "\x1b[0m" | "\x1b[m" => colours.clear(),
+                        sgr if sgr.ends_with('m') => colours.push_str(sgr),
+                        _ => {}
+                    }
+                    line.push_str(&rest[..end]);
+                    rest = &rest[end..];
+                    continue;
                 }
-                rest = &rest[end..];
+                if used == width {
+                    lines.push(std::mem::replace(&mut line, colours.clone()));
+                    used = 0;
+                }
+                line.push(c);
+                used += 1;
+                rest = &rest[c.len_utf8()..];
             }
+            lines.push(line);
         }
         // A frame higher than the window shows its end, where the prompt is.
-        if lines
-            .last()
-            .is_some_and(|l| !l.contains(|c: char| !c.is_control()) || l.is_empty())
-        {
-            lines.pop();
-        }
         let hidden = lines.len().saturating_sub(size.1.max(1) as usize);
         lines.drain(..hidden);
 
@@ -3804,8 +3811,14 @@ mod tests {
             shorter.contains("\x1b[2;1H") && shorter.contains("\x1b[J"),
             "{shorter:?}"
         );
+        // Too wide for the window: it goes on in the next line, in its colour.
+        let wide = String::from_utf8(screen.update("\x1b[31mabcdef\r\n", (4, 10)).unwrap()).unwrap();
+        assert!(
+            wide.contains("abcd") && wide.contains("\x1b[2;1H\x1b[0m\x1b[31mef"),
+            "{wide:?}"
+        );
         // Too high for the window: its end is shown.
-        let low = String::from_utf8(screen.update("a\r\nb\r\nc\r\n", (40, 2)).unwrap()).unwrap();
+        let low = String::from_utf8(screen.update("a\r\nb\r\nc", (40, 2)).unwrap()).unwrap();
         assert!(!low.contains('a') && low.contains('b') && low.contains('c'), "{low:?}");
     }
 

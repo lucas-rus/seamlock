@@ -250,6 +250,8 @@ Across all 3 models tested in `v0.4.41`, Seamlock cuts total tokens by **27–37
 
 ## MCP Integration
 
+[![Seamlock MCP server on Glama](https://glama.ai/mcp/servers/lucas-rus/seamlock/badges/score.svg)](https://glama.ai/mcp/servers/lucas-rus/seamlock)
+
 Seamlock runs locally next to your repository as a **16-tool [MCP](https://modelcontextprotocol.io) server** with live **UP/DOWN** status surfaced in `initialize` instructions, `seamlock_status`, and the `seamlock://status` MCP resource.
 
 ### Connect Your Client in One Command

@@ -106,7 +106,10 @@ pub enum AgentCli {
     Opencode,
 }
 
-const OPENCODE_PLUGIN: &str = include_str!("opencode_plugin.js");
+const OPENCODE_PLUGIN: &str = concat!(include_str!("opencode_plugin.js"), include_str!("own_paths.js"));
+
+/// `seamlockOwnPaths(project, worktree)`, for any OpenCode plugin of Seamlock's.
+pub const OWN_PATHS_JS: &str = include_str!("own_paths.js");
 /// A turn producing no output for this long is considered hung.
 /// Time allowed for a ticket's acceptance check (seconds).
 pub const CHECK_TIMEOUT_SECS: u64 = 300;
@@ -345,9 +348,13 @@ never inspect sibling worktrees (../), keep existing behaviour working, and run 
 
 const ENFORCE_NOTE: &str = "Seamlock coordinates parallel worktrees here. Messages prefixed with [seamlock] report \
 real teammate changes — follow them. Never sleep, poll, or run git merge/rebase/cherry-pick yourself: Seamlock's finish \
-gate waits and merges teammates' finished work automatically. On a [seamlock] region conflict, restore the overlapping \
-lines and move your code >=1 unchanged line away, or finish so Seamlock hands off their version. Batch independent file \
-reads and edits into parallel tool calls.";
+gate waits and merges teammates' finished work automatically. Batch independent file reads and edits into parallel \
+tool calls.";
+
+/// Only where the lower rank owns contested lines (not lean, see
+/// `State::first_ready_goes_first`): agents are then told of a conflict while they work.
+const REGION_NOTE: &str = " On a [seamlock] region conflict, restore the overlapping lines and move your code >=1 \
+unchanged line away, or finish so Seamlock hands off their version.";
 
 /// Tools that let an agent wait or loop outside the finish gate (they turned
 /// a gate block into 20-minute self-scheduled polling loops).
@@ -451,6 +458,9 @@ fn spawn_agent(
     if cfg.mode == Mode::Enforce {
         note.push(' ');
         note.push_str(ENFORCE_NOTE);
+        if !cfg.lean {
+            note.push_str(REGION_NOTE);
+        }
     }
     let budget = format!("{:.2}", cfg.budget_usd);
     let settings_s = settings.to_string_lossy().into_owned();
@@ -751,6 +761,7 @@ fn spawn_opencode(
             "addr": agent.addr,
             "agent": name,
             "worktree": agent.worktree,
+            "project": std::path::absolute(&cfg.repo).ok(),
             "trim": cfg.trim_outputs.then(|| json!({
                 "output": TRIM_OUTPUT_CHARS,
                 "dir": cfg_dir.join("trimmed"),
@@ -764,6 +775,9 @@ fn spawn_opencode(
             if cfg.mode == Mode::Enforce {
                 note.push(' ');
                 note.push_str(ENFORCE_NOTE);
+                if !cfg.lean {
+                    note.push_str(REGION_NOTE);
+                }
             }
             format!("{note}\n\n{prompt}")
         }
@@ -2808,5 +2822,76 @@ mod provider_stop_tests {
         assert_eq!(text2, "done");
         assert!(saw_progress2);
         assert!(!opencode_startup_transient(ok_turn, saw_progress2, None));
+    }
+}
+
+#[cfg(test)]
+mod opencode_path_tests {
+    /// An AI that takes the project folder for its workspace is led back into
+    /// its own worktree; what is not its business stays as it is.
+    #[test]
+    fn paths_into_the_project_folder_are_led_back_into_the_worktree() {
+        let node = std::process::Command::new("node").arg("--version").output();
+        if !node.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("p");
+        let own = p.join(".seamlock").join("runs").join("r").join("wt").join("a");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(p.join("node_modules")).unwrap();
+        for d in [&p, &own] {
+            std::fs::write(d.join("a.py"), "").unwrap();
+        }
+        let plugin = tmp.path().join("cfg").join("plugin").join("seamlock.mjs");
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, super::OPENCODE_PLUGIN).unwrap();
+        let settings = serde_json::json!({ "enabled": true, "exe": "no-such-program", "worktree": own, "project": p });
+        std::fs::write(tmp.path().join("cfg").join("seamlock.json"), settings.to_string()).unwrap();
+        let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+        let (ps, os) = (p.to_string_lossy().into_owned(), own.to_string_lossy().into_owned());
+        let cases = [
+            ("edit", "path", at(&p, "a.py"), at(&own, "a.py")),
+            ("write", "path", at(&p, "new.py"), at(&own, "new.py")),
+            ("shell", "workdir", ps.clone(), os.clone()),
+            (
+                "shell",
+                "command",
+                format!("cd {ps} && ls {ps}-old"),
+                format!("cd {os} && ls {ps}-old"),
+            ),
+            ("read", "path", at(&p, "node_modules"), at(&p, "node_modules")),
+            (
+                "shell",
+                "command",
+                format!("ls {}", at(&p, ".git")),
+                format!("ls {}", at(&p, ".git")),
+            ),
+            ("edit", "path", at(&own, "a.py"), at(&own, "a.py")),
+        ];
+        let calls: Vec<_> = cases.iter().map(|(t, k, v, _)| [t, k, v.as_str()]).collect();
+        let harness = tmp.path().join("cfg").join("plugin").join("harness.mjs");
+        let js = r#"import plugin from "./seamlock.mjs";
+const hooks = {};
+plugin.setup({ tool: { hook: (name, f) => (hooks[name] = f) } });
+const seen = [];
+for (const [tool, name, text] of JSON.parse(process.argv[2])) {
+  const call = { tool, input: { [name]: text } };
+  await hooks["execute.before"](call);
+  seen.push(call.input[name]);
+}
+console.log(JSON.stringify(seen));
+"#;
+        std::fs::write(&harness, js).unwrap();
+        let run = std::process::Command::new("node")
+            .arg(&harness)
+            .arg(serde_json::json!(calls).to_string())
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let got: Vec<String> = serde_json::from_slice(&run.stdout).unwrap();
+        for ((tool, key, value, want), got) in cases.iter().zip(&got) {
+            assert_eq!(got, want, "{tool} {key} {value}");
+        }
     }
 }

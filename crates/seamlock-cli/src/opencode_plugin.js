@@ -11,7 +11,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, sep } from "node:path"; // `sep`: own_paths.js
 
 let settings = null;
 try {
@@ -239,7 +239,13 @@ export default {
   setup(ctx) {
     if (!settings?.enabled && !settings?.trim) return;
     if (settings?.enabled) {
+      const toWorktree = seamlockOwnPaths(settings.project, settings.worktree);
       ctx.tool.hook("execute.before", async (event) => {
+        try {
+          toWorktree(event, WRITE_TOOLS.has(event.tool));
+        } catch {
+          // Never break the agent's tool call because of Seamlock.
+        }
         if (!WRITE_TOOLS.has(event.tool)) return;
         let notice = null;
         try {

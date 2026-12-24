@@ -100,6 +100,8 @@ pub fn index_file(path: &str, source: &str) -> Result<FileIndex, LangError> {
         imports: Vec::new(),
         refs: Vec::new(),
         caller_contexts: BTreeMap::new(),
+        is_test: crate::is_test_path(path),
+        expects_type_error: false,
     };
     let module_id = SymbolId::new(module.clone());
     x.visit_block(
@@ -181,6 +183,9 @@ struct Extractor<'a> {
     imports: Vec<ImportBinding>,
     refs: Vec<RawRef>,
     caller_contexts: BTreeMap<SymbolId, seamlock_core::CallerContext>,
+    is_test: bool,
+    /// Inside code that a test expects to raise `TypeError`.
+    expects_type_error: bool,
 }
 
 impl<'a> Extractor<'a> {
@@ -823,13 +828,35 @@ impl<'a> Extractor<'a> {
                             line: n.start_position().row as u32 + 1,
                             text: truncate(&collapse_ws(self.text(n)), 100),
                             is_call: true,
-                            args: n.child_by_field_name("arguments").map(|a| self.call_args(a)),
+                            args: n.child_by_field_name("arguments").map(|a| {
+                                if self.expects_type_error {
+                                    // Wrong arguments are the point of this call: nothing to hold against it.
+                                    CallArgs {
+                                        star: true,
+                                        double_star: true,
+                                        ..CallArgs::default()
+                                    }
+                                } else {
+                                    self.call_args(a)
+                                }
+                            }),
                         });
                         if let Some(args) = n.child_by_field_name("arguments") {
                             self.collect_refs(args, from);
                         }
                     }
                     None => self.recurse(n, from),
+                }
+            }
+            "with_statement" | "try_statement" if self.body_expects_type_error(n) => {
+                let body = n.child_by_field_name("body");
+                let mut c = n.walk();
+                let children: Vec<Node> = n.named_children(&mut c).collect();
+                for ch in children {
+                    let outer = self.expects_type_error;
+                    self.expects_type_error = outer || Some(ch) == body;
+                    self.collect_refs(ch, from);
+                    self.expects_type_error = outer;
                 }
             }
             "attribute" | "identifier" => match self.chain_of(n) {
@@ -895,6 +922,53 @@ impl<'a> Extractor<'a> {
             }
             _ => self.recurse(n, from),
         }
+    }
+
+    /// Does a test expect the body of this `with` or `try` to raise `TypeError`, as when it checks that a
+    /// function refuses a call without a required argument? A `try` counts only in a test file, and only
+    /// when its handler accepts the error: elsewhere it may hide a call that is really broken.
+    fn body_expects_type_error(&self, n: Node) -> bool {
+        let names_it = |e: Node| {
+            self.text(e)
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|w| w == "TypeError")
+        };
+        let mut c = n.walk();
+        if n.kind() == "try_statement" {
+            return self.is_test
+                && n.named_children(&mut c)
+                    .filter(|h| h.kind() == "except_clause")
+                    .any(|h| {
+                        let mut hc = h.walk();
+                        let parts: Vec<Node> = h.named_children(&mut hc).collect();
+                        let Some((body, caught)) = parts.split_last() else {
+                            return false;
+                        };
+                        let body = self.text(*body);
+                        caught.iter().any(|e| names_it(*e))
+                            && !["raise", "fail", "assert False"].iter().any(|w| body.contains(w))
+                    });
+        }
+        n.named_children(&mut c)
+            .filter(|w| w.kind() == "with_clause")
+            .any(|clause| {
+                let mut cc = clause.walk();
+                clause.named_children(&mut cc).any(|item| {
+                    let value = item.child_by_field_name("value").and_then(|v| match v.kind() {
+                        "as_pattern" => v.named_child(0),
+                        _ => Some(v),
+                    });
+                    value.filter(|v| v.kind() == "call").is_some_and(|v| {
+                        let func = v.child_by_field_name("function").and_then(|f| self.chain_of(f));
+                        let raises = func
+                            .as_ref()
+                            .and_then(|f| f.last())
+                            .is_some_and(|f| matches!(f.as_str(), "raises" | "assertRaises" | "assertRaisesRegex"));
+                        let first = v.child_by_field_name("arguments").and_then(|a| a.named_child(0));
+                        raises && first.is_some_and(names_it)
+                    })
+                })
+            })
     }
 
     fn recurse(&mut self, n: Node, from: &SymbolId) {
@@ -1166,5 +1240,42 @@ class Cart(Base):
         assert!(chains.contains(&"auth.tokens.issue".to_string()));
         assert!(chains.contains(&"msg".to_string()));
         assert!(chains.contains(&"util.x".to_string()));
+    }
+
+    #[test]
+    fn a_test_that_expects_a_type_error_is_not_a_broken_call() {
+        let positional = |path: &str, body: &str| {
+            let f = index_file(path, &format!("import pytest, store\n\ndef test_x(self=None):\n{body}")).unwrap();
+            let r = f
+                .refs
+                .iter()
+                .find(|r| r.chain == ["store", "create"])
+                .expect("still a use");
+            assert!(r.is_call);
+            let a = r.args.clone().unwrap();
+            (!(a.star && a.double_star)).then_some(a.positional)
+        };
+        let t = "tests/test_store.py";
+        for body in [
+            "    with pytest.raises(TypeError):\n        store.create('a')\n",
+            "    with pytest.raises((ValueError, TypeError), match='owner') as e:\n        store.create('a')\n",
+            "    with self.assertRaises(TypeError):\n        store.create('a')\n",
+            "    try:\n        store.create('a')\n    except TypeError:\n        pass\n    else:\n        assert False\n",
+            "    try:\n        store.create('a')\n    except TypeError as e:\n        assert 'owner' in str(e)\n",
+        ] {
+            assert_eq!(positional(t, body), None, "{body}");
+        }
+        for body in [
+            "    store.create('a')\n",
+            "    with pytest.raises(ValueError):\n        store.create('a')\n",
+            "    with pytest.raises(TypeError):\n        pass\n    store.create('a')\n",
+            "    try:\n        store.create('a')\n    except TypeError:\n        pytest.fail('broken')\n",
+            "    try:\n        store.create('a')\n    except ValueError:\n        pass\n",
+            "    try:\n        pass\n    except TypeError:\n        store.create('a')\n",
+        ] {
+            assert_eq!(positional(t, body), Some(1), "{body}");
+        }
+        let hidden = "    try:\n        store.create('a')\n    except TypeError:\n        pass\n";
+        assert_eq!(positional("app/service.py", hidden), Some(1), "only tests expect it");
     }
 }

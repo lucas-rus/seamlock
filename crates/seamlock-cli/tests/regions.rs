@@ -1428,6 +1428,8 @@ fn lean_hand_off_after_yielding_lines_always_gets_a_turn() {
     .unwrap();
     st.regions = true;
     st.lean = true;
+    // The mode in which lean agents are still told to step back.
+    st.finish_without_waiting = true;
     let mut wts = Vec::new();
     for name in ["owner", "yielder"] {
         let wt = tmp.path().join("wt").join(name);
@@ -1452,4 +1454,224 @@ fn lean_hand_off_after_yielding_lines_always_gets_a_turn() {
             .unwrap()
             .contains("return 10")
     );
+}
+
+/// Agents `names` (in this order of rank) working lean on `BASE`.
+fn lean_agents(names: &[&str], max_wait: Duration) -> (tempfile::TempDir, Repo, Shared, Vec<std::path::PathBuf>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("m.py"), BASE).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("HEAD").unwrap();
+    let mut st = State::new(repo.clone(), base.clone(), Mode::Enforce, None, max_wait).unwrap();
+    st.regions = true;
+    st.lean = true;
+    st.silent_waits = true;
+    let mut wts = Vec::new();
+    for name in names {
+        let wt = tmp.path().join("wt").join(name);
+        repo.worktree_add(&wt, &format!("b/{name}"), &base).unwrap();
+        st.add_agent(name, wt.clone(), format!("b/{name}"), "task");
+        wts.push(wt);
+    }
+    (tmp, repo, Arc::new(Mutex::new(st)), wts)
+}
+
+/// The first agent ready goes first: it does not wait for a slower teammate
+/// that changed the same lines, and that one gets its version once.
+#[test]
+fn the_first_agent_ready_does_not_wait_for_a_slow_owner() {
+    let (_tmp, repo, shared, wts) = lean_agents(&["slow", "f1", "f2"], Duration::from_secs(150));
+    let started = std::time::Instant::now();
+    edit(&shared, "slow", &wts[0], &BASE.replace("return 1", "return 10"));
+    // Nor is it asked to take its lines out, which would make it wait.
+    let said = edit(&shared, "f1", &wts[1], &BASE.replace("return 1", "return 11"));
+    assert!(said.is_empty(), "{said}");
+    assert_eq!(stop(&shared, "f1"), None);
+    edit(&shared, "f2", &wts[2], &BASE.replace("return 1", "return 12"));
+    assert!(stop(&shared, "f2").expect("f1's version").contains("`f1`"));
+    edit(&shared, "f2", &wts[2], &BASE.replace("return 1", "return 11 + 12"));
+    assert_eq!(stop(&shared, "f2"), None);
+    // Far below the wait limit, even where every git call is slow.
+    assert!(started.elapsed() < Duration::from_secs(120), "nobody waited");
+    // The slow one gets both in one go: f2's work already holds f1's.
+    assert!(stop(&shared, "slow").expect("their version").contains("`f2`"));
+    edit(
+        &shared,
+        "slow",
+        &wts[0],
+        &BASE.replace("return 1", "return 11 + 12 + 10"),
+    );
+    assert_eq!(stop(&shared, "slow"), None);
+    for b in ["b/f1", "b/f2"] {
+        assert!(repo.merge_tree(b, "b/slow").unwrap().clean);
+    }
+}
+
+/// Several finished teammates collide with one agent but not with each other:
+/// it resolves their combined work in one turn, not one turn for each.
+#[test]
+fn colliding_with_several_finished_teammates_takes_one_turn() {
+    let (_tmp, repo, shared, wts) = lean_agents(&["x", "y", "last"], Duration::from_secs(5));
+    let both = |a: &str, b: &str| {
+        BASE.replace("return 1", &format!("return {a}"))
+            .replace("return 2", &format!("return {b}"))
+    };
+    edit(&shared, "last", &wts[2], &both("100", "200"));
+    edit(&shared, "x", &wts[0], &both("10", "2"));
+    edit(&shared, "y", &wts[1], &both("1", "20"));
+    assert_eq!(stop(&shared, "x"), None);
+    assert_eq!(stop(&shared, "y"), None);
+    let reason = stop(&shared, "last").expect("both versions");
+    assert!(reason.contains("`x`, `y` finished"), "{reason}");
+    // Windows checks files out with CRLF.
+    let text = fs::read_to_string(wts[2].join("m.py")).unwrap().replace("\r\n", "\n");
+    assert!(text.contains("return 10\n") && text.contains("return 20\n"), "{text}");
+    edit(&shared, "last", &wts[2], &both("10 + 100", "20 + 200"));
+    assert_eq!(stop(&shared, "last"), None);
+    let st = shared.lock().unwrap();
+    assert_eq!(
+        st.agents["last"].merged_producers,
+        ["x".to_owned(), "y".to_owned()].into()
+    );
+    assert!(repo.is_ancestor("b/x", "b/last") && repo.is_ancestor("b/y", "b/last"));
+}
+
+/// The one merge an agent gets holds all finished work, also what does not
+/// collide with its own, and brings no warnings about the files it added.
+#[test]
+fn the_merge_to_resolve_holds_all_finished_work() {
+    let (_tmp, _repo, shared, wts) = lean_agents(&["x", "helper", "last"], Duration::from_secs(5));
+    edit(&shared, "last", &wts[2], &BASE.replace("return 1", "return 100"));
+    edit(&shared, "x", &wts[0], &BASE.replace("return 1", "return 10"));
+    let new_file = wts[1].join("helper.py");
+    fs::write(&new_file, "def helper():\n    return 3\n").unwrap();
+    let written = json!({
+        "session_id": "s-helper",
+        "tool_name": "Write",
+        "tool_input": { "file_path": new_file.to_string_lossy() },
+    });
+    live::handle(&shared, "helper", "PostToolUse", &written);
+    assert_eq!(stop(&shared, "x"), None);
+    assert_eq!(stop(&shared, "helper"), None);
+    let reason = stop(&shared, "last").expect("x's version");
+    assert!(reason.contains("`x` finished"), "{reason}");
+    assert!(wts[2].join("helper.py").is_file());
+    let told = edit(&shared, "last", &wts[2], &BASE.replace("return 1", "return 10 + 100"));
+    assert!(!format!("{told:?}").contains("file-existence"), "{told:?}");
+    {
+        let st = shared.lock().unwrap();
+        assert!(st.agents["last"].merged_producers.contains("helper"));
+        assert!(st.agents["last"].file_notes.is_empty());
+    }
+    assert_eq!(stop(&shared, "last"), None);
+}
+
+/// An agent that is resolving a conflict is not overtaken again by one that has
+/// resolved none: that one waits the short while and then combines both.
+#[test]
+fn an_agent_resolving_a_conflict_is_not_overtaken_again() {
+    let (_tmp, _repo, shared, wts) = lean_agents(&["late", "slow", "f"], Duration::from_secs(20));
+    edit(&shared, "slow", &wts[1], &BASE.replace("return 1", "return 10"));
+    edit(&shared, "f", &wts[2], &BASE.replace("return 1", "return 11"));
+    assert_eq!(stop(&shared, "f"), None);
+    assert!(stop(&shared, "slow").expect("f's version").contains("`f`"));
+    // `slow` is at it when `late`, of whatever rank, is ready on the same line.
+    edit(&shared, "late", &wts[0], &BASE.replace("return 1", "return 12"));
+    let s2 = shared.clone();
+    let late = std::thread::spawn(move || stop(&s2, "late"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!late.is_finished(), "waits for the short while");
+    edit(&shared, "slow", &wts[1], &BASE.replace("return 1", "return 11 + 10"));
+    assert_eq!(stop(&shared, "slow"), None, "one conflict turn only");
+    let reason = late.join().unwrap().expect("both versions, in one turn");
+    assert!(reason.contains("`slow`"), "{reason}");
+    edit(
+        &shared,
+        "late",
+        &wts[0],
+        &BASE.replace("return 1", "return 11 + 10 + 12"),
+    );
+    assert_eq!(stop(&shared, "late"), None);
+}
+
+/// A teammate's finished work changes a function this agent calls and collides
+/// with its code: one turn, with the merge to resolve and the calls to update.
+#[test]
+fn a_changed_contract_that_collides_comes_with_the_merge() {
+    let (_tmp, _repo, shared, wts) = lean_agents(&["producer", "other", "user"], Duration::from_secs(5));
+    let read = json!({
+        "session_id": "s-user",
+        "tool_name": "Read",
+        "tool_input": { "file_path": wts[2].join("m.py").to_string_lossy() },
+    });
+    live::handle(&shared, "user", "PostToolUse", &read);
+    // `user` calls a() in a file of its own, and changes b() as `other` does.
+    fs::write(
+        wts[2].join("u.py"),
+        "from m import a\n\n\ndef mine():\n    return a()\n",
+    )
+    .unwrap();
+    edit(&shared, "user", &wts[2], &BASE.replace("return 2", "return 200"));
+    let theirs = BASE.replace("def a():\n    return 1", "def a(x):\n    return x");
+    edit(&shared, "producer", &wts[0], &theirs);
+    edit(&shared, "other", &wts[1], &BASE.replace("return 2", "return 20"));
+    assert_eq!(stop(&shared, "producer"), None);
+    assert_eq!(stop(&shared, "other"), None);
+    let reason = stop(&shared, "user").expect("one turn for all of it");
+    assert!(reason.contains("`other` finished"), "{reason}");
+    assert!(reason.contains("m.a is now: def a(x)"), "{reason}");
+    assert!(!reason.contains("by hand"), "{reason}");
+    assert!(fs::read_to_string(wts[2].join("m.py")).unwrap().contains("<<<<<<<"));
+    fs::write(
+        wts[2].join("u.py"),
+        "from m import a\n\n\ndef mine():\n    return a(1)\n",
+    )
+    .unwrap();
+    edit(&shared, "user", &wts[2], &theirs.replace("return 2", "return 20 + 200"));
+    assert_eq!(stop(&shared, "user"), None);
+}
+
+/// Two colliding agents that finish at the same moment never both pass
+/// without one having the other's work.
+#[test]
+fn colliding_agents_finishing_together_never_miss_each_other() {
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| (0..3).for_each(|_| three_agents_finish_together()));
+        }
+    });
+}
+
+fn three_agents_finish_together() {
+    const NAMES: [&str; 3] = ["a", "b", "c"];
+    let (_tmp, repo, shared, wts) = lean_agents(&NAMES, Duration::from_secs(20));
+    for (i, n) in NAMES.iter().enumerate() {
+        shared.lock().unwrap().agents.get_mut(*n).unwrap().check = Some("sleep 0.05".into());
+        edit(&shared, n, &wts[i], &BASE.replace("return 1", &format!("return 1{i}")));
+    }
+    std::thread::scope(|s| {
+        for (i, n) in NAMES.iter().enumerate() {
+            let (shared, wt) = (&shared, &wts[i]);
+            s.spawn(move || {
+                for turn in 0..5 {
+                    if stop(shared, n).is_none() {
+                        return;
+                    }
+                    edit(shared, n, wt, &BASE.replace("return 1", &format!("return 1{i}{turn}")));
+                }
+                panic!("{n} never finished");
+            });
+        }
+    });
+    for (x, y) in [("a", "b"), ("a", "c"), ("b", "c")] {
+        assert!(
+            repo.merge_tree(&format!("b/{x}"), &format!("b/{y}")).unwrap().clean,
+            "{x} and {y} finished without each other's work"
+        );
+    }
 }

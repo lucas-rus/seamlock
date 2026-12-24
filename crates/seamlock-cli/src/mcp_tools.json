@@ -1,0 +1,673 @@
+[
+  {
+    "name": "seamlock_symbols",
+    "title": "List symbols and signatures",
+    "description": "List the symbols in source files (functions, methods, classes, interfaces, types, schemas, HTTP routes, module constants) with their signatures and line spans, but without function bodies. Use it to see what a file or directory offers before editing, instead of reading whole files; use seamlock_read_symbol for the body of one symbol, and seamlock_brief when you know the task but not the files. Read-only: it parses the files as they are on disk, including uncommitted edits. Returns compact text grouped by file, or JSON with json=true. The output is not shortened, so pass `paths` in a large repository. Paths that do not exist are skipped, and a path outside the repository is an error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Files or directories relative to the repository root, e.g. ['src/billing', 'app/models.py'] (default: every supported source file tracked at HEAD)."
+        },
+        "json": {
+          "type": "boolean",
+          "description": "Return the full structured index as JSON instead of compact text (default: false)."
+        }
+      }
+    },
+    "annotations": {
+      "title": "List symbols and signatures",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_diff_contracts",
+    "title": "Compare signatures between revisions",
+    "description": "Compare two git revisions, or a revision and your uncommitted edits, by symbol instead of by line. Use it to review one line of work for breaking API changes, for example before committing; to check several branches against each other use seamlock_analyze, and to see who depends on a symbol before you change it use seamlock_blast_radius. Read-only: files, index and branches are not touched. Returns one line per changed symbol, marked BREAKING_CONTRACT, COMPAT_CONTRACT, BODY_ONLY, ADDED, REMOVED or RENAMED, with the signature before and after, and up to 10 call sites for each breaking change. An unknown `head` is an error; an unknown `base` falls back to HEAD.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string",
+          "description": "Older revision: a branch, tag or commit (default: HEAD~1, or HEAD when working_tree is true)."
+        },
+        "head": {
+          "type": "string",
+          "description": "Newer revision (default: HEAD). Ignored when working_tree is true."
+        },
+        "working_tree": {
+          "type": "boolean",
+          "description": "Compare `base` with the files on disk, including uncommitted and untracked ones, instead of with `head` (default: false)."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Compare signatures between revisions",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_analyze",
+    "title": "Check branches for conflicts",
+    "description": "Check two or more branches against each other before merging, and report where they would break one another: changed signatures that another branch still calls the old way, the same symbol added twice, edits to the same symbol or file, and textual merge conflicts. Use it for committed branches; use seamlock_worktrees for uncommitted work in several checkouts, seamlock_diff_contracts for a single branch, and seamlock_smart_merge to do the merge. Read-only: nothing is merged and no branch changes. Returns a text report with the findings, their file and line, a clean or CONFLICT result for each pair of branches, and a summary with counts. Fewer than two branches or an unknown ref is an error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "branches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Two or more branch names or commits to compare, e.g. ['feature/auth', 'feature/billing'].",
+          "minItems": 2
+        },
+        "base": {
+          "type": "string",
+          "description": "Revision the branches started from (default: main, else the merge base of the first two branches)."
+        }
+      },
+      "required": [
+        "branches"
+      ]
+    },
+    "annotations": {
+      "title": "Check branches for conflicts",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_worktrees",
+    "title": "Check all worktrees for conflicts",
+    "description": "Check every git worktree of this repository against the others, including uncommitted edits, and report work that will collide. Use it while several agents or people are still working in separate checkouts; once their work is committed to branches use seamlock_analyze, and use seamlock_status to see which sessions are active. Read-only: each checkout is read through a temporary snapshot, so its files, index and branches stay as they are. Returns the list of changed worktrees (path, committed or uncommitted, number of files and symbols), then the findings: signature breaks between worktrees, symbols added twice, overlapping edits, and overlaps Seamlock can merge by itself. Worktrees that cannot be read are left out. Time grows with the number of worktrees.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string",
+          "description": "Revision that every worktree is compared with (default: HEAD of the current checkout)."
+        },
+        "include_clean": {
+          "type": "boolean",
+          "description": "Also list worktrees that have no changes relative to `base` (default: false)."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Check all worktrees for conflicts",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_smart_merge",
+    "title": "Merge branches safely",
+    "description": "Merge several branches in dependency order (a branch that changes a function before the branches that call it) and check that the result still fits together. Use it to integrate finished branches; run seamlock_analyze first if you only want a report. Work started with seamlock_run is already integrated, see seamlock_result. The merge happens in a temporary worktree that is removed afterwards, so your checkout is never touched. Only overlaps where both sides purely add lines are resolved automatically; other conflicts are reported per file and left to you. Without `into_branch` it is a trial run and only reports the merged commit. With `into_branch`, that branch is created, or MOVED if it already exists, and only when there are no conflicts, broken call sites, failing tests or new type errors. Returns the merge order and the reasons for it, conflicts, broken call sites, test and type-check results, and the branch that made the tests fail.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "branches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Branches to merge, e.g. ['feature/auth', 'feature/billing']. The order does not matter; it is worked out for you.",
+          "minItems": 1
+        },
+        "base": {
+          "type": "string",
+          "description": "Revision to merge onto (default: HEAD)."
+        },
+        "into_branch": {
+          "type": "string",
+          "description": "Branch that receives the result if every check passes. An existing branch of this name is moved to the result, so use a new name unless you mean to replace it (default: none, report only)."
+        },
+        "test_cmd": {
+          "type": "string",
+          "description": "Shell command run in the merged tree, e.g. 'pytest -q'. If it fails, the branches are tested step by step to find the one responsible."
+        },
+        "merge_driver": {
+          "type": "string",
+          "description": "Name of an installed structured merge program, e.g. 'mergiraf', used for source files. It is saved in this repository's git configuration."
+        },
+        "type_check": {
+          "type": "boolean",
+          "description": "Also run the project's type checker (tsc, pyright or ty, cargo check, go vet) and fail on errors that are not already on `base` (default: false)."
+        }
+      },
+      "required": [
+        "branches"
+      ]
+    },
+    "annotations": {
+      "title": "Merge branches safely",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "seamlock_negotiate",
+    "title": "Propose a signature change to its owner",
+    "description": "Ask the agent that owns a symbol to change its signature, instead of editing it yourself. For agents working inside a run started with seamlock_run, when you need a change to a function that another agent is editing or has defined. For ordinary messages use seamlock_say; to accept a change that was already made use seamlock_ack. It only delivers the proposal to the owner as a notice together with your call sites: no code changes, nothing is locked, and it does not wait for an answer. Calling it again sends another notice. Returns {ok: true, routed_to: <agent>}, or {ok: false, error} when no other agent owns the symbol, in which case you can edit it yourself. Needs a run in progress; without one the call fails.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Qualified symbol id: the module path with dots, then the name, e.g. 'notify.email.send_email' or 'cmark.blocks.BlockParser.parse_block'. Take exact ids from seamlock_symbols or seamlock_brief."
+        },
+        "proposal": {
+          "type": "string",
+          "description": "The signature you want and why, e.g. 'send_email(to, subject, body, cc=None): checkout needs to copy the shop owner'."
+        },
+        "agent": {
+          "type": "string",
+          "description": "Your agent id inside the run, which is also your task name (default: $SEAMLOCK_AGENT, set for agents started by Seamlock)."
+        },
+        "addr": {
+          "type": "string",
+          "description": "Loopback address of the run's daemon, e.g. '127.0.0.1:52011' (default: $SEAMLOCK_DAEMON_ADDR, else the daemon of a run in this repository). Other hosts are refused."
+        }
+      },
+      "required": [
+        "symbol",
+        "proposal"
+      ]
+    },
+    "annotations": {
+      "title": "Propose a signature change to its owner",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_ack",
+    "title": "Confirm a changed signature",
+    "description": "Confirm that your code already fits a signature change that another agent in the same run published. Use it after a Seamlock notice about a symbol you call, once you have checked your call sites: if they do not fit yet, fix them first, and if you disagree with the change use seamlock_negotiate. It marks the latest version of the symbol as seen by you, which lifts the block that keeps you from finishing. The other agent is not notified, no code changes, and the claim is not checked here, so a wrong confirmation can hide a broken call. Repeating it is harmless; a later change to the symbol needs a new confirmation. Returns {ok: true, acknowledged: <symbol>}, also for a symbol that had no open change. Needs a run in progress; without one the call fails.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Qualified symbol id exactly as written in the notice, e.g. 'notify.email.send_email'."
+        },
+        "agent": {
+          "type": "string",
+          "description": "Your agent id inside the run, which is also your task name (default: $SEAMLOCK_AGENT, set for agents started by Seamlock)."
+        },
+        "addr": {
+          "type": "string",
+          "description": "Loopback address of the run's daemon, e.g. '127.0.0.1:52011' (default: $SEAMLOCK_DAEMON_ADDR, else the daemon of a run in this repository). Other hosts are refused."
+        }
+      },
+      "required": [
+        "symbol"
+      ]
+    },
+    "annotations": {
+      "title": "Confirm a changed signature",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_plan",
+    "title": "Plan how to split work",
+    "description": "Suggest how to split work in this repository so that parallel agents get in each other's way as little as possible. Use it before seamlock_run when you have a large job and must decide on the tasks; skip it when the tasks are already clear. For the files that matter to one task use seamlock_brief. Read-only and advisory: it starts nothing and reserves nothing. Returns text with the shared files that many others depend on (expect coordination there), followed by numbered groups of files that belong together, ordered so that code comes before the code that uses it, each marked independent or with the groups it depends on. Write one seamlock_run task per group you want to work on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "rev": {
+          "type": "string",
+          "description": "Git revision to analyse; uncommitted edits are not included (default: HEAD)."
+        },
+        "max_clusters": {
+          "type": "integer",
+          "description": "Largest number of groups to suggest, usually the number of agents you want to run (default: 6).",
+          "minimum": 1
+        }
+      }
+    },
+    "annotations": {
+      "title": "Plan how to split work",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_run",
+    "title": "Start parallel coding agents",
+    "description": "Start several AI coding agents in parallel, one per task, each in its own git worktree, while Seamlock keeps their changes compatible. Use it when there are two or more separate pieces of work; do a single small change yourself. Use seamlock_plan first if you are unsure how to split the job, and seamlock_smart_merge for branches that already exist. It returns at once with a run id and the agents go on in the background, usually for some minutes: follow them with seamlock_status, fetch the outcome with seamlock_result, stop them with seamlock_cancel. Agents start from committed code, so commit what they need first. Your checkout and current branch are not changed: the work lands on new branches seamlock/<id>/<agent> and seamlock/<id>/integration for you to review. Every agent uses the quota of the configured AI tool and model. Worktrees stay on disk until seamlock_clean. Invalid or duplicate task names and an unknown `base` are errors, and then nothing starts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "minItems": 1,
+          "description": "One entry per agent. Agents do not see each other's prompts or this conversation.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Short unique name for the agent: letters, digits, '-' or '_', e.g. 'add-invoices'."
+              },
+              "prompt": {
+                "type": "string",
+                "description": "Complete instructions: what to build, where, and how to know it is done."
+              },
+              "check": {
+                "type": "string",
+                "description": "Shell command that must pass for this task, e.g. 'pytest tests/test_invoices.py'."
+              }
+            },
+            "required": [
+              "name",
+              "prompt"
+            ]
+          }
+        },
+        "name": {
+          "type": "string",
+          "description": "Name for the run, used as its id: letters, digits, '-' or '_', e.g. 'checkout-v2'. If the name is taken a timestamp is added (default: 'run-<timestamp>')."
+        },
+        "test_cmd": {
+          "type": "string",
+          "description": "Shell command that tests the combined result, e.g. 'pytest -q' or 'cargo test'. Recommended."
+        },
+        "base": {
+          "type": "string",
+          "description": "Revision the agents start from (default: HEAD)."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model for the agents in the AI tool's own notation, e.g. 'opencode/deepseek-v4.1-flash-free' (default: the model the server was started with, else the AI tool's default)."
+        },
+        "coordination": {
+          "type": "string",
+          "enum": [
+            "regions",
+            "full",
+            "contracts",
+            "peer-merge",
+            "file-leases",
+            "overlap-warnings",
+            "off"
+          ],
+          "default": "regions",
+          "description": "How agents are kept from clashing. Keep 'regions' unless you are comparing methods: signature changes are announced, overlapping lines are handed over, pure additions are combined. 'full': signature changes plus merging each other's work. 'contracts': signature changes only. 'peer-merge': merging only. 'file-leases': one agent per file at a time. 'overlap-warnings': warnings only. 'off': no coordination."
+        },
+        "fails_together": {
+          "type": "boolean",
+          "description": "Before an agent may finish, also test its work combined with the others' and find which one breaks the tests. Requires test_cmd (default: false)."
+        },
+        "type_check": {
+          "type": "boolean",
+          "description": "Also run the project's type checker (tsc, pyright or ty, cargo check, go vet) and report errors that are not already on `base` (default: false)."
+        }
+      },
+      "required": [
+        "tasks"
+      ]
+    },
+    "annotations": {
+      "title": "Start parallel coding agents",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "seamlock_status",
+    "title": "Show Seamlock and run status",
+    "description": "Show what Seamlock is doing. Without arguments: whether its background service is UP or DOWN for this repository, the number of active sessions, and a table of all runs (running, finished, cancelled or stopped). With `run_id`: the progress of that run. Use it to find a run id and to follow a run every minute or so; use seamlock_result for the final report, and seamlock_inbox for messages and plans of other agents. Read-only, and it does not start the service. For a running run it returns a table per agent with edits, notices, blocked finishes, merges and whether it finished, plus any agent whose AI provider stopped it. For a finished run it returns the same report as seamlock_result, and for a failed run the last log lines. DOWN is a normal answer, not an error; an unknown run id is an error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "Run id returned by seamlock_run, e.g. 'run-1766570000' or the custom name you gave it. Call seamlock_status without arguments to list the runs in this repository. Leave it out for the overview."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Show Seamlock and run status",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_result",
+    "title": "Get the report of a finished run",
+    "description": "Get the final report of a finished seamlock_run: what each agent did, whether the combined work passed its tests and checks (the Merge-Readiness Pack), and the name of the git branch that holds it. Use it once seamlock_status shows the run as finished; for progress before that use seamlock_status. Read-only: it does not merge anything. Returns Markdown that ends with the integration branch, seamlock/<id>/integration, and the git command to merge it after your review. It can be called again at any time, also after seamlock_clean. While the run is still going, or if it was cancelled or failed before the report was written, the call returns an error that points to seamlock_status.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "Run id returned by seamlock_run, e.g. 'run-1766570000' or the custom name you gave it. Call seamlock_status without arguments to list the runs in this repository."
+        }
+      },
+      "required": [
+        "run_id"
+      ]
+    },
+    "annotations": {
+      "title": "Get the report of a finished run",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_brief",
+    "title": "Find the code relevant to a task",
+    "description": "Find the code that matters for a task: give it the task in plain words and it returns the most relevant symbols, grouped by file, with exact line spans, signatures and the number of callers. Use it first when you start on an unfamiliar repository; use seamlock_symbols when you already know the file, and seamlock_read_symbol to read a result. Read-only. It matches words from the task with names and paths and ranks them by how the code is connected (PageRank over the call graph), so name the features, files or functions you know of. Test files are left out. The code is parsed on every call, which can take some seconds in a large repository. Returns text, or a note when there is no supported source code.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "description": "The task in plain words, with any names you know, e.g. 'add a discount code to checkout in create_order'."
+        },
+        "max_symbols": {
+          "type": "integer",
+          "description": "Largest number of symbols to return (default: 24).",
+          "minimum": 1
+        },
+        "rev": {
+          "type": "string",
+          "description": "Git revision to search (default: the files on disk, including uncommitted edits)."
+        }
+      },
+      "required": [
+        "task"
+      ]
+    },
+    "annotations": {
+      "title": "Find the code relevant to a task",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_read_symbol",
+    "title": "Read one symbol's source",
+    "description": "Read the source code of one function, method, class or other symbol, plus the places that call it, without loading the whole file. Use it when you know the symbol; to find its id use seamlock_symbols or seamlock_brief, for all indirect callers use seamlock_blast_radius, and to change it use seamlock_edit_symbol. Read-only: it reads the files on disk, including uncommitted edits. Returns the file and line span, the signature, the numbered source lines, and up to 15 direct callers with file and line. A symbol that does not exist is an error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Qualified symbol id: the module path with dots, then the name, e.g. 'notify.email.send_email' or 'cmark.blocks.BlockParser.parse_block'. Take exact ids from seamlock_symbols or seamlock_brief."
+        }
+      },
+      "required": [
+        "symbol"
+      ]
+    },
+    "annotations": {
+      "title": "Read one symbol's source",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_edit_symbol",
+    "title": "Replace one symbol's source",
+    "description": "Replace the complete source of one function, method, class or other symbol in its file. Use it to rewrite a single symbol you have just read with seamlock_read_symbol; for new symbols, imports, or changes across several places use your normal file editing. If the signature changes, look at the callers with seamlock_blast_radius first, because they are not updated. The new code is parsed before anything is saved: if it has a syntax error the call fails and the file stays as it was. Otherwise the old lines are overwritten on disk, without a backup or a commit, so git is the way back. Returns the file and the replaced line range. A symbol that does not exist is an error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Qualified symbol id: the module path with dots, then the name, e.g. 'notify.email.send_email' or 'cmark.blocks.BlockParser.parse_block'. Take exact ids from seamlock_symbols or seamlock_brief."
+        },
+        "new_source": {
+          "type": "string",
+          "description": "The whole new symbol, including its signature and the indentation it has in the file. It replaces every line of the old span, so nothing may be left out."
+        }
+      },
+      "required": [
+        "symbol",
+        "new_source"
+      ]
+    },
+    "annotations": {
+      "title": "Replace one symbol's source",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_blast_radius",
+    "title": "Show what depends on a symbol",
+    "description": "Show everything that depends on a symbol, directly and through other functions, and the test files that cover it. Use it before changing a signature or behaviour, to know which callers to update and which tests to run. For the direct callers together with the source use seamlock_read_symbol; for changes already made use seamlock_diff_contracts. Read-only: it reads the files on disk, including uncommitted edits. Returns the number of callers, a list with distance, file, line and name (the text form shows the first 40, json=true gives all), and the affected test files. Calls made dynamically, for example by name at runtime, cannot be seen. A symbol that does not exist is an error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Qualified symbol id: the module path with dots, then the name, e.g. 'notify.email.send_email' or 'cmark.blocks.BlockParser.parse_block'. Take exact ids from seamlock_symbols or seamlock_brief."
+        },
+        "max_depth": {
+          "type": "integer",
+          "description": "How many steps to follow from caller to caller; 1 means direct callers only (default: 3).",
+          "minimum": 1
+        },
+        "json": {
+          "type": "boolean",
+          "description": "Return the complete result as JSON instead of text (default: false)."
+        }
+      },
+      "required": [
+        "symbol"
+      ]
+    },
+    "annotations": {
+      "title": "Show what depends on a symbol",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_cancel",
+    "title": "Stop a run",
+    "description": "Stop a run started with seamlock_run before it is done: all of its agents are ended at once, without a chance to finish what they are doing. Use it when a run is stuck, was started by mistake or is no longer needed; to free disk space after finished runs use seamlock_clean instead. A cancelled run cannot be resumed and gets no final report or combined branch, so seamlock_result will not work for it. Nothing already written is deleted: the agents' worktrees under .seamlock/ and their branches stay, including uncommitted edits, until you remove them. Your own checkout is not touched. Returns a one-line confirmation. Calling it again, or for a run that already finished, is harmless; an unknown run id is an error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "Run id returned by seamlock_run, e.g. 'run-1766570000' or the custom name you gave it. Call seamlock_status without arguments to list the runs in this repository."
+        }
+      },
+      "required": [
+        "run_id"
+      ]
+    },
+    "annotations": {
+      "title": "Stop a run",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_clean",
+    "title": "Free disk space of old runs",
+    "description": "Free disk space by removing the agent worktrees of runs that are over. Use it after you have reviewed and merged the results; to stop a run that is still going use seamlock_cancel. Reports and integration branches are always kept, and so are runs still in progress and any worktree with uncommitted changes. With branches=true the per-agent branches of those runs are deleted too, which cannot be undone from here. The most recent runs are left alone, see `keep`. Call it with dry_run=true first to see what would go. Returns the number of worktrees and megabytes removed, the runs concerned, and what was kept and why.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "keep": {
+          "type": "integer",
+          "description": "How many of the most recent runs to leave untouched; 0 cleans all that are over (default: 1).",
+          "minimum": 0
+        },
+        "branches": {
+          "type": "boolean",
+          "description": "Also delete the per-agent branches seamlock/<id>/<agent> of the cleaned runs, never the integration branch (default: false)."
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "Only report what would be removed, without removing anything (default: false)."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Free disk space of old runs",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_say",
+    "title": "Message another local agent",
+    "description": "Send a short message to another AI agent, or to all of them, working in this repository on this computer. Use it to ask or tell a peer something specific; to announce what you are about to work on use seamlock_intent, which also checks for overlaps, and for a signature change inside a run use seamlock_negotiate. Read the answers with seamlock_inbox. It starts Seamlock's local background service if needed; nothing leaves this computer. It does not wait for a reply. Connected agents see the message at their next step, and the last 200 messages stay readable in the inbox. Returns {ok, id, from, to, delivered_to}; an empty delivered_to means that no matching agent is connected now. Each call sends a new message, and an empty message is refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string",
+          "description": "The text to send, e.g. 'I renamed get_user to fetch_user, please update your calls'."
+        },
+        "to": {
+          "type": "string",
+          "description": "Name of the receiving agent as shown by seamlock_inbox, or part of it; every agent whose name contains it gets the message (default: 'all')."
+        },
+        "from": {
+          "type": "string",
+          "description": "Name shown as the sender (default: the folder name of the current worktree)."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Path to the repository or one of its linked worktrees (default: the directory the MCP server was started in)."
+        }
+      },
+      "required": [
+        "message"
+      ]
+    },
+    "annotations": {
+      "title": "Message another local agent",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_intent",
+    "title": "Announce what you will work on",
+    "description": "Tell the other local agents what you are about to change, and find out at once whether someone is already working on it. Call it before your first edit, and again when your plan changes. To only look at the plans of others use seamlock_inbox; to discuss an overlap use seamlock_say. It is an announcement, not a lock: nobody is prevented from editing. A new call replaces your previous plan. It starts Seamlock's local background service if needed, and nothing leaves this computer. Returns your stored plan, `overlaps` (each peer that shares your files or symbols, with what is shared), all plans of the others, and the 10 latest messages for you. If `overlaps` is not empty, agree with that peer or choose other work before editing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "type": "string",
+          "description": "What you are going to do, in one sentence, e.g. 'add discount codes to checkout'."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Files you plan to edit, relative to the repository root. Overlaps are found by exact path, so list every one you know."
+        },
+        "symbols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Symbols you plan to change, as ids from seamlock_symbols. Overlaps are found by exact id."
+        },
+        "agent": {
+          "type": "string",
+          "description": "Name others see for you; use the same one in every call (default: the folder name of the current worktree)."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Path to the repository or one of its linked worktrees (default: the directory the MCP server was started in)."
+        }
+      },
+      "required": [
+        "summary"
+      ]
+    },
+    "annotations": {
+      "title": "Announce what you will work on",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "seamlock_inbox",
+    "title": "Read messages and plans of other agents",
+    "description": "Read the messages other local agents sent in this repository and see what each of them has announced to be working on. Use it before you start, and now and then during longer work; to answer use seamlock_say, to announce your own plan use seamlock_intent, and for the progress of a run use seamlock_status. Reading changes nothing and does not mark messages as read, though Seamlock's local background service is started if needed. Returns {ok, messages, intents} at once, without waiting for new messages: messages oldest first with id, time, sender, receiver and text (at most the last 200), and one intent per agent with its summary, files and symbols. Empty lists mean that nobody has written or announced anything.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Your agent name: returns only messages sent to you, to everyone, or by you (default: all messages)."
+        },
+        "since_id": {
+          "type": "integer",
+          "description": "Only return messages with a higher id; pass the highest id you have seen to get just the new ones (default: 0, all).",
+          "minimum": 0
+        },
+        "repo": {
+          "type": "string",
+          "description": "Path to the repository or one of its linked worktrees (default: the directory the MCP server was started in)."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Read messages and plans of other agents",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

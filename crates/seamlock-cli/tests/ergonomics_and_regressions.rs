@@ -450,6 +450,20 @@ fn mcp_tools_worktrees_and_smart_merge_end_to_end() {
         .unwrap()
         .success();
     assert!(!rev_ok, "merged-out branch should not be created when tests fail");
+
+    // A test command that cannot run at all is nobody's fault.
+    let merge_out = mcp::dispatch(
+        &cfg,
+        &root,
+        "seamlock_smart_merge",
+        &json!({ "base": "main", "branches": ["b/mul", "b/sub"], "test_cmd": "no-such-program-here -q" }),
+    )
+    .unwrap();
+    assert!(!merge_out.contains("Bisected culprit"), "{merge_out}");
+    assert!(
+        merge_out.contains("Test suite: FAIL") && merge_out.contains("without any of the branches"),
+        "{merge_out}"
+    );
 }
 
 #[test]

@@ -145,6 +145,9 @@ fn platform_key() -> Result<&'static str> {
         ("macos", "x86_64") => Ok("darwin-x64"),
         ("linux", "x86_64") => Ok("linux-x64"),
         ("linux", "aarch64") => Ok("linux-arm64"),
+        ("windows", "x86_64") => Ok("windows-x64"),
+        // Windows on ARM runs x64 programs.
+        ("windows", "aarch64") => Ok("windows-x64"),
         ("windows", _) => bail!("Seamlock Teams supports macOS and Linux for now; Windows is not available yet"),
         (os, arch) => bail!("no prebuilt teams plugin available for {os}-{arch}"),
     }
@@ -166,21 +169,43 @@ fn parse_manifest_asset(manifest_json: &str, plat: &str) -> Result<(String, Stri
 }
 
 fn verify_sha256(file: &Path, expected: &str) -> Result<()> {
-    let out = Command::new("shasum")
-        .args(["-a", "256"])
-        .arg(file)
-        .output()
-        .or_else(|_| Command::new("sha256sum").arg(file).output())
-        .context("neither `shasum` nor `sha256sum` found to verify plugin checksum")?;
-    if !out.status.success() {
-        bail!("checksum command failed");
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let actual = stdout.split_whitespace().next().unwrap_or("");
+    let actual = file_sha256(file)?;
     if !actual.eq_ignore_ascii_case(expected.trim()) {
         bail!("plugin checksum mismatch (expected {expected}, got {actual})");
     }
     Ok(())
+}
+
+/// The file's SHA-256, from the tool the system has.
+fn file_sha256(file: &Path) -> Result<String> {
+    let run = |tool: &str, before: &[&str], after: &[&str]| -> Option<String> {
+        let out = Command::new(tool).args(before).arg(file).args(after).output().ok()?;
+        let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+        out.status.success().then_some(())?;
+        // `certutil` prints a line of text before and after the hash; older
+        // versions put spaces between its bytes.
+        printed
+            .lines()
+            .map(|l| {
+                if tool == "certutil" {
+                    l.replace(' ', "")
+                } else {
+                    l.to_owned()
+                }
+            })
+            .filter_map(|l| {
+                l.split_whitespace()
+                    .next()
+                    .map(|w| w.trim_start_matches('\\').to_owned())
+            })
+            .find(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let found = if cfg!(windows) {
+        run("certutil", &["-hashfile"], &["SHA256"])
+    } else {
+        run("shasum", &["-a", "256"], &[]).or_else(|| run("sha256sum", &[], &[]))
+    };
+    found.context("no tool found to verify the plugin's checksum")
 }
 
 struct TempDirGuard(PathBuf);
@@ -205,6 +230,31 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Put the new program at `dest`. Windows doesn't let a running program be
+/// replaced (`seamlock teams up` may be), but lets it be renamed: it goes aside
+/// and is deleted by a later update.
+fn replace_program(new: &Path, dest: &Path) -> Result<()> {
+    if cfg!(windows) && dest.exists() {
+        if let Some(dir) = dest.parent() {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with("seamlock-teams.old-") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let aside = dest.with_file_name(format!("seamlock-teams.old-{}", std::process::id()));
+        std::fs::rename(dest, &aside).context("moving the previous plugin aside")?;
+        if let Err(e) = std::fs::rename(new, dest) {
+            let _ = std::fs::rename(&aside, dest);
+            return Err(e).context("installing the new plugin");
+        }
+        let _ = std::fs::remove_file(&aside);
+        return Ok(());
+    }
+    std::fs::rename(new, dest)?;
+    Ok(())
 }
 
 fn install_teams_plugin() -> Result<PathBuf> {
@@ -278,7 +328,11 @@ fn install_teams_plugin() -> Result<PathBuf> {
         bail!("failed to extract plugin archive");
     }
 
-    let extracted = tmp.path().join("seamlock-teams");
+    let extracted = tmp.path().join(if cfg!(windows) {
+        "seamlock-teams.exe"
+    } else {
+        "seamlock-teams"
+    });
     let meta =
         std::fs::symlink_metadata(&extracted).context("extracted archive did not contain `seamlock-teams` binary")?;
     if !meta.file_type().is_file() {
@@ -296,7 +350,7 @@ fn install_teams_plugin() -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     }
-    std::fs::rename(&staged, &dest)?;
+    replace_program(&staged, &dest)?;
     if let Some(expected) = sha256.as_deref().filter(|s| !s.is_empty()) {
         let _ = std::fs::write(dest.with_extension("sha256"), expected.trim());
     }
@@ -354,6 +408,31 @@ pub fn update_teams_plugin_if_needed(check_only: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checksum_is_computed_with_the_systems_own_tool() {
+        let f = std::env::temp_dir().join(format!("seamlock-sha-{}", std::process::id()));
+        std::fs::write(&f, "abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(file_sha256(&f).unwrap(), abc);
+        assert!(verify_sha256(&f, abc).is_ok());
+        assert!(verify_sha256(&f, &abc.replace('b', "c")).is_err());
+        std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn a_new_program_replaces_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("seamlock-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, dest) = (dir.join("new.tmp"), dir.join("seamlock-teams.exe"));
+        for text in ["one", "two"] {
+            std::fs::write(&new, text).unwrap();
+            replace_program(&new, &dest).unwrap();
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_manifest_asset_for_platform() {

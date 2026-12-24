@@ -216,3 +216,28 @@ fn without_union_merges_nothing_is_ever_taken_whole() {
     integrate_branches(&repo, "r1", &iwt, &mut integration, false).unwrap();
     assert!(integration.adopted.is_empty());
 }
+/// p2 conflicts with p1 at its turn; x, integrated later, holds both. p2 got one
+/// more change since x took it: against the final result it merges cleanly.
+#[test]
+fn a_branch_left_out_at_its_turn_is_tried_again_at_the_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    setup(&root);
+    git(&root, &["checkout", "-q", "seamlock/r1/p2"]);
+    fs::write(root.join("extra.py"), "late = 1\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "p2 goes on"]);
+    git(&root, &["checkout", "-q", "main"]);
+    let repo = Repo::open(&root).unwrap();
+    let base = repo.rev_parse("main").unwrap();
+    let iwt = tmp.path().join("integration");
+    repo.worktree_add(&iwt, "seamlock/r1/integration", &base).unwrap();
+    let mut integration = Integration {
+        order: vec!["p1".into(), "p2".into(), "x".into()],
+        ..Default::default()
+    };
+    integrate_branches(&repo, "r1", &iwt, &mut integration, true).unwrap();
+    assert!(integration.conflicts.is_empty(), "{:?}", integration.conflicts);
+    assert!(iwt.join("extra.py").is_file());
+    assert!(fs::read_to_string(iwt.join("m.py")).unwrap().contains("c = 30 + 300"));
+}

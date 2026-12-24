@@ -106,7 +106,10 @@ pub enum AgentCli {
     Opencode,
 }
 
-const OPENCODE_PLUGIN: &str = include_str!("opencode_plugin.js");
+const OPENCODE_PLUGIN: &str = concat!(include_str!("opencode_plugin.js"), include_str!("own_paths.js"));
+
+/// `seamlockOwnPaths(project, worktree)`, for any OpenCode plugin of Seamlock's.
+pub const OWN_PATHS_JS: &str = include_str!("own_paths.js");
 /// A turn producing no output for this long is considered hung.
 /// Time allowed for a ticket's acceptance check (seconds).
 pub const CHECK_TIMEOUT_SECS: u64 = 300;
@@ -115,6 +118,22 @@ pub const CHECK_TIMEOUT_SECS: u64 = 300;
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
 
 const OPENCODE_IDLE: Duration = Duration::from_secs(300);
+/// How long a command the AI left running may hold up a turn that is over.
+pub const LEFTOVER_GRACE: Duration = Duration::from_secs(30);
+
+/// The AI gave its final answer, and OpenCode only waits for a command it left
+/// running in the background (a server, a search of the whole disk): its last
+/// event is `background_wait`, right after a step that ended with `stop`.
+pub fn only_waits_for_leftovers(events: &str) -> bool {
+    let mut last = events
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+    last.next().is_some_and(|v| v["type"] == "background_wait")
+        && last
+            .find(|v| v["type"] != "background_wait")
+            .is_some_and(|v| v["type"] == "step_finish" && v["part"]["reason"] == "stop")
+}
 /// How often a turn is retried when OpenCode's server fails to start.
 const OPENCODE_START_RETRIES: u64 = 4;
 const OPENCODE_START_FAILURE: &str = "exited before reporting readiness";
@@ -345,9 +364,13 @@ never inspect sibling worktrees (../), keep existing behaviour working, and run 
 
 const ENFORCE_NOTE: &str = "Seamlock coordinates parallel worktrees here. Messages prefixed with [seamlock] report \
 real teammate changes — follow them. Never sleep, poll, or run git merge/rebase/cherry-pick yourself: Seamlock's finish \
-gate waits and merges teammates' finished work automatically. On a [seamlock] region conflict, restore the overlapping \
-lines and move your code >=1 unchanged line away, or finish so Seamlock hands off their version. Batch independent file \
-reads and edits into parallel tool calls.";
+gate waits and merges teammates' finished work automatically. Batch independent file reads and edits into parallel \
+tool calls.";
+
+/// Only where the lower rank owns contested lines (not lean, see
+/// `State::first_ready_goes_first`): agents are then told of a conflict while they work.
+const REGION_NOTE: &str = " On a [seamlock] region conflict, restore the overlapping lines and move your code >=1 \
+unchanged line away, or finish so Seamlock hands off their version.";
 
 /// Tools that let an agent wait or loop outside the finish gate (they turned
 /// a gate block into 20-minute self-scheduled polling loops).
@@ -451,6 +474,9 @@ fn spawn_agent(
     if cfg.mode == Mode::Enforce {
         note.push(' ');
         note.push_str(ENFORCE_NOTE);
+        if !cfg.lean {
+            note.push_str(REGION_NOTE);
+        }
     }
     let budget = format!("{:.2}", cfg.budget_usd);
     let settings_s = settings.to_string_lossy().into_owned();
@@ -751,6 +777,7 @@ fn spawn_opencode(
             "addr": agent.addr,
             "agent": name,
             "worktree": agent.worktree,
+            "project": std::path::absolute(&cfg.repo).ok(),
             "trim": cfg.trim_outputs.then(|| json!({
                 "output": TRIM_OUTPUT_CHARS,
                 "dir": cfg_dir.join("trimmed"),
@@ -764,6 +791,9 @@ fn spawn_opencode(
             if cfg.mode == Mode::Enforce {
                 note.push(' ');
                 note.push_str(ENFORCE_NOTE);
+                if !cfg.lean {
+                    note.push_str(REGION_NOTE);
+                }
             }
             format!("{note}\n\n{prompt}")
         }
@@ -1069,11 +1099,15 @@ impl OpencodeJob {
             if len != last_len {
                 last_len = len;
                 last_change = Instant::now();
-            } else if last_change.elapsed() > OPENCODE_IDLE {
-                crate::shell::kill_process_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
+            } else {
+                let over = last_change.elapsed() > LEFTOVER_GRACE
+                    && std::fs::read_to_string(&log).is_ok_and(|e| only_waits_for_leftovers(&e));
+                if over || last_change.elapsed() > OPENCODE_IDLE {
+                    crate::shell::kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break over;
+                }
             }
             std::thread::sleep(Duration::from_millis(500));
         };
@@ -1565,12 +1599,30 @@ pub fn integrate_named_branches(
     allow_union: bool,
 ) -> Result<Vec<(String, String)>> {
     let mut prefix_commits: Vec<(String, String)> = Vec::new();
-    let order = integration.order.clone();
-    for name in &order {
+    // A branch that conflicts at its turn often merges cleanly once the later
+    // ones are in (they combined the same places), so what was left out is
+    // tried again on the result, as long as that brings another one in.
+    let mut turns: std::collections::VecDeque<String> = integration.order.iter().cloned().collect();
+    let (mut left_out, mut progress) = (Vec::new(), false);
+    while let Some(name) = turns.pop_front().or_else(|| {
+        if !std::mem::take(&mut progress) {
+            return None;
+        }
+        turns.extend(left_out.drain(..));
+        turns.pop_front()
+    }) {
+        let name = &name;
         let Some(ref_name) = branch_refs.get(name) else {
             continue;
         };
         let head = repo.rev_parse(ref_name)?;
+        if integration.conflicts.contains_key(name)
+            && Repo::open(iwt)?
+                .rev_parse("HEAD")
+                .is_ok_and(|now| repo.is_ancestor(&head, &now))
+        {
+            continue; // Came in with a later branch: absorbed, see below.
+        }
         let msg = format!("integrate agent {name}");
         let mut m = Repo::merge_into(iwt, &head, &msg)?;
         if !m.clean && allow_union {
@@ -1605,8 +1657,11 @@ pub fn integrate_named_branches(
             {
                 prefix_commits.push((name.clone(), sha));
             }
+            integration.conflicts.remove(name);
+            progress |= !left_out.is_empty();
         } else {
             integration.conflicts.insert(name.clone(), m.conflicted_files);
+            left_out.push(name.clone());
         }
     }
     // A conflicted branch whose head ended up in the integration's history
@@ -2402,7 +2457,13 @@ pub fn run(cfg: &RunConfig) -> Result<RunReport> {
             .collect();
     }
     integration.tests_output_tail = tail;
-    if !ok && integration.conflicts.is_empty() && prefix_commits.len() > 1 {
+    if !ok && crate::mrp::fails_without_branches(&repo, &base, &cfg.test_cmd, &integration.tests_output_tail) {
+        integration.tests_output_tail = format!(
+            "{}\n{}",
+            crate::mrp::FAILS_WITHOUT_BRANCHES,
+            integration.tests_output_tail
+        );
+    } else if !ok && integration.conflicts.is_empty() && prefix_commits.len() > 1 {
         integration.bisected_culprit = crate::mrp::bisect_prefix_failure(&repo, &prefix_commits, &cfg.test_cmd);
     }
     let integrated_commit = Repo::open(&iwt).and_then(|r| r.rev_parse("HEAD")).ok();
@@ -2576,6 +2637,21 @@ pub fn render(r: &RunReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_turn_only_waiting_for_a_leftover_command_is_over() {
+        let stop = r#"{"type":"step_finish","part":{"reason":"stop"}}"#;
+        let tools = r#"{"type":"step_finish","part":{"reason":"tool-calls"}}"#;
+        let wait = r#"{"type":"background_wait","jobs":[{"id":"sh_1","kind":"shell","title":"find /"}]}"#;
+        let start = r#"{"type":"step_start","part":{}}"#;
+        assert!(only_waits_for_leftovers(&format!("{start}\n{stop}\n{wait}\n")));
+        assert!(only_waits_for_leftovers(&format!("{stop}\n{wait}\n{wait}\n")));
+        // Still working: mid-turn, or the command ended and the AI goes on.
+        assert!(!only_waits_for_leftovers(&format!("{tools}\n{wait}\n")));
+        assert!(!only_waits_for_leftovers(&format!("{stop}\n{wait}\n{start}\n")));
+        assert!(!only_waits_for_leftovers(&format!("{start}\n{stop}\n")));
+        assert!(!only_waits_for_leftovers(""));
+    }
 
     #[test]
     fn unreachable_host_is_read_from_the_error() {
@@ -2802,5 +2878,76 @@ mod provider_stop_tests {
         assert_eq!(text2, "done");
         assert!(saw_progress2);
         assert!(!opencode_startup_transient(ok_turn, saw_progress2, None));
+    }
+}
+
+#[cfg(test)]
+mod opencode_path_tests {
+    /// An AI that takes the project folder for its workspace is led back into
+    /// its own worktree; what is not its business stays as it is.
+    #[test]
+    fn paths_into_the_project_folder_are_led_back_into_the_worktree() {
+        let node = std::process::Command::new("node").arg("--version").output();
+        if !node.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("p");
+        let own = p.join(".seamlock").join("runs").join("r").join("wt").join("a");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(p.join("node_modules")).unwrap();
+        for d in [&p, &own] {
+            std::fs::write(d.join("a.py"), "").unwrap();
+        }
+        let plugin = tmp.path().join("cfg").join("plugin").join("seamlock.mjs");
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, super::OPENCODE_PLUGIN).unwrap();
+        let settings = serde_json::json!({ "enabled": true, "exe": "no-such-program", "worktree": own, "project": p });
+        std::fs::write(tmp.path().join("cfg").join("seamlock.json"), settings.to_string()).unwrap();
+        let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+        let (ps, os) = (p.to_string_lossy().into_owned(), own.to_string_lossy().into_owned());
+        let cases = [
+            ("edit", "path", at(&p, "a.py"), at(&own, "a.py")),
+            ("write", "path", at(&p, "new.py"), at(&own, "new.py")),
+            ("shell", "workdir", ps.clone(), os.clone()),
+            (
+                "shell",
+                "command",
+                format!("cd {ps} && ls {ps}-old"),
+                format!("cd {os} && ls {ps}-old"),
+            ),
+            ("read", "path", at(&p, "node_modules"), at(&p, "node_modules")),
+            (
+                "shell",
+                "command",
+                format!("ls {}", at(&p, ".git")),
+                format!("ls {}", at(&p, ".git")),
+            ),
+            ("edit", "path", at(&own, "a.py"), at(&own, "a.py")),
+        ];
+        let calls: Vec<_> = cases.iter().map(|(t, k, v, _)| [t, k, v.as_str()]).collect();
+        let harness = tmp.path().join("cfg").join("plugin").join("harness.mjs");
+        let js = r#"import plugin from "./seamlock.mjs";
+const hooks = {};
+plugin.setup({ tool: { hook: (name, f) => (hooks[name] = f) } });
+const seen = [];
+for (const [tool, name, text] of JSON.parse(process.argv[2])) {
+  const call = { tool, input: { [name]: text } };
+  await hooks["execute.before"](call);
+  seen.push(call.input[name]);
+}
+console.log(JSON.stringify(seen));
+"#;
+        std::fs::write(&harness, js).unwrap();
+        let run = std::process::Command::new("node")
+            .arg(&harness)
+            .arg(serde_json::json!(calls).to_string())
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let got: Vec<String> = serde_json::from_slice(&run.stdout).unwrap();
+        for ((tool, key, value, want), got) in cases.iter().zip(&got) {
+            assert_eq!(got, want, "{tool} {key} {value}");
+        }
     }
 }

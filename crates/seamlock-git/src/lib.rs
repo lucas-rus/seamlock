@@ -1288,9 +1288,8 @@ impl Repo {
         Ok(())
     }
 
-    /// Commit everything in a worktree (including untracked files, excluding
-    /// transient Python/OS bytecode caches); returns HEAD.
-    pub fn commit_all(worktree: &Path, message: &str) -> Result<String> {
+    /// Stage everything except caches.
+    fn add_all(worktree: &Path) -> Result<()> {
         run(
             worktree,
             &[
@@ -1306,6 +1305,13 @@ impl Repo {
             ],
             None,
         )?;
+        Ok(())
+    }
+
+    /// Commit everything in a worktree (including untracked files, excluding
+    /// transient Python/OS bytecode caches); returns HEAD.
+    pub fn commit_all(worktree: &Path, message: &str) -> Result<String> {
+        Self::add_all(worktree)?;
         let mut args: Vec<&str> = IDENTITY.to_vec();
         args.extend(["commit", "-q", "--allow-empty", "--no-verify", "-m", message]);
         run(worktree, &args, None)?;
@@ -1325,6 +1331,18 @@ impl Repo {
             .is_ok_and(|s| s.success());
         if status.trim().is_empty() && !merging {
             return Ok(run(worktree, &["rev-parse", "HEAD"], None)?.trim().to_owned());
+        }
+        // `status` also names files that differ in nothing a commit keeps: other
+        // line endings (Git for Windows converts them), or left-out caches. An
+        // empty commit would reach the other agents as work to take over.
+        if !merging {
+            Self::add_all(worktree)?;
+            let tree = run(worktree, &["write-tree"], None)?;
+            // (No answer in a repository without a first commit.)
+            let last = run(worktree, &["rev-parse", "HEAD^{tree}"], None).unwrap_or_default();
+            if tree.trim() == last.trim() {
+                return Ok(run(worktree, &["rev-parse", "HEAD"], None)?.trim().to_owned());
+            }
         }
         Self::commit_all(worktree, message)
     }
@@ -1755,6 +1773,25 @@ mod tests {
         sh(d, &["commit", "-q", "-m", "base"]);
         let repo = Repo::open(d).unwrap();
         (tmp, repo)
+    }
+
+    /// Git for Windows converts line endings: a file with the same text can
+    /// count as changed there. That is no work to commit.
+    #[test]
+    fn commit_if_dirty_makes_no_empty_commit() {
+        let (tmp, _repo) = init_repo();
+        let d = tmp.path();
+        sh(d, &["config", "core.autocrlf", "true"]);
+        let head = sh(d, &["rev-parse", "HEAD"]).trim().to_owned();
+        fs::write(d.join("a.py"), "def f():\r\n    return 1\r\n").unwrap();
+        fs::create_dir(d.join("__pycache__")).unwrap();
+        fs::write(d.join("__pycache__/a.pyc"), "x").unwrap();
+        assert!(!sh(d, &["status", "--porcelain"]).is_empty());
+        assert_eq!(Repo::commit_if_dirty(d, "work").unwrap(), head);
+        fs::write(d.join("a.py"), "def f():\r\n    return 2\r\n").unwrap();
+        let next = Repo::commit_if_dirty(d, "work").unwrap();
+        assert_ne!(next, head);
+        assert_eq!(sh(d, &["diff", "--name-only", &head, &next]).trim(), "a.py");
     }
 
     #[test]

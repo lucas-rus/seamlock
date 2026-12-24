@@ -472,6 +472,19 @@ fn apply_peer_checks(st: &mut State, agent: &str, checks: Vec<PeerEditCheck>) {
                 })
                 .collect()
         };
+        // Nothing to do about it before one of them finishes: asking an agent to
+        // take its lines out now would only make it wait for the teammate.
+        if st.first_ready_goes_first() {
+            for f in &new {
+                st.region_alerted
+                    .insert((yielder.clone(), owner.clone(), f.file.clone()));
+            }
+            st.log(
+                "region_overlap",
+                json!({ "agents": [&yielder, &owner], "files": new.iter().map(|f| &f.file).collect::<Vec<_>>() }),
+            );
+            continue;
+        }
         let already_alerted_files: BTreeSet<String> = st
             .region_alerted
             .iter()
@@ -877,6 +890,12 @@ fn merge_with_markers_unlocked<'a>(
         .get(agent)
         .map(|a| a.base.clone())
         .unwrap_or_else(|| st.base.clone());
+    let finished: Vec<(String, String)> = st
+        .agents
+        .values()
+        .filter(|p| p.name != agent && p.status.done())
+        .map(|p| (p.name.clone(), p.branch.clone()))
+        .collect();
     drop(st);
 
     let pre_merge_head = known_pre_merge_head
@@ -898,31 +917,49 @@ fn merge_with_markers_unlocked<'a>(
         _ => Vec::new(),
     };
 
+    // Everyone whose finished work came with it, also through another's.
+    let brought: Vec<String> = finished
+        .into_iter()
+        .filter(|(_, branch)| repo.rev_parse(branch).is_ok_and(|h| repo.is_ancestor(&h, head)))
+        .map(|(name, _)| name)
+        .collect();
+
     let mut st = shared.lock().expect("state");
     match merge_res {
         Ok(out) if !out.clean => {
             if let Some(a) = st.agents.get_mut(agent) {
                 a.pending_conflicts = out.conflicted_files.clone();
                 a.pending_peer = Some((peer.to_owned(), head.to_owned(), pre_merge_head));
-                a.merged_producers.insert(peer.to_owned());
-                a.stats.merges.push(peer.to_owned());
+                a.conflict_turns += 1;
+                for p in peer.split("`, `").map(str::to_owned).chain(brought) {
+                    if a.merged_producers.insert(p.clone()) {
+                        a.stats.merges.push(p);
+                    }
+                }
             }
             st.log(
                 "region_handoff_markers",
                 json!({ "agent": agent, "owner": peer, "files": out.conflicted_files }),
             );
-            let theirs = st
-                .dir
-                .task_of(&seamlock_core::AgentId::new(peer))
-                .map(|t| format!(" Their ticket: \"{t}\"."))
-                .unwrap_or_default();
+            // `peer` names several (`a`, `b`) when their combined work came.
+            let theirs: String = peer
+                .split("`, `")
+                .filter_map(|p| Some((p, st.dir.task_of(&seamlock_core::AgentId::new(p))?)))
+                .map(|(p, t)| {
+                    if p == peer {
+                        format!(" Their ticket: \"{t}\".")
+                    } else {
+                        format!(" `{p}`'s ticket: \"{t}\".")
+                    }
+                })
+                .collect();
             let block = Gate::Block(format!(
                 "[seamlock] `{peer}` finished, and its work overlaps yours. Seamlock merged it into your worktree and \
                  left git's conflict markers in: {}. In each conflict, the part between `<<<<<<<` and `=======` is \
                  yours and the part between `=======` and `>>>>>>>` is `{peer}`'s finished code.{theirs} Keep their \
                  code working and add your change next to it or on top of it, remove all markers, do not run \
                  `git merge --abort` or `git reset` (Seamlock commits the merge for you), run your check, then finish. \
-                 There is nothing else to investigate: the rest of their work merged cleanly.",
+                 There is nothing else to investigate: the rest, and all other finished work, merged cleanly.",
                 places.join(", ")
             ));
             (st, Some(block))
@@ -932,8 +969,11 @@ fn merge_with_markers_unlocked<'a>(
                 let new_base = st.advance_base(&cur_base, head);
                 if let Some(a) = st.agents.get_mut(agent) {
                     a.base = new_base;
-                    a.merged_producers.insert(peer.to_owned());
-                    a.merged_revs.insert(peer.to_owned(), head.to_owned());
+                    // Several at once: the gate records their revisions on its next pass.
+                    a.merged_producers.extend(peer.split("`, `").map(str::to_owned));
+                    if !peer.contains('`') {
+                        a.merged_revs.insert(peer.to_owned(), head.to_owned());
+                    }
                 }
             }
             (st, None)
@@ -943,6 +983,43 @@ fn merge_with_markers_unlocked<'a>(
             (st, None)
         }
     }
+}
+
+/// The finished teammates an agent collides with, as one merge to resolve
+/// instead of one turn for each: finished work fits together (each finish was
+/// checked against the earlier ones), so it is combined first. Whoever does not
+/// combine cleanly is left for the next round. Names are joined as "a`, `b".
+///
+/// `others` finished without colliding. Their work comes along: without it the
+/// merged code can miss what it calls, and an agent spent 90 seconds writing a
+/// stand-in for a function a teammate had long finished (2026-12-24).
+fn combine_colliding(
+    repo: &Repo,
+    me: &str,
+    colliding: Vec<(String, String, Vec<FileConflict>)>,
+    others: &[(String, String, Vec<String>)],
+) -> Option<(String, String, Vec<FileConflict>)> {
+    let mut all = colliding.into_iter();
+    let (first, mut head, found) = all.next()?;
+    let mut names = vec![first];
+    for (peer, h, _) in all {
+        if let Ok(Some(both)) = repo.virtual_merge_union(&head, &h, &verify_union) {
+            head = both;
+            names.push(peer);
+        }
+    }
+    let alone = head.clone();
+    for (_, h, _) in others {
+        if let Ok(Some(both)) = repo.virtual_merge_union(&head, h, &verify_union) {
+            head = both;
+        }
+    }
+    let found = if names.len() > 1 || head != alone {
+        conflicts(repo, me, &head)
+    } else {
+        found
+    };
+    Some((names.join("`, `"), head, found))
 }
 
 /// Lock-free variant of [`gate`] for live finish-gate handling:
@@ -1060,19 +1137,21 @@ pub fn gate_unlocked<'a>(
 
     let mut ancestors = Vec::new();
     let mut heads = Vec::new();
-    let mut first_conflict: Option<(String, String, Vec<FileConflict>)> = None;
+    let mut colliding: Vec<(String, String, Vec<FileConflict>)> = Vec::new();
     for (peer, head, pair) in finished_checked {
         if pair.peer_is_ancestor {
             ancestors.push((peer, head));
             continue;
         }
         if !pair.conflicts.is_empty() && !pair.clean_union {
-            first_conflict = Some((peer, head, pair.conflicts));
-            break;
+            colliding.push((peer, head, pair.conflicts));
+            continue;
         }
         let union: Vec<String> = pair.conflicts.into_iter().map(|f| f.file).collect();
         heads.push((peer, head, union));
     }
+
+    let first_conflict = combine_colliding(&repo, &me, colliding, &heads);
 
     st = shared.lock().expect("state");
     if !st.agents.contains_key(agent) {
@@ -1091,7 +1170,11 @@ pub fn gate_unlocked<'a>(
     let running: Vec<(String, String)> = st
         .agents
         .values()
-        .filter(|p| p.name != agent && p.status == Status::Running && p.rank < my_rank)
+        .filter(|p| {
+            p.name != agent
+                && p.status == Status::Running
+                && (p.rank < my_rank || st.first_ready_goes_first() && st.lets_go_first(agent, &p.name))
+        })
         .filter_map(|p| p.snapshot.clone().map(|s| (p.name.clone(), s)))
         .collect();
     drop(st);
@@ -1130,6 +1213,7 @@ pub fn gate_unlocked<'a>(
         return (st, Gate::Clear);
     }
     let mut owners = Vec::new();
+    let mut overtaken = Vec::new();
     let mut text = String::new();
     for (peer, pair) in running_checked {
         if !st.agents.get(&peer).is_some_and(|p| p.status == Status::Running) {
@@ -1141,6 +1225,13 @@ pub fn gate_unlocked<'a>(
         if !pair.conflicts.is_empty() && pair.clean_union {
             // Verified union (pure insertions / additive imports): integration combines them.
             continue;
+        } else if !pair.conflicts.is_empty() && st.first_ready_goes_first() {
+            if st.lets_go_first(agent, &peer) {
+                text.push_str(&render(&peer, false, &pair.conflicts));
+                owners.push(peer);
+            } else {
+                overtaken.push(peer);
+            }
         } else if !pair.conflicts.is_empty() {
             for f in &pair.conflicts {
                 st.region_alerted
@@ -1162,6 +1253,9 @@ pub fn gate_unlocked<'a>(
             owners.push(peer);
         }
     }
+    if owners.is_empty() && first_conflict.is_none() && !overtaken.is_empty() {
+        st.log("region_first", json!({ "agent": agent, "before": overtaken }));
+    }
     if may_wait && owners.iter().any(|o| st.may_wait(agent, o)) {
         return (st, Gate::Wait(owners, text));
     }
@@ -1170,7 +1264,9 @@ pub fn gate_unlocked<'a>(
             "stop",
             json!({ "agent": agent, "decision": "block", "reason": "region_conflict", "owner": peer, "files": found.iter().map(|f| &f.file).collect::<Vec<_>>() }),
         );
-        st.region_yields.insert((agent.to_owned(), peer.clone()));
+        for p in peer.split("`, `") {
+            st.region_yields.insert((agent.to_owned(), p.to_owned()));
+        }
         drop(st);
         let pre_head = wt
             .commit_if_dirty(

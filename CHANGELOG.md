@@ -2,6 +2,11 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
+## [0.4.51] - 2026-12-23
+
+### Changed
+- **Seamlock Teams is in open early access:** `seamlock teams` and `/login` install the plugin on first use; `SEAMLOCK_TEAMS_BETA` is no longer needed. Available on macOS and Linux.
+
 ## [0.4.49] - 2026-12-22
 
 ### Fixed

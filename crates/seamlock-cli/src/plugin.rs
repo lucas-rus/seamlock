@@ -145,6 +145,7 @@ fn platform_key() -> Result<&'static str> {
         ("macos", "x86_64") => Ok("darwin-x64"),
         ("linux", "x86_64") => Ok("linux-x64"),
         ("linux", "aarch64") => Ok("linux-arm64"),
+        ("windows", _) => bail!("Seamlock Teams supports macOS and Linux for now; Windows is not available yet"),
         (os, arch) => bail!("no prebuilt teams plugin available for {os}-{arch}"),
     }
 }

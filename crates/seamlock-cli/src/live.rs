@@ -5692,6 +5692,28 @@ fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
 
+/// Whether `text` has everything `peer` made of `base`: all of `peer`'s lines in
+/// their order, and no line more often than `peer` that `peer` took out. An
+/// agent's own version can hold a teammate's change already (both merged the
+/// same work before); keeping it then drops nothing.
+fn holds_all_of(text: &str, peer: &str, base: &str) -> bool {
+    let lines = |s: &str| -> Vec<String> {
+        s.lines()
+            .map(|l| l.trim_end().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+    let (text, peer, base) = (lines(text), lines(peer), lines(base));
+    let mut rest = text.iter();
+    if !peer.iter().all(|l| rest.any(|t| t == l)) {
+        return false;
+    }
+    let count = |of: &[String], l: &String| of.iter().filter(|x| *x == l).count();
+    base.iter()
+        .filter(|l| count(&base, l) > count(&peer, l))
+        .all(|l| count(&text, l) <= count(&peer, l))
+}
+
 /// Mechanical Peer-Hunk Survival Check (Campos Junior & Murta, SBES 2026:
 /// agents resolving merge conflicts keep only their own side 79.7% of the time).
 ///
@@ -5739,6 +5761,7 @@ fn check_peer_hunk_survival(
         //    peer genuinely modified it relative to merge-base.
         if let Some(ours_src) = ours_files.get(f)
             && normalize_newlines(ours_src) == resolved_norm
+            && !holds_all_of(&resolved_norm, peer_src, base_src)
         {
             problems.keep_ours_files.push(f.clone());
         }
@@ -6238,6 +6261,17 @@ pub fn now_millis() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_version_that_holds_the_teammates_change_drops_nothing() {
+        let base = "a\nb\nc\n";
+        // The teammate moved `c`; the own version has that and more.
+        assert!(holds_all_of("c\na\nmine\nb\n", "c\na\nb\n", base));
+        // Not moved, a line missing, a removed line still there.
+        assert!(!holds_all_of("a\nmine\nb\nc\n", "c\na\nb\n", base));
+        assert!(!holds_all_of("a\nb\nc\nmine\n", "a\nb\nc\ntheirs\n", base));
+        assert!(!holds_all_of("a\nb\nc\nmine\n", "a\nc\n", base));
+    }
 
     #[test]
     fn opencode_plugin_maps_shell_and_execute_to_bash() {

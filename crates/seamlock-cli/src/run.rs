@@ -1579,12 +1579,30 @@ pub fn integrate_named_branches(
     allow_union: bool,
 ) -> Result<Vec<(String, String)>> {
     let mut prefix_commits: Vec<(String, String)> = Vec::new();
-    let order = integration.order.clone();
-    for name in &order {
+    // A branch that conflicts at its turn often merges cleanly once the later
+    // ones are in (they combined the same places), so what was left out is
+    // tried again on the result, as long as that brings another one in.
+    let mut turns: std::collections::VecDeque<String> = integration.order.iter().cloned().collect();
+    let (mut left_out, mut progress) = (Vec::new(), false);
+    while let Some(name) = turns.pop_front().or_else(|| {
+        if !std::mem::take(&mut progress) {
+            return None;
+        }
+        turns.extend(left_out.drain(..));
+        turns.pop_front()
+    }) {
+        let name = &name;
         let Some(ref_name) = branch_refs.get(name) else {
             continue;
         };
         let head = repo.rev_parse(ref_name)?;
+        if integration.conflicts.contains_key(name)
+            && Repo::open(iwt)?
+                .rev_parse("HEAD")
+                .is_ok_and(|now| repo.is_ancestor(&head, &now))
+        {
+            continue; // Came in with a later branch: absorbed, see below.
+        }
         let msg = format!("integrate agent {name}");
         let mut m = Repo::merge_into(iwt, &head, &msg)?;
         if !m.clean && allow_union {
@@ -1619,8 +1637,11 @@ pub fn integrate_named_branches(
             {
                 prefix_commits.push((name.clone(), sha));
             }
+            integration.conflicts.remove(name);
+            progress |= !left_out.is_empty();
         } else {
             integration.conflicts.insert(name.clone(), m.conflicted_files);
+            left_out.push(name.clone());
         }
     }
     // A conflicted branch whose head ended up in the integration's history

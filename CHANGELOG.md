@@ -4,6 +4,8 @@ All notable changes to **Seamlock** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.52] - 2026-12-24
+
 ### Added
 - **Seamlock Teams on Windows:** `seamlock teams` installs the plugin on Windows (x64, and ARM through emulation) once a Windows build is published. A plugin that is running can be updated.
 - **`SEAMLOCK_SHELL` (Windows):** the path of an `sh.exe`, such as the one of Git for Windows, to run test and check commands with instead of `cmd`.
@@ -12,6 +14,7 @@ All notable changes to **Seamlock** are documented in this file.
 - **Whoever is ready first finishes first (`--lean`):** agents that changed the same lines no longer wait for one fixed agent, which could be the slowest. The later one combines both versions, and an agent that is already combining is not overtaken again.
 - **One turn instead of several:** an agent whose work collides with several finished agents gets all of it in one merge, together with the calls it has to update.
 - An agent is no longer told to update calls it does not have, nor sent notes about shared lines while it works.
+- **Clearer MCP tools:** every tool now says when to use it and which tool to use instead, what it changes, what it returns and how it fails. All parameters are described, and tools carry the standard read-only and destructive annotations, so AI clients can tell safe calls from risky ones.
 
 ### Fixed
 - **An OpenCode agent that used the project folder instead of its own worktree** changed your files and lost its own work. Such paths now lead to its worktree.
@@ -21,6 +24,11 @@ All notable changes to **Seamlock** are documented in this file.
 - **Windows:** `seamlock.exe` runs on a PC without the Visual C++ runtime installed.
 - **Windows:** a check that runs into its time limit, or leaves a program in the background, ends everything it started; its output is kept.
 - When the test command itself cannot run (a program that is not installed), smart merge says so instead of blaming a branch.
+- An agent that got only part of the finished work in a merge could spend its time rebuilding the rest. The merge now holds all of it.
+- Work that did not merge at its turn in the final integration is tried again at the end, before an agent is asked to resolve it.
+- Files that a hand-over added were reported as "already created by another agent".
+- `seamlock_brief` said it searched `HEAD` by default; it searches the files on disk, including uncommitted edits.
+- `seamlock_cancel` on a run that has already finished no longer signals the run's old process id.
 
 ### Security
 - `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659).

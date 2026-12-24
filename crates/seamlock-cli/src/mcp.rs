@@ -34,250 +34,11 @@ pub struct McpConfig {
 
 const PROTOCOL: &str = "2025-06-18";
 
+/// The tool definitions sent to clients: names, descriptions, parameters and
+/// safety annotations. Agents choose tools by this text alone, so keep it true
+/// to what `dispatch` does (side effects, defaults, errors).
 fn tools() -> Value {
-    json!([
-        {
-            "name": "seamlock_symbols",
-            "description": "List symbol contracts (functions, methods, classes/structs/traits/interfaces, types, schemas, HTTP routes, module constants) with line spans and signatures—without function bodies. Supports Python, TypeScript/JS, Rust, Go, C/C++, and SQL/Prisma/Protobuf/OpenAPI schemas. Use this instead of reading whole files when checking APIs before editing or merging.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "paths": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Files or directories relative to repository root (default: all indexed source files at HEAD)."
-                    },
-                    "json": { "type": "boolean", "description": "Return structured JSON instead of compact text." }
-                }
-            }
-        },
-        {
-            "name": "seamlock_diff_contracts",
-            "description": "Compare two git revisions (or base vs working tree) at symbol/contract level rather than raw line diffs. Classifies each symbol change as breaking contract, compatible contract, body-only, added, removed, or renamed, and lists repository call sites impacted by breaking changes.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "base": { "type": "string", "description": "Base git revision (default: HEAD~1, or HEAD when working_tree=true)." },
-                    "head": { "type": "string", "description": "Target git revision (default: HEAD)." },
-                    "working_tree": { "type": "boolean", "description": "Snapshot uncommitted working-tree changes as `head`." }
-                }
-            }
-        },
-        {
-            "name": "seamlock_analyze",
-            "description": "Check concurrent git branches against a common base for cross-file contract violations, duplicate symbol definitions, symbol/file overlaps, and textual conflicts.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "branches": { "type": "array", "items": { "type": "string" }, "description": "Two or more branch or commit refs." },
-                    "base": { "type": "string", "description": "Common base revision (default: main, falling back to merge-base)." }
-                },
-                "required": ["branches"]
-            }
-        },
-        {
-            "name": "seamlock_worktrees",
-            "description": "Inspect all active `git worktree` checkouts in this repository (including uncommitted edits) in memory without touching git state. Reports cross-worktree contract breaks, duplicate symbol definitions, textual overlaps, and auto-unionable insertions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "base": { "type": "string", "description": "Common base revision (default: HEAD)." },
-                    "include_clean": { "type": "boolean", "description": "Include worktrees with zero changes relative to base." }
-                }
-            }
-        },
-        {
-            "name": "seamlock_smart_merge",
-            "description": "Merge branches in contract-dependency order (producers before consumers), automatically resolving verified pure two-sided insertions, checking post-merge AST call-site conformance, and optionally running tests with binary failure bisection.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "branches": { "type": "array", "items": { "type": "string" }, "description": "Branches to integrate." },
-                    "base": { "type": "string", "description": "Base revision to start integration from (default: HEAD)." },
-                    "into_branch": { "type": "string", "description": "Optional branch name to create/update when merge is clean." },
-                    "test_cmd": { "type": "string", "description": "Optional shell command to verify integrated code (bisects culprit branch on failure)." },
-                    "merge_driver": { "type": "string", "description": "Optional external structured merge binary (e.g. 'mergiraf')." },
-                    "type_check": { "type": "boolean", "description": "Run Tier-2 native type checker (tsc, pyright/ty, cargo check, go vet) on the merged tree." }
-                },
-                "required": ["branches"]
-            }
-        },
-        {
-            "name": "seamlock_negotiate",
-            "description": "Propose a signature/contract change on a symbol currently leased or defined by another live Seamlock agent. Routes a structured negotiation notice to that symbol's owner.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string", "description": "Qualified symbol id, e.g. 'notify.email.send_email'." },
-                    "proposal": { "type": "string", "description": "Proposed signature and rationale." },
-                    "agent": { "type": "string", "description": "Sender agent id (defaults to $SEAMLOCK_AGENT)." },
-                    "addr": { "type": "string", "description": "Daemon TCP address (defaults to $SEAMLOCK_DAEMON_ADDR or active run)." }
-                },
-                "required": ["symbol", "proposal"]
-            }
-        },
-        {
-            "name": "seamlock_ack",
-            "description": "Explicitly acknowledge a peer's published contract change on `symbol` after verifying that your call sites conform.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string", "description": "Qualified symbol id to acknowledge." },
-                    "agent": { "type": "string", "description": "Agent id (defaults to $SEAMLOCK_AGENT)." },
-                    "addr": { "type": "string", "description": "Daemon TCP address (defaults to $SEAMLOCK_DAEMON_ADDR or active run)." }
-                },
-                "required": ["symbol"]
-            }
-        },
-        {
-            "name": "seamlock_plan",
-            "description": "Analyse the repository symbol dependency graph to identify shared contract hubs and recommend conflict-aware parallel ticket clusters in producer-first order before calling seamlock_run.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "rev": { "type": "string", "description": "Git revision (default: HEAD)." },
-                    "max_clusters": { "type": "integer", "description": "Maximum number of clusters (default: 6)." }
-                }
-            }
-        },
-        {
-            "name": "seamlock_run",
-            "description": "Start a team of AI coding agents working IN PARALLEL in isolated git worktrees coordinated live by Seamlock. Default coordination ('regions') combines contract coherence + region coherence + verified insertion union so agents never fight over git conflict markers. Returns immediately with `run_id`; monitor with `seamlock_status` and retrieve integrated branch + Merge-Readiness Pack with `seamlock_result`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "tasks": {
-                        "type": "array",
-                        "description": "One self-contained ticket per parallel agent.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": { "type": "string", "description": "Short identifier (letters, digits, '-', '_')." },
-                                "prompt": { "type": "string", "description": "Self-contained feature specification." },
-                                "check": { "type": "string", "description": "Optional per-ticket acceptance test command." }
-                            },
-                            "required": ["name", "prompt"]
-                        }
-                    },
-                    "name": { "type": "string", "description": "Optional custom run name (letters, digits, '-', '_'; e.g. 'verdant-v2')." },
-                    "test_cmd": { "type": "string", "description": "Shell command testing integrated output (e.g. 'pytest -q' or 'cargo test')." },
-                    "base": { "type": "string", "description": "Starting git revision (default: HEAD)." },
-                    "model": { "type": "string", "description": "Optional agent model override (omitting uses the agent CLI's configured default model)." },
-                    "coordination": {
-                        "type": "string",
-                        "enum": ["regions", "full", "contracts", "peer-merge", "file-leases", "overlap-warnings", "off"],
-                        "description": "regions (default, recommended): contract coherence + region coherence + verified insertion union; full: contract coherence + peer merge; contracts: contract layer only; file-leases: exclusive whole-file locks; overlap-warnings: passive overlap alerts; off: uncoordinated baseline."
-                    },
-                    "fails_together": { "type": "boolean", "description": "Run fails-together semantic verification with peer bisection at finish gate (requires test_cmd)." },
-                    "type_check": { "type": "boolean", "description": "Run Tier-2 diff-against-base native type checking (tsc, ty/pyright, cargo check, go vet) at finish gate and in MRP." }
-                },
-                "required": ["tasks"]
-            }
-        },
-        {
-            "name": "seamlock_status",
-            "description": "Check whether Seamlock is UP or DOWN for this repository (live daemon state, active sessions, and runs), or inspect a specific `run_id`.",
-            "inputSchema": { "type": "object", "properties": { "run_id": { "type": "string" } } }
-        },
-        {
-            "name": "seamlock_result",
-            "description": "Final report and SASE Merge-Readiness Pack (MRP) of a finished Seamlock run, including the integrated git branch name.",
-            "inputSchema": { "type": "object", "properties": { "run_id": { "type": "string" } }, "required": ["run_id"] }
-        },
-        {
-            "name": "seamlock_brief",
-            "description": "Generate a Personalized PageRank repo briefing (relevant files, exact line spans, signatures, and caller counts) matched to a task description so an agent can jump directly to the right lines instead of scanning whole files.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task": { "type": "string", "description": "Task description or feature prompt." },
-                    "max_symbols": { "type": "integer", "description": "Maximum symbols to include (default: 24)." },
-                    "rev": { "type": "string", "description": "Git revision to index (default: HEAD)." }
-                },
-                "required": ["task"]
-            }
-        },
-        {
-            "name": "seamlock_read_symbol",
-            "description": "Read the exact source code of a single qualified symbol (by line span) plus its direct callers, instead of reading an entire file.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string", "description": "Qualified symbol id, e.g. 'cmark.blocks.BlockParser.parse_block'." }
-                },
-                "required": ["symbol"]
-            }
-        },
-        {
-            "name": "seamlock_edit_symbol",
-            "description": "Replace the exact source span of a qualified symbol in place and verify syntax with tree-sitter (rolling back automatically if the replacement introduces syntax errors).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string", "description": "Qualified symbol id to replace." },
-                    "new_source": { "type": "string", "description": "Complete replacement source for the symbol's line span." }
-                },
-                "required": ["symbol", "new_source"]
-            }
-        },
-        {
-            "name": "seamlock_blast_radius",
-            "description": "Compute transitive callers (up to max_depth hops) and affected test files for a qualified symbol before modifying its signature or behavior.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string", "description": "Qualified symbol id." },
-                    "max_depth": { "type": "integer", "description": "Maximum reverse-call-graph hops (default: 3)." },
-                    "json": { "type": "boolean", "description": "Return structured JSON." }
-                },
-                "required": ["symbol"]
-            }
-        },
-        {
-            "name": "seamlock_cancel",
-            "description": "Stop a running Seamlock team.",
-            "inputSchema": { "type": "object", "properties": { "run_id": { "type": "string" } }, "required": ["run_id"] }
-        },
-        {
-            "name": "seamlock_clean",
-            "description": "Free disk space after runs have been reviewed and merged: removes the agent worktrees of finished runs (all but the most recent `keep`). Reports and branches are kept, so no work is lost; with branches=true the per-agent branches of those runs are deleted too (integration branches are always kept). Use dry_run to see what would be removed.",
-            "inputSchema": { "type": "object", "properties": {
-                "keep": { "type": "integer", "description": "Most recent runs to leave untouched (default 1)." },
-                "branches": { "type": "boolean", "description": "Also delete the cleaned runs' per-agent branches (default false)." },
-                "dry_run": { "type": "boolean", "description": "Only report what would be removed (default false)." }
-            } }
-        },
-        {
-            "name": "seamlock_say",
-            "description": "Send a live message to another local AI agent sharing this repository (or 'all' agents) via the local Seamlock daemon — no cloud or invite codes required.",
-            "inputSchema": { "type": "object", "required": ["message"], "properties": {
-                "message": { "type": "string", "description": "Message text to send to the peer agent(s)." },
-                "to": { "type": "string", "description": "Target agent/session name, or 'all' (default 'all')." },
-                "from": { "type": "string", "description": "Optional sender label (defaults to the current worktree folder name)." },
-                "repo": { "type": "string", "description": "Optional path to the repository or linked worktree." }
-            } }
-        },
-        {
-            "name": "seamlock_intent",
-            "description": "Declare what task, files, or symbols you are about to work on in this repository so parallel local agents see your plan immediately and detect overlaps before editing.",
-            "inputSchema": { "type": "object", "required": ["summary"], "properties": {
-                "summary": { "type": "string", "description": "Short summary of what you are working on." },
-                "files": { "type": "array", "items": { "type": "string" }, "description": "Relative file paths you plan to edit." },
-                "symbols": { "type": "array", "items": { "type": "string" }, "description": "Symbol names you plan to touch." },
-                "agent": { "type": "string", "description": "Optional agent label (defaults to the current worktree folder name)." },
-                "repo": { "type": "string", "description": "Optional path to the repository or linked worktree." }
-            } }
-        },
-        {
-            "name": "seamlock_inbox",
-            "description": "Read recent messages from other local agents and inspect every peer's declared intent for this repository.",
-            "inputSchema": { "type": "object", "properties": {
-                "agent": { "type": "string", "description": "Optional agent label to filter messages addressed to you (empty = all)." },
-                "since_id": { "type": "integer", "description": "Only return messages with id > since_id (default 0)." },
-                "repo": { "type": "string", "description": "Optional path to the repository or linked worktree." }
-            } }
-        }
-    ])
+    serde_json::from_str(include_str!("mcp_tools.json")).expect("mcp_tools.json is valid JSON")
 }
 
 /// Serve MCP on stdin/stdout until stdin closes.
@@ -1401,6 +1162,13 @@ fn list_runs(root: &Path) -> Result<String> {
 
 fn cancel(root: &Path, id: &str) -> Result<String> {
     let dir = run_dir(root, id)?;
+    // A finished run's process id may belong to another program by now, so it
+    // must not be signalled.
+    if inner_run_dir(&dir).is_some_and(|i| i.join("report.md").exists()) && !is_alive(&dir) {
+        return Ok(format!(
+            "Run `{id}` has already finished; nothing to cancel. See seamlock_result."
+        ));
+    }
     if let Ok(raw) = std::fs::read_to_string(dir.join("pid"))
         && let Ok(pid) = raw.trim().parse::<u32>()
     {
@@ -1501,5 +1269,61 @@ mod clean_tests {
                 .unwrap()
                 .starts_with("Would remove 0 worktree(s) from 0")
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_definition_tests {
+    use super::*;
+
+    /// Agents and MCP directories only see these definitions.
+    #[test]
+    fn every_tool_is_fully_described() {
+        let source = include_str!("mcp.rs");
+        let tools = tools();
+        let tools = tools.as_array().unwrap();
+        assert_eq!(tools.len(), 20);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(
+                source.contains(&format!("\"{name}\" => ")),
+                "{name} is not handled by dispatch"
+            );
+            let text = t["description"].as_str().unwrap();
+            assert!(
+                text.contains("Returns") || text.contains("returns"),
+                "{name}: say what comes back"
+            );
+            for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if word.starts_with("seamlock_") {
+                    assert!(names.contains(&word), "{name} mentions unknown tool {word}");
+                }
+            }
+            for hint in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+                assert!(t["annotations"][hint].is_boolean(), "{name}: {hint}");
+            }
+            let schema = &t["inputSchema"];
+            let props = schema["properties"].as_object().unwrap();
+            for (p, def) in props {
+                assert!(def["description"].is_string(), "{name}.{p} has no description");
+            }
+            for r in schema["required"].as_array().into_iter().flatten() {
+                assert!(props.contains_key(r.as_str().unwrap()), "{name}: {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_a_finished_run_signals_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = mcp_dir(tmp.path()).join("done").join("100-enforce-ab");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("events.jsonl"), "").unwrap();
+        std::fs::write(inner.join("report.md"), "# done\n").unwrap();
+        let out = cancel(tmp.path(), "done").unwrap();
+        assert!(out.contains("already finished"), "{out}");
+        assert!(!mcp_dir(tmp.path()).join("done").join("cancelled").exists());
+        assert!(cancel(tmp.path(), "nope").is_err());
     }
 }

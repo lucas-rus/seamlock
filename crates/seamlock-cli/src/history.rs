@@ -634,6 +634,29 @@ pub fn turn_off(dir: &Path) -> Result<()> {
     std::fs::remove_dir_all(root.join(".git")).context("deleting the history")
 }
 
+/// Who keeps the history of a project, for the start screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keeper {
+    /// Nobody yet.
+    Nobody,
+    /// The project's own git repository.
+    Yours,
+    /// Seamlock: how many saves, and when the last one was made.
+    Seamlock { saves: usize, last: String },
+}
+
+pub fn keeper(dir: &Path) -> Keeper {
+    let Some(root) = managed_root(dir) else {
+        let own = ambient::repo_identity(dir).is_some_and(|(_, root, _)| has_first_save(&root));
+        return if own { Keeper::Yours } else { Keeper::Nobody };
+    };
+    let count = git(&root, &["rev-list", "--count", "--first-parent", "HEAD"]).ok();
+    Keeper::Seamlock {
+        saves: count.and_then(|n| n.parse().ok()).unwrap_or(0),
+        last: git(&root, &["log", "-1", "--format=%cr"]).unwrap_or_default(),
+    }
+}
+
 /// The question, asked once per project.
 fn ask(question: &str, default_yes: bool) -> bool {
     print!("{question} {} ", if default_yes { "[Y/n]" } else { "[y/N]" });
@@ -656,12 +679,14 @@ fn interactive() -> bool {
 fn offer(dir: &Path) -> Result<bool> {
     let shown = ambient::clean_canonical(dir);
     println!(
-        "\n{} has no history yet.\n\nSeamlock can keep one, so several AIs can work at the same time and you can undo what \
-         they do.\nIt stays on this computer, inside the project folder. Passwords and keys (.env files), downloaded \
-         packages\nand files over 25 MB are left out.\n",
+        "\n{} doesn't use git, so nothing here can be undone yet.\n\nSeamlock can save versions of it: before AIs start, when \
+         their work arrives, and while you edit.\nThen several AIs can work at the same time, and you can take back what \
+         they do.\n\n  \u{2022} The versions stay on this computer, in the project folder. Nothing is uploaded.\n  \u{2022} \
+         Left out: passwords and keys (.env files), downloaded packages, files over 25 MB.\n  \u{2022} You can turn it \
+         off again: `seamlock history off`.\n",
         shown.display()
     );
-    if !ask("Turn it on for this project?", true) {
+    if !ask("Save versions of this project?", true) {
         return Ok(false);
     }
     print_turned_on(&shown, &turn_on(dir)?);
@@ -670,7 +695,8 @@ fn offer(dir: &Path) -> Result<bool> {
 
 fn print_turned_on(dir: &Path, saved: &Saved) {
     println!(
-        "\u{2713} The history is on, with a first save. `seamlock undo` brings files back, `seamlock history` lists the saves."
+        "\u{2713} On, and the first version is saved. `seamlock undo` takes the latest change back, `seamlock history` lists \
+         the versions."
     );
     print_left_out(saved);
     if is_unity(dir) {
@@ -728,6 +754,7 @@ pub fn offer_at_start(dir: &Path) -> Result<()> {
         return Ok(());
     }
     if !offer(&dir)? {
+        println!("OK. You won't be asked again here; `/history` turns it on.");
         if let Some(p) = file.parent() {
             std::fs::create_dir_all(p)?;
         }

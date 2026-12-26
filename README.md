@@ -75,6 +75,18 @@ No YAML, no config files committed to your repo, no account required.
 
 ---
 
+### No git? Also fine
+
+Open a project that doesn't use git, and Seamlock offers to save versions of it itself, on your computer only. Several agents can then work at the same time, a run's result arrives in your folder once it is merged and its tests pass, and you can go back at any time:
+
+```bash
+seamlock history on   # start saving versions (seamlock asks by itself, too)
+seamlock undo         # take the latest change back
+seamlock history      # list the versions; `seamlock undo <id>` goes back to one
+```
+
+Projects that use git keep using it; nothing changes there. Git itself must be installed.
+
 ## The Interactive CLI Hub
 
 Running bare `seamlock` opens a full-width, flicker-free interactive TUI (adaptive on both light and dark terminals, responsive to terminal resize across macOS, Linux, and Windows) with `/` slash-command autocomplete:
@@ -112,6 +124,7 @@ Running bare `seamlock` opens a full-width, flicker-free interactive TUI (adapti
 |---|---|
 | `/repos` | Scan your machine for git repos, switch active repo, and jump straight to launching an agent |
 | `/open [editor]` | Start Seamlock and launch Claude Code, OpenCode, Cursor, Antigravity, Codex, Windsurf, Gemini, or VS Code in this repo (auto-sets up unconfigured editors) |
+| `/history` / `/save` / `/undo` | Projects without git: list the saved versions (or turn them on), save one, take the latest change back |
 | `/up` / `/down` | Start or stop Seamlock's zero-footprint background daemon for the active repo |
 | `/watch` | Open the native in-CLI Live Watch dashboard (`Esc` returns to Home; `/watch web` opens the browser view with auto-free-port fallback) |
 | `/setup [editor]` | Wire MCP + ambient hooks + Claude Code `statusLine` for all detected editors or a specific one |

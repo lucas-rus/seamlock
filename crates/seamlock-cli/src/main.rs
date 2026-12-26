@@ -181,6 +181,26 @@ enum Command {
         #[arg(long)]
         swarm_rule: bool,
     },
+    /// List the save points of a project without git, or turn its history on or off.
+    History {
+        #[command(subcommand)]
+        action: Option<HistoryAction>,
+    },
+    /// Save the project as it is now (projects whose history Seamlock keeps).
+    Save {
+        /// What to call this save.
+        note: Vec<String>,
+    },
+    /// Bring files back to before the latest change, or to a save point from `seamlock history`.
+    Undo {
+        /// The id of a save point. Without it: the one before the latest change.
+        to: Option<String>,
+    },
+    /// Put the work of a paired agent (`claude`) or of a run into your folder.
+    Apply {
+        /// The agent's name, or the id of the run.
+        name: String,
+    },
     /// Manage the ambient repo-scoped coordination daemon (`~/.seamlock/daemons/`).
     Daemon {
         #[command(subcommand)]
@@ -423,6 +443,22 @@ enum Command {
     Teams {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HistoryAction {
+    /// Keep a history of this project, on this computer only.
+    On {
+        /// Don't ask.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Delete the history. The project's files stay.
+    Off {
+        /// Don't ask.
+        #[arg(long, short)]
+        yes: bool,
     },
 }
 
@@ -733,6 +769,8 @@ fn run_main() -> Result<()> {
                 #[serde(default)]
                 test_cmd: Option<String>,
             }
+            seamlock_cli::history::ensure(&repo)?;
+            seamlock_cli::history::save_before(&repo, "Before the AIs started")?;
             let repo_root = Repo::open(&repo)?.root().to_path_buf();
             let base_out = out.unwrap_or_else(|| repo_root.join(".seamlock").join("runs"));
             let seamlock_exe = std::env::current_exe()?;
@@ -807,6 +845,10 @@ fn run_main() -> Result<()> {
                     );
                 }
                 cur_base = format!("seamlock/{}/integration", r.run_id);
+                if idx + 1 == n_waves {
+                    let merged = r.integration.conflicts.is_empty();
+                    seamlock_cli::history::finish_run(&repo_root, &r.run_id, merged, r.integration.tests_passed)?;
+                }
             }
         }
         Command::Mcp { agent_cli, model } => {
@@ -888,8 +930,23 @@ fn run_main() -> Result<()> {
                 println!("{a}");
             }
         }
+        Command::History { action } => {
+            let here = std::env::current_dir()?;
+            match action {
+                None => seamlock_cli::history::cmd_list(&here)?,
+                Some(HistoryAction::On { yes }) => seamlock_cli::history::cmd_on(&here, yes)?,
+                Some(HistoryAction::Off { yes }) => seamlock_cli::history::cmd_off(&here, yes)?,
+            }
+        }
+        Command::Save { note } => seamlock_cli::history::cmd_save(&std::env::current_dir()?, &note.join(" "))?,
+        Command::Undo { to } => seamlock_cli::history::cmd_undo(&std::env::current_dir()?, to.as_deref())?,
+        Command::Apply { name } => {
+            let done = seamlock_cli::history::apply(&std::env::current_dir()?, &name)?;
+            seamlock_cli::history::print_applied(&done, &name);
+        }
         Command::Daemon { action } => match action {
             DaemonAction::Start { repo } => {
+                seamlock_cli::history::ensure(&repo)?;
                 let exe = std::env::current_exe()?;
                 let info = seamlock_cli::ambient::start_daemon(&repo, &exe)?;
                 println!(
@@ -947,6 +1004,7 @@ fn run_main() -> Result<()> {
                 }
                 targets.push(t);
             }
+            seamlock_cli::history::ensure(&repo)?;
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("seamlock"));
             let opts = seamlock_cli::hub::PairOptions {
                 mode: if shared {

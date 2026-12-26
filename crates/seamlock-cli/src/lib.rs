@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod ambient;
 pub mod built;
+pub mod history;
 pub mod hub;
 pub mod live;
 pub mod mcp;

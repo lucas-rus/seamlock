@@ -7,6 +7,7 @@
 //! ticks with arrow-key navigation (`↑`/`↓`), a live slash-command prompt
 //! (`/`), and a dedicated 8-editor setup view.
 
+use crate::history::Keeper;
 use crate::{ambient, setup};
 use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -54,6 +55,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/repos",
         "Scan for git repos, see working agents, and open Live Watch or an agent",
     ),
+    ("/undo", "Take back the latest change (projects without git)"),
+    ("/save", "Save the project as it is now (`/save <note>`)"),
+    ("/history", "List the save points, or turn the history on"),
+    ("/apply", "Put an agent's work into your folder (`/apply claude`)"),
     ("/up", "Start Seamlock for this repo"),
     ("/down", "Stop Seamlock for this repo"),
     ("/open", "Choose an agent or editor to launch in the current repo"),
@@ -594,6 +599,7 @@ struct LiveSnap {
     repo_key: Option<String>,
     repo_name: Option<String>,
     branch: Option<String>,
+    history: Keeper,
     daemon: Option<ambient::DaemonInfo>,
     sessions: usize,
     newer: Option<String>,
@@ -634,6 +640,7 @@ impl LiveSnap {
             repo_key,
             repo_name,
             branch,
+            history: crate::history::keeper(cwd),
             daemon,
             sessions,
             newer: cached_newer_version(),
@@ -715,7 +722,7 @@ fn daemon_sessions(daemon: Option<&ambient::DaemonInfo>) -> usize {
         .unwrap_or(0)
 }
 
-fn user_home() -> Option<PathBuf> {
+pub(crate) fn user_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -1291,6 +1298,7 @@ pub fn pair_local_agents_with_options(
     if agents.is_empty() {
         anyhow::bail!("pick at least one agent to pair (e.g. `seamlock pair claude opencode`)");
     }
+    crate::history::save_before(repo_dir, "Before the AIs started")?;
     let info = ambient::start_daemon(repo_dir, exe)?;
     let mut notes = vec![format!(
         "Local Seamlock daemon active at {} (pid {}) · {}.",
@@ -1576,8 +1584,19 @@ struct App {
 enum ExternalAction {
     Update,
     WatchWeb(PathBuf),
-    LaunchCli { target: setup::ClientTarget, dir: PathBuf },
-    Teams { args: Vec<String>, dir: PathBuf },
+    LaunchCli {
+        target: setup::ClientTarget,
+        dir: PathBuf,
+    },
+    Teams {
+        args: Vec<String>,
+        dir: PathBuf,
+    },
+    /// `seamlock history|save|undo|apply`, which may ask something.
+    Own {
+        args: Vec<String>,
+        dir: PathBuf,
+    },
 }
 
 impl App {
@@ -2163,7 +2182,7 @@ impl App {
         } else {
             self.push_log(
                 false,
-                "Not inside a git repository — cd into a repo and run `/up` or `/watch`.",
+                "This folder doesn't use git: `/history` saves versions of it without git, `/repos` lists other projects.",
             );
         }
     }
@@ -2174,7 +2193,7 @@ impl App {
         } else {
             self.push_log(
                 false,
-                "Not inside a git repository — cd into a repo and run `/up` or `/watch`.",
+                "This folder doesn't use git: `/history` saves versions of it without git, `/repos` lists other projects.",
             );
         }
     }
@@ -2327,6 +2346,12 @@ impl App {
                 } else {
                     self.begin_setup_client(target);
                 }
+            }
+            "undo" | "save" | "history" | "apply" => {
+                self.pending_external = Some(ExternalAction::Own {
+                    args: parts.into_iter().map(str::to_owned).collect(),
+                    dir: self.cwd.clone(),
+                });
             }
             "up" | "start" => {
                 if self.snap.daemon.is_some() {
@@ -2638,9 +2663,13 @@ impl App {
 
         // Live status strip
         let repo_str = match (&self.snap.repo_name, &self.snap.branch) {
-            (Some(r), Some(b)) => format!("{r} ({b})"),
-            (Some(r), None) => r.clone(),
-            _ => "not in a git repo".into(),
+            // The branch means nothing to someone who doesn't use git.
+            (Some(r), Some(b)) if self.snap.history == Keeper::Yours => format!("{r} ({b})"),
+            (Some(r), _) => r.clone(),
+            _ => self
+                .cwd
+                .file_name()
+                .map_or_else(|| "none".into(), |n| n.to_string_lossy().into_owned()),
         };
         queue!(
             out,
@@ -2666,6 +2695,34 @@ impl App {
                 crossterm::style::Print("○ stopped\r\n"),
             )?;
         }
+
+        // Who saves versions of this project, and since when.
+        let auto = if self.snap.daemon.is_some() {
+            "/undo takes the latest change back"
+        } else {
+            "/up saves while you edit"
+        };
+        let (color, line) = match &self.snap.history {
+            Keeper::Nobody => (
+                C_MUTE,
+                "\u{25cb} off (/history turns it on, so you can undo)".to_owned(),
+            ),
+            Keeper::Yours => (C_TEXT, "your own git; Seamlock adds only its own branches".to_owned()),
+            Keeper::Seamlock { saves, last } => (
+                C_GREEN,
+                format!(
+                    "\u{2713} {saves} version{}, last {last} \u{b7} {auto}",
+                    if *saves == 1 { "" } else { "s" }
+                ),
+            ),
+        };
+        queue!(
+            out,
+            SetForegroundColor(C_MUTE),
+            crossterm::style::Print("  history "),
+            SetForegroundColor(color),
+            crossterm::style::Print(format!("{line}\r\n")),
+        )?;
 
         // Connected editors pill strip
         queue!(out, SetForegroundColor(C_MUTE), crossterm::style::Print("  editors "),)?;
@@ -2713,7 +2770,7 @@ impl App {
             View::Home => {
                 let items = self.home_items();
                 let total_items = items.len();
-                let max_rows = (rows as usize).saturating_sub(17).max(5);
+                let max_rows = (rows as usize).saturating_sub(18).max(5);
                 let start = if self.selected >= max_rows {
                     self.selected + 1 - max_rows
                 } else {
@@ -2793,7 +2850,7 @@ impl App {
                         ),
                     )?;
                 } else {
-                    let max_rows = (rows as usize).saturating_sub(17).max(5);
+                    let max_rows = (rows as usize).saturating_sub(18).max(5);
                     let start = if self.selected >= max_rows {
                         self.selected + 1 - max_rows
                     } else {
@@ -3057,7 +3114,7 @@ impl App {
                 }
 
                 let list_focused = self.input.is_empty();
-                let max_rows = (rows as usize).saturating_sub(18).max(5);
+                let max_rows = (rows as usize).saturating_sub(19).max(5);
                 let start = if self.selected >= max_rows {
                     self.selected + 1 - max_rows
                 } else {
@@ -3491,7 +3548,7 @@ impl App {
             } else {
                 let total = matches.len();
                 let active_idx = self.slash_selected.min(total - 1);
-                let max_vis = (rows as usize).saturating_sub(18).clamp(5, 10);
+                let max_vis = (rows as usize).saturating_sub(19).clamp(5, 10);
                 let start = if active_idx >= max_vis {
                     active_idx + 1 - max_vis
                 } else {
@@ -3563,6 +3620,10 @@ pub fn run_hub(help_text: &str) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if !update_checks_disabled() {
         spawn_background_update_check();
+    }
+    if let Err(e) = crate::history::offer_at_start(&cwd) {
+        println!("{e}\n\nPress Enter to continue...");
+        let _ = io::stdin().read_line(&mut String::new());
     }
     let mut app = App::new(exe, cwd, help_text.to_owned());
 
@@ -3645,6 +3706,12 @@ pub fn run_hub(help_text: &str) -> Result<()> {
                 } else {
                     app.push_log(true, format!("Returned from {target:?} in {}.", shorten_home(&dir)));
                 }
+            }
+            ExternalAction::Own { args, dir } => {
+                let _ = Command::new(&app.exe).args(&args).current_dir(&dir).status();
+                println!("\nPress Enter to return to Seamlock...");
+                let mut tmp = String::new();
+                let _ = io::stdin().read_line(&mut tmp);
             }
             ExternalAction::Teams { args, dir } => {
                 let prev = std::env::current_dir().ok();

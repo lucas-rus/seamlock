@@ -1085,6 +1085,9 @@ pub struct Repo {
     root: PathBuf,
 }
 
+/// Larger files are not analysed.
+const MAX_READ: usize = 4 * 1024 * 1024;
+
 impl Repo {
     /// Open the repository containing `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -1126,8 +1129,10 @@ impl Repo {
         Ok(out.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect())
     }
 
-    /// Contents of the given paths at `rev` (missing paths are omitted), read in
-    /// one `git cat-file --batch` process.
+    /// Contents of the given paths at `rev`, read in one `git cat-file --batch`
+    /// process. Missing paths are omitted, and so are files over 4 MB: data
+    /// dumps and bundled code, which would take gigabytes to analyse and which
+    /// nobody edits function by function.
     pub fn read_files(&self, rev: &str, paths: &[String]) -> Result<BTreeMap<String, String>> {
         let mut child = Command::new("git")
             .current_dir(&self.root)
@@ -1158,6 +1163,11 @@ impl Repo {
                 .next()
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| GitError::Parse(header.to_owned()))?;
+            if size > MAX_READ {
+                // The newline after it as well.
+                std::io::copy(&mut reader.by_ref().take(size as u64 + 1), &mut std::io::sink())?;
+                continue;
+            }
             let mut buf = vec![0u8; size];
             reader.read_exact(&mut buf)?;
             let mut nl = [0u8; 1];
@@ -2222,5 +2232,33 @@ mod tests {
             merged_ts2.contains("export interface IssueData { id: number; }"),
             "{merged_ts2}"
         );
+    }
+
+    /// A data dump is skipped, and what comes after it is still read right.
+    #[test]
+    fn very_large_files_are_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        sh(d, &["init", "-q"]);
+        std::fs::write(d.join("a.py"), "A = 1\n").unwrap();
+        std::fs::write(d.join("b.sql"), "x".repeat(MAX_READ + 1)).unwrap();
+        std::fs::write(d.join("c.py"), "C = 1\n").unwrap();
+        sh(d, &["add", "-A"]);
+        sh(
+            d,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        );
+        let files = ["a.py", "b.sql", "none.py", "c.py"].map(str::to_owned);
+        let got = Repo::open(d).unwrap().read_files("HEAD", &files).unwrap();
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["a.py", "c.py"]);
+        assert_eq!(got["c.py"], "C = 1\n");
     }
 }

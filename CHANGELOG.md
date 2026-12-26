@@ -9,6 +9,9 @@ All notable changes to **Seamlock** are documented in this file.
 - **The AIs' work arrives in your folder** in such a project: a run's result once it is merged and its tests pass, a paired agent's with `seamlock apply <name>`. Your own edits are kept.
 - **Unity projects:** scripts, scenes and other text files are saved; art, sound and `Library` are not. Unity Version Control can stay in charge.
 
+### Changed
+- **Faster runs when agents depend on each other:** only an agent that needs the others' finished code waits for them. An agent whose work a waiting one builds on now starts at once.
+
 ### Fixed
 - **Windows:** a program that started Seamlock and read its output waited until the background helper ended, and closing the terminal ended the helper.
 - `seamlock pair` failed with "invalid reference" in a repository without a first commit.

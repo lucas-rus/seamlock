@@ -425,3 +425,45 @@ fn the_start_screen_knows_who_keeps_the_history() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "1");
 }
+
+/// Git writes over files it ignores without asking: work that brings a `.env`
+/// of its own must not cost the person theirs, also when it does not fit.
+#[test]
+fn private_files_survive_work_that_brings_its_own() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    write(d, "app.js", "one\n");
+    history::turn_on(d).unwrap();
+    git(d, &["checkout", "-qb", "theirs"]);
+    write(d, ".env", "theirs");
+    write(d, "sub/local.db", "same");
+    git(d, &["add", "-f", ".env", "sub/local.db"]);
+    git(d, &["commit", "-qm", "theirs"]);
+    let fits = git(d, &["rev-parse", "HEAD"]);
+    write(d, "app.js", "theirs\n");
+    git(d, &["commit", "-qam", "theirs"]);
+    let clashes = git(d, &["rev-parse", "HEAD"]);
+    git(d, &["checkout", "-q", "main"]);
+    write(d, ".env", "MINE");
+    write(d, "sub/local.db", "same");
+    write(d, "app.js", "mine\n");
+    assert_eq!(
+        history::apply_rev(d, &clashes, "x").unwrap(),
+        Applied::Conflict(vec!["app.js".into()])
+    );
+    assert_eq!(read(d, ".env"), "MINE", "nothing was applied, so nothing may be gone");
+    assert_eq!(
+        read(d, "sub/local.db"),
+        "same",
+        "also not what was the same on both sides"
+    );
+    std::fs::remove_dir_all(d.join(".seamlock/replaced")).unwrap();
+    assert!(matches!(history::apply_rev(d, &fits, "x").unwrap(), Applied::Done(_)));
+    let copies: Vec<_> = std::fs::read_dir(d.join(".seamlock/replaced"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read_to_string(copies[0].path().join(".env")).unwrap(), "MINE");
+    assert_eq!(git(d, &["status", "--porcelain", "-uall"]), "");
+}

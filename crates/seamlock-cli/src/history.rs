@@ -562,6 +562,122 @@ pub enum Applied {
     Conflict(Vec<String>),
 }
 
+/// Files outside the history (`.env`, a local database) that a merge would
+/// write over: git takes them for worthless and does not ask. They are moved
+/// nowhere, only copied to `.seamlock/replaced`.
+#[derive(Default)]
+struct Aside {
+    root: PathBuf,
+    copies: PathBuf,
+    files: Vec<String>,
+}
+
+impl Aside {
+    /// A merge that git gave up on takes the other side's file away again, and
+    /// the person's own was already gone.
+    fn put_back(&self) {
+        for f in &self.files {
+            let there = self.root.join(f);
+            let tracked =
+                git(&self.root, &["--literal-pathspecs", "ls-files", "--", f]).map_or(true, |l| !l.is_empty());
+            if std::fs::symlink_metadata(&there).is_err() && !tracked {
+                if let Some(p) = there.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::copy(self.copies.join(f), &there);
+            }
+        }
+    }
+}
+
+/// Copy aside what merging `rev` would write over. If that fails, nothing may
+/// be merged.
+fn set_aside(root: &Path, rev: &str) -> Result<Aside> {
+    let new = git(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "--diff-filter=A",
+            "--no-renames",
+            "-z",
+            "HEAD",
+            rev,
+        ],
+    )?;
+    let mut files = std::collections::BTreeSet::new();
+    for path in new.split('\0').filter(|p| !p.is_empty()) {
+        // The file itself, or a file where the new one needs a folder.
+        for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
+            let Ok(meta) = std::fs::symlink_metadata(root.join(&path[..end])) else {
+                break;
+            };
+            if meta.is_dir() && end < path.len() {
+                continue;
+            }
+            if meta.is_file() || meta.is_dir() {
+                // The name it really has here: `.ENV` can be `.env` too.
+                let real = std::fs::canonicalize(root.join(&path[..end]))
+                    .ok()
+                    .zip(std::fs::canonicalize(root).ok())
+                    .and_then(|(f, d)| Some(f.strip_prefix(d).ok()?.to_string_lossy().replace('\\', "/")))
+                    .unwrap_or_else(|| path[..end].to_owned());
+                let ignored = git(
+                    root,
+                    &[
+                        "--literal-pathspecs",
+                        "ls-files",
+                        "-z",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "--",
+                        &real,
+                    ],
+                )?;
+                files.extend(ignored.split('\0').filter(|f| !f.is_empty()).map(str::to_owned));
+            }
+            break;
+        }
+    }
+    let same = |f: &str| {
+        let theirs = git(root, &["rev-parse", "-q", "--verify", &format!("{rev}:{f}")]);
+        theirs.is_ok_and(|t| git(root, &["hash-object", "--", f]).is_ok_and(|o| o == t))
+    };
+    let files: Vec<String> = files
+        .into_iter()
+        .filter(|f| std::fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.is_file()))
+        .collect();
+    if files.is_empty() {
+        return Ok(Aside::default());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let copies = root.join(".seamlock").join("replaced").join(now.to_string());
+    for f in &files {
+        let copy = copies.join(f);
+        copy.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::copy(root.join(f), &copy).map(|_| ()))
+            .with_context(|| format!("{f} would be written over and could not be copied first"))?;
+    }
+    // The same content is only needed again if the merge is given up.
+    let differ: Vec<&str> = files.iter().filter(|f| !same(f)).map(String::as_str).collect();
+    if !differ.is_empty() {
+        eprintln!(
+            "! This version has its own {}: yours was copied to {} first",
+            differ.join(", "),
+            copies.display()
+        );
+    }
+    Ok(Aside {
+        root: root.to_path_buf(),
+        copies,
+        files,
+    })
+}
+
 /// Merge `rev` into the project folder. The person's own edits are saved first
 /// and kept; where both changed the same lines, nothing happens at all.
 pub fn apply_rev(dir: &Path, rev: &str, note: &str) -> Result<Applied> {
@@ -574,7 +690,9 @@ pub fn apply_rev(dir: &Path, rev: &str, note: &str) -> Result<Applied> {
     if repo.is_ancestor(&rev, &before) {
         return Ok(Applied::Nothing);
     }
+    let aside = set_aside(&root, &rev)?;
     let merged = Repo::merge_into(&root, &rev, note)?;
+    aside.put_back();
     if !merged.clean {
         if merged.conflicted_files.is_empty() {
             bail!(

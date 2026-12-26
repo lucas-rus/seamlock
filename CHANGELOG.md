@@ -4,6 +4,14 @@ All notable changes to **Seamlock** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Projects without git:** Seamlock offers to keep a history itself, on this computer only. `seamlock undo` takes the latest change back, `seamlock history` lists the save points, `seamlock save` adds one, and changes are saved automatically while Seamlock is on. Secrets such as `.env`, downloaded packages and files over 25 MB are left out. Projects with their own git history are not changed.
+- **The AIs' work arrives in your folder** in such a project: a run's result once it is merged and its tests pass, a paired agent's with `seamlock apply <name>`. Your own edits are kept.
+- **Unity projects:** scripts, scenes and other text files are saved; art, sound and `Library` are not. Unity Version Control can stay in charge.
+
+### Fixed
+- `seamlock pair` failed with "invalid reference" in a repository without a first commit.
+
 ## [0.4.53] - 2026-12-25
 
 ### Fixed

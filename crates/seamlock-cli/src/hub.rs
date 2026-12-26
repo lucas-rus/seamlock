@@ -54,6 +54,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/repos",
         "Scan for git repos, see working agents, and open Live Watch or an agent",
     ),
+    ("/undo", "Take back the latest change (projects without git)"),
+    ("/save", "Save the project as it is now (`/save <note>`)"),
+    ("/history", "List the save points, or turn the history on"),
+    ("/apply", "Put an agent's work into your folder (`/apply claude`)"),
     ("/up", "Start Seamlock for this repo"),
     ("/down", "Stop Seamlock for this repo"),
     ("/open", "Choose an agent or editor to launch in the current repo"),
@@ -715,7 +719,7 @@ fn daemon_sessions(daemon: Option<&ambient::DaemonInfo>) -> usize {
         .unwrap_or(0)
 }
 
-fn user_home() -> Option<PathBuf> {
+pub(crate) fn user_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -1291,6 +1295,7 @@ pub fn pair_local_agents_with_options(
     if agents.is_empty() {
         anyhow::bail!("pick at least one agent to pair (e.g. `seamlock pair claude opencode`)");
     }
+    crate::history::save_before(repo_dir, "Before the AIs started")?;
     let info = ambient::start_daemon(repo_dir, exe)?;
     let mut notes = vec![format!(
         "Local Seamlock daemon active at {} (pid {}) · {}.",
@@ -1576,8 +1581,19 @@ struct App {
 enum ExternalAction {
     Update,
     WatchWeb(PathBuf),
-    LaunchCli { target: setup::ClientTarget, dir: PathBuf },
-    Teams { args: Vec<String>, dir: PathBuf },
+    LaunchCli {
+        target: setup::ClientTarget,
+        dir: PathBuf,
+    },
+    Teams {
+        args: Vec<String>,
+        dir: PathBuf,
+    },
+    /// `seamlock history|save|undo|apply`, which may ask something.
+    Own {
+        args: Vec<String>,
+        dir: PathBuf,
+    },
 }
 
 impl App {
@@ -2163,7 +2179,7 @@ impl App {
         } else {
             self.push_log(
                 false,
-                "Not inside a git repository — cd into a repo and run `/up` or `/watch`.",
+                "This folder has no history yet: `/history` turns it on, `/repos` lists other projects.",
             );
         }
     }
@@ -2174,7 +2190,7 @@ impl App {
         } else {
             self.push_log(
                 false,
-                "Not inside a git repository — cd into a repo and run `/up` or `/watch`.",
+                "This folder has no history yet: `/history` turns it on, `/repos` lists other projects.",
             );
         }
     }
@@ -2327,6 +2343,12 @@ impl App {
                 } else {
                     self.begin_setup_client(target);
                 }
+            }
+            "undo" | "save" | "history" | "apply" => {
+                self.pending_external = Some(ExternalAction::Own {
+                    args: parts.into_iter().map(str::to_owned).collect(),
+                    dir: self.cwd.clone(),
+                });
             }
             "up" | "start" => {
                 if self.snap.daemon.is_some() {
@@ -2640,7 +2662,7 @@ impl App {
         let repo_str = match (&self.snap.repo_name, &self.snap.branch) {
             (Some(r), Some(b)) => format!("{r} ({b})"),
             (Some(r), None) => r.clone(),
-            _ => "not in a git repo".into(),
+            _ => "no history yet (/history turns it on)".into(),
         };
         queue!(
             out,
@@ -3564,6 +3586,10 @@ pub fn run_hub(help_text: &str) -> Result<()> {
     if !update_checks_disabled() {
         spawn_background_update_check();
     }
+    if let Err(e) = crate::history::offer_at_start(&cwd) {
+        println!("{e}\n\nPress Enter to continue...");
+        let _ = io::stdin().read_line(&mut String::new());
+    }
     let mut app = App::new(exe, cwd, help_text.to_owned());
 
     loop {
@@ -3645,6 +3671,12 @@ pub fn run_hub(help_text: &str) -> Result<()> {
                 } else {
                     app.push_log(true, format!("Returned from {target:?} in {}.", shorten_home(&dir)));
                 }
+            }
+            ExternalAction::Own { args, dir } => {
+                let _ = Command::new(&app.exe).args(&args).current_dir(&dir).status();
+                println!("\nPress Enter to return to Seamlock...");
+                let mut tmp = String::new();
+                let _ = io::stdin().read_line(&mut tmp);
             }
             ExternalAction::Teams { args, dir } => {
                 let prev = std::env::current_dir().ok();

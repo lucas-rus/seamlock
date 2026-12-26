@@ -131,7 +131,7 @@ pub fn dispatch(cfg: &McpConfig, cwd: &Path, name: &str, args: &Value) -> Result
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.to_path_buf());
-    let repo = Repo::open(&target_dir).context("Seamlock needs to run inside a git repository")?;
+    let repo = Repo::open(&target_dir).map_err(|_| anyhow::anyhow!(crate::history::needs_history(&target_dir)))?;
     let root = repo.root().to_path_buf();
     match name {
         "seamlock_symbols" => tool_symbols(&repo, &root, args),
@@ -661,6 +661,7 @@ fn start_run(cfg: &McpConfig, repo: &Repo, root: &Path, args: &Value) -> Result<
             .and_then(Value::as_str)
             .context("every task needs a `prompt`")?;
     }
+    crate::history::save_before(root, "Before the AIs started")?;
     let base = args.get("base").and_then(Value::as_str).unwrap_or("HEAD");
     let base_rev = repo
         .rev_parse(base)
@@ -1096,7 +1097,7 @@ fn result(root: &Path, id: &str) -> Result<String> {
 
 fn ambient_status_line(dir: &Path) -> String {
     let Some((repo_key, root, _)) = crate::ambient::repo_identity(dir) else {
-        return "Seamlock status: not inside a git repository.".into();
+        return format!("Seamlock status: {}", crate::history::needs_history(dir));
     };
     let repo_name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
     if let Some(info) = crate::ambient::read_live_daemon(&repo_key) {

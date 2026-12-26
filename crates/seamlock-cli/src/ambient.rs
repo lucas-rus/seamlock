@@ -128,7 +128,7 @@ pub fn read_live_daemon(repo_key: &str) -> Option<DaemonInfo> {
 /// Run the ambient daemon in the foreground (used by `seamlock daemon serve`).
 pub fn serve_daemon(repo_path: &Path) -> Result<()> {
     let (repo_key, worktree_root, common_dir) =
-        repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;
+        repo_identity(repo_path).with_context(|| crate::history::needs_history(repo_path))?;
     let dir = daemon_dir(&repo_key)?;
     std::fs::create_dir_all(&dir)?;
 
@@ -174,6 +174,7 @@ pub fn serve_daemon(repo_path: &Path) -> Result<()> {
         }
     });
 
+    crate::history::autosave_forever(worktree_root);
     live::serve(listener, shared);
     Ok(())
 }
@@ -222,7 +223,7 @@ fn libc_setsid() {
 /// Ensure an ambient daemon is running for `repo_path`, starting one if needed.
 pub fn start_daemon(repo_path: &Path, exe: &Path) -> Result<DaemonInfo> {
     let (repo_key, worktree_root, _) =
-        repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;
+        repo_identity(repo_path).with_context(|| crate::history::needs_history(repo_path))?;
     if let Some(info) = read_live_daemon(&repo_key) {
         return Ok(info);
     }
@@ -242,8 +243,7 @@ pub fn start_daemon(repo_path: &Path, exe: &Path) -> Result<DaemonInfo> {
 
 /// Stop the ambient daemon for `repo_path` if running.
 pub fn stop_daemon(repo_path: &Path) -> Result<bool> {
-    let (repo_key, _, _) =
-        repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;
+    let (repo_key, _, _) = repo_identity(repo_path).with_context(|| crate::history::needs_history(repo_path))?;
     let path = daemon_json_path(&repo_key)?;
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Ok(false);
@@ -321,7 +321,7 @@ pub fn ambient_state(repo: Repo, base: String, events: Option<&Path>) -> Result<
 
 pub fn ensure_pair_worktree(repo_path: &Path, raw_slot: &str) -> Result<(PathBuf, String)> {
     let (_, worktree_root, common_dir) =
-        repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;
+        repo_identity(repo_path).with_context(|| crate::history::needs_history(repo_path))?;
     // Anchor `.seamlock/worktrees/` at the primary repo root (parent of `.git` when possible).
     let primary_root = common_dir
         .parent()
@@ -402,7 +402,7 @@ impl PairWorktreeInfo {
 
 fn primary_repo_root(repo_path: &Path) -> Result<(String, PathBuf)> {
     let (repo_key, worktree_root, common_dir) =
-        repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;
+        repo_identity(repo_path).with_context(|| crate::history::needs_history(repo_path))?;
     let primary_root = common_dir
         .parent()
         .filter(|p| p.is_dir())
@@ -626,7 +626,7 @@ pub fn auto_prune_idle_pairs(repo_path: &Path, min_idle_secs: u64) -> Vec<String
 /// Return JSON status for the ambient daemon of `repo_path`.
 pub fn status_daemon(repo_path: &Path) -> Result<Value> {
     let (repo_key, worktree_root, common_dir) =
-        repo_identity(repo_path).with_context(|| format!("{} is not inside a git repository", repo_path.display()))?;
+        repo_identity(repo_path).with_context(|| crate::history::needs_history(repo_path))?;
     let dir = daemon_dir(&repo_key)?;
     if let Some(info) = read_live_daemon(&repo_key) {
         let live_state = live::daemon_request(&info.addr, "status", "Status", &json!({})).unwrap_or(Value::Null);

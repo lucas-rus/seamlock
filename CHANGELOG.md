@@ -4,6 +4,8 @@ All notable changes to **Seamlock** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.54] - 2026-12-26
+
 ### Added
 - **Projects without git:** Seamlock offers to keep a history itself, on this computer only. `seamlock undo` takes the latest change back, `seamlock history` lists the save points, `seamlock save` adds one, and changes are saved automatically while Seamlock is on. Secrets such as `.env`, downloaded packages and files over 25 MB are left out. Pictures and other files from 1 MB on are saved automatically at most every ten minutes, and `seamlock history` shows the space all saves take. Projects with their own git history are not changed.
 - **The AIs' work arrives in your folder** in such a project: a run's result once it is merged and its tests pass, a paired agent's with `seamlock apply <name>`. Your own edits are kept.

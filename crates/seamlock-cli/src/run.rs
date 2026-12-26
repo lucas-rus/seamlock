@@ -1226,8 +1226,7 @@ pub fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
 
     let max_wave2 = (n / 3).max(1);
     let has_explicit = explicit_consumer.iter().any(|&v| v);
-    let mut wave1 = Vec::new();
-    let mut wave2 = Vec::new();
+    let mut waits = Vec::new();
     for (i, t) in tasks.iter().enumerate() {
         let lower_name = t.name.to_ascii_lowercase();
         let has_consumer_hint = CONSUMER_HINTS
@@ -1239,7 +1238,32 @@ pub fn partition_consumer_waves(tasks: &[Task]) -> (Vec<Task>, Vec<Task>) {
         let crit_b = (explicit_consumer[i] && in_refs == 0)
             || (out_refs >= 2 && in_refs == 0 && lower_prompts[i].contains("reference"));
         let crit_c = has_explicit && in_refs == 0 && out_refs >= 1 && lower_prompts[i].contains("reference");
-        if (crit_a || crit_b || crit_c) && wave2.len() < max_wave2 {
+        if (crit_a || crit_b || crit_c) && waits.len() < max_wave2 {
+            waits.push(i);
+        }
+    }
+    // One that another waiting agent builds on starts at once: held back, it
+    // would still be missing when that agent starts, which then writes it
+    // itself. (`comment` in a prompt also means the ticket named `comments`.)
+    let builds_on = |i: usize, j: usize| {
+        i != j
+            && name_tokens[j].iter().any(|tok| {
+                // "frontend" in a prompt is a part of the app, not a ticket.
+                if CONSUMER_HINTS.contains(&tok.as_str()) {
+                    return false;
+                }
+                let one = tok.strip_suffix('s').filter(|t| t.len() >= 4).unwrap_or(tok);
+                lower_prompts[i].contains(one)
+            })
+    };
+    let last: Vec<usize> = waits
+        .iter()
+        .copied()
+        .filter(|&j| !waits.iter().any(|&i| builds_on(i, j) && !builds_on(j, i)))
+        .collect();
+    let (mut wave1, mut wave2) = (Vec::new(), Vec::new());
+    for (i, t) in tasks.iter().enumerate() {
+        if last.contains(&i) {
             wave2.push(t.clone());
         } else {
             wave1.push(t.clone());
@@ -2823,6 +2847,21 @@ mod provider_stop_tests {
         ];
         let (w1, w2) = partition_consumer_waves(&fullstack);
         assert_eq!(w1.len(), 5);
+        assert_eq!(w2.len(), 1);
+        assert_eq!(w2[0].name, "frontend-workflows");
+
+        // The frontend posts comments, so the comments ticket does not wait
+        // with it, although it names three others and would have.
+        let mut chained = fullstack.clone();
+        chained[2].prompt = "Add comments and an activity log on issues, for the users of a team; show search metrics in the frontend and to API \
+                             clients."
+            .into();
+        chained[5].prompt =
+            "Build the frontend store and workflows: create an issue, post the first comment, show users, \
+                             SLA alerts and metrics."
+                .into();
+        let (w1, w2) = partition_consumer_waves(&chained);
+        assert!(w1.iter().any(|t| t.name == "comments-activity"));
         assert_eq!(w2.len(), 1);
         assert_eq!(w2[0].name, "frontend-workflows");
 

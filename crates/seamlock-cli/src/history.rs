@@ -18,10 +18,15 @@ use std::process::Command;
 
 /// Marks a repository whose history Seamlock keeps.
 const MARK: &str = "seamlock.history";
+const AUTO: &str = "Saved automatically";
 /// Names, in a save made by an undo, the save whose files it brought back.
 const RESTORED: &str = "Seamlock-Restored: ";
 /// Larger files are left out: every version would stay on the disk.
 const MAX_FILE: u64 = 25 * 1024 * 1024;
+/// Every version of a picture or a model takes its full size again, unlike
+/// code. From this size on, a file is saved by itself only now and then.
+const BIG_FILE: u64 = 1024 * 1024;
+const BIG_FILE_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 /// More new files than any project has: a folder of projects, or a whole disk.
 const MAX_FILES: usize = 50_000;
 
@@ -320,6 +325,9 @@ pub fn turn_on(dir: &Path) -> Result<Saved> {
         set("core.safecrlf", "false")?;
         set("core.longpaths", "true")?;
         set("commit.gpgsign", "false")?;
+        // Git packs saves together (a fifth of the space) on its own, but by
+        // default only after thousands of them.
+        set("gc.auto", "500")?;
         if git(&root, &["config", "user.email"]).is_err() {
             set("user.name", "Seamlock")?;
             set("user.email", "seamlock@localhost")?;
@@ -368,6 +376,33 @@ pub fn save(dir: &Path, note: &str) -> Result<Saved> {
     let root = managed_root(dir).context("Seamlock doesn't keep the history of this project")?;
     let _lock = lock(&root)?;
     save_locked(&root, note)
+}
+
+/// A save by itself. With `hold_big`, changes to big files wait for a later
+/// save; without it, only files that have grown past the limit do. Every other
+/// kind of save (yours, before a run, before an undo) takes all of them.
+/// Returns the new save, if any, and whether a big file was in it.
+pub fn save_auto(dir: &Path, hold_big: bool) -> Result<(bool, bool)> {
+    let root = managed_root(dir).context("Seamlock doesn't keep the history of this project")?;
+    let _lock = lock(&root)?;
+    let (mut held, mut big) = (Vec::new(), false);
+    let status = git(&root, &["status", "--porcelain", "-z", "-uall", "--no-renames"])?;
+    for path in status.split('\0').filter(|e| e.len() > 3).map(|e| &e[3..]) {
+        let size = std::fs::symlink_metadata(root.join(path)).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+        if size > MAX_FILE || (hold_big && size >= BIG_FILE) {
+            held.push(path.to_owned());
+        } else if size >= BIG_FILE {
+            big = true;
+        }
+    }
+    if held.is_empty() {
+        return Ok((save_locked(&root, AUTO)?.new, big));
+    }
+    if root.join(".git").join("MERGE_HEAD").exists() {
+        return Ok((false, false));
+    }
+    let new = Repo::commit_except(&root, AUTO, &held)?;
+    Ok((new, new && big))
 }
 
 /// Before the AIs start: their copies are made from the last save. Does
@@ -760,7 +795,33 @@ pub fn cmd_list(dir: &Path) -> Result<()> {
         );
     }
     println!("\nGo back to one with `seamlock undo <id>`.");
+    if let Some(root) = managed_root(dir) {
+        println!("All saves together take {}.", size_text(size_on_disk(&root)?));
+    }
     Ok(())
+}
+
+/// The space of everything saved, in bytes.
+pub fn size_on_disk(root: &Path) -> Result<u64> {
+    let out = git(root, &["count-objects", "-v"])?;
+    let kib = |key: &str| -> u64 {
+        out.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    Ok((kib("size:") + kib("size-pack:")) * 1024)
+}
+
+fn size_text(bytes: u64) -> String {
+    let mb = bytes as f64 / 1e6;
+    if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1000.0)
+    } else if mb >= 10.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{:.1} MB", mb.max(0.1))
+    }
 }
 
 pub fn cmd_save(dir: &Path, note: &str) -> Result<()> {
@@ -854,11 +915,15 @@ pub fn autosave_forever(root: PathBuf) {
         .max(1);
     std::thread::spawn(move || {
         let mut last = String::new();
+        let mut big_saved: Option<std::time::Instant> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(every));
             let now = fingerprint(&root).unwrap_or_default();
             if !now.is_empty() && now == last {
-                let _ = save(&root, "Saved automatically");
+                let hold_big = big_saved.is_some_and(|t| t.elapsed() < BIG_FILE_EVERY);
+                if let Ok((_, true)) = save_auto(&root, hold_big) {
+                    big_saved = Some(std::time::Instant::now());
+                }
                 last.clear();
             } else {
                 last = now;

@@ -326,3 +326,62 @@ fn the_background_helper_saves_by_itself_and_the_history_can_be_deleted() {
     assert!(!d.join(".git").exists());
     assert_eq!(read(d, "a.txt"), "two");
 }
+
+/// Bytes that don't compress, as in a picture.
+fn picture(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+#[test]
+fn big_files_are_saved_by_themselves_only_now_and_then() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    write(d, "app.js", "one");
+    std::fs::write(d.join("art [1].psd"), picture(1, 2_000_000)).unwrap();
+    history::turn_on(d).unwrap();
+    let start = history::size_on_disk(d).unwrap();
+
+    // The code is saved; the picture waits, and takes no space meanwhile.
+    for i in 2..7 {
+        write(d, "app.js", &format!("{i}"));
+        std::fs::write(d.join("art [1].psd"), picture(i, 2_000_000)).unwrap();
+        assert_eq!(history::save_auto(d, true).unwrap(), (true, false));
+    }
+    let held = history::size_on_disk(d).unwrap();
+    assert!(held - start < 200_000, "{start} -> {held}");
+    assert_eq!(std::fs::read(d.join("art [1].psd")).unwrap(), picture(6, 2_000_000));
+
+    // Nothing but the picture changed: no save, and no space either.
+    assert_eq!(history::save_auto(d, true).unwrap(), (false, false));
+    // Its turn.
+    assert_eq!(history::save_auto(d, false).unwrap(), (true, true));
+
+    // An undo saves a waiting picture first, so no version is lost.
+    std::fs::write(d.join("art [1].psd"), picture(9, 2_000_000)).unwrap();
+    history::undo(d, None).unwrap();
+    assert_eq!(std::fs::read(d.join("art [1].psd")).unwrap(), picture(6, 2_000_000));
+    history::undo(d, Some("HEAD~1")).unwrap();
+    assert_eq!(std::fs::read(d.join("art [1].psd")).unwrap(), picture(9, 2_000_000));
+}
+
+#[test]
+fn a_file_that_grew_past_the_limit_is_not_saved_by_itself() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    write(d, "app.js", "one");
+    write(d, "world.bin", "small");
+    history::turn_on(d).unwrap();
+    std::fs::write(d.join("world.bin"), vec![7u8; 26 * 1024 * 1024]).unwrap();
+    assert_eq!(history::save_auto(d, false).unwrap(), (false, false));
+    write(d, "app.js", "two");
+    assert_eq!(history::save_auto(d, false).unwrap(), (true, false));
+    assert!(history::save(d, "mine").unwrap().new, "asked for, it is saved");
+}

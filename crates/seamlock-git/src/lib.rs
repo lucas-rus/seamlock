@@ -1278,6 +1278,14 @@ pub struct MergeIntoOutcome {
     pub conflicted_files: Vec<String>,
 }
 
+/// Caches that are never committed, as git path rules.
+const TRANSIENT: [&str; 5] = [
+    ":(exclude)**/__pycache__/**",
+    ":(exclude)**/*.pyc",
+    ":(exclude)**/*.pyo",
+    ":(exclude)**/.pytest_cache/**",
+    ":(exclude)**/.DS_Store",
+];
 const IDENTITY: [&str; 4] = ["-c", "user.name=seamlock", "-c", "user.email=seamlock@localhost"];
 
 impl Repo {
@@ -1290,21 +1298,9 @@ impl Repo {
 
     /// Stage everything except caches.
     fn add_all(worktree: &Path) -> Result<()> {
-        run(
-            worktree,
-            &[
-                "add",
-                "-A",
-                "--",
-                ".",
-                ":(exclude)**/__pycache__/**",
-                ":(exclude)**/*.pyc",
-                ":(exclude)**/*.pyo",
-                ":(exclude)**/.pytest_cache/**",
-                ":(exclude)**/.DS_Store",
-            ],
-            None,
-        )?;
+        let mut args = vec!["add", "-A", "--", "."];
+        args.extend(TRANSIENT);
+        run(worktree, &args, None)?;
         Ok(())
     }
 
@@ -1316,6 +1312,37 @@ impl Repo {
         args.extend(["commit", "-q", "--allow-empty", "--no-verify", "-m", message]);
         run(worktree, &args, None)?;
         Ok(run(worktree, &["rev-parse", "HEAD"], None)?.trim().to_owned())
+    }
+
+    /// Commit everything except changes to `held`; they stay as they are in the
+    /// folder, and git does not even read them (what it reads it stores). False
+    /// if there was nothing else to commit.
+    pub fn commit_except(worktree: &Path, message: &str, held: &[String]) -> Result<bool> {
+        let mut paths = String::from(".");
+        for rule in TRANSIENT {
+            paths.push('\0');
+            paths.push_str(rule);
+        }
+        for h in held {
+            paths.push_str("\0:(exclude,literal)");
+            paths.push_str(h);
+        }
+        // From a file: there can be more paths than a command line holds.
+        run(
+            worktree,
+            &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            Some(&paths),
+        )?;
+        if run(worktree, &["diff", "--cached", "--name-only"], None)?
+            .trim()
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        let mut args: Vec<&str> = IDENTITY.to_vec();
+        args.extend(["commit", "-q", "--no-verify", "-m", message]);
+        run(worktree, &args, None)?;
+        Ok(true)
     }
 
     /// Commit everything in a worktree only if there are uncommitted or untracked

@@ -385,3 +385,43 @@ fn a_file_that_grew_past_the_limit_is_not_saved_by_itself() {
     assert_eq!(history::save_auto(d, false).unwrap(), (true, false));
     assert!(history::save(d, "mine").unwrap().new, "asked for, it is saved");
 }
+
+#[test]
+fn the_start_screen_knows_who_keeps_the_history() {
+    use history::Keeper;
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    write(&a, "app.js", "one");
+    write(&b, "app.js", "one");
+    assert_eq!(history::keeper(&a), Keeper::Nobody);
+    history::turn_on(&a).unwrap();
+    write(&a, "app.js", "two");
+    history::save(&a, "second").unwrap();
+    assert!(matches!(history::keeper(&a), Keeper::Seamlock { saves: 2, .. }));
+
+    // Someone's own repository is recognised and left alone.
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qm", "mine"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&b)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert_eq!(history::keeper(&b), Keeper::Yours);
+    assert!(history::turn_on(&b).is_err());
+    assert!(history::undo(&b, None).is_err());
+    history::save_before(&b, "a run").unwrap();
+    let count = Command::new("git")
+        .current_dir(&b)
+        .args(["rev-list", "--count", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "1");
+}

@@ -7,6 +7,7 @@
 //! ticks with arrow-key navigation (`↑`/`↓`), a live slash-command prompt
 //! (`/`), and a dedicated 8-editor setup view.
 
+use crate::history::Keeper;
 use crate::{ambient, setup};
 use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -598,6 +599,7 @@ struct LiveSnap {
     repo_key: Option<String>,
     repo_name: Option<String>,
     branch: Option<String>,
+    history: Keeper,
     daemon: Option<ambient::DaemonInfo>,
     sessions: usize,
     newer: Option<String>,
@@ -638,6 +640,7 @@ impl LiveSnap {
             repo_key,
             repo_name,
             branch,
+            history: crate::history::keeper(cwd),
             daemon,
             sessions,
             newer: cached_newer_version(),
@@ -2179,7 +2182,7 @@ impl App {
         } else {
             self.push_log(
                 false,
-                "This folder has no history yet: `/history` turns it on, `/repos` lists other projects.",
+                "This folder doesn't use git: `/history` saves versions of it without git, `/repos` lists other projects.",
             );
         }
     }
@@ -2190,7 +2193,7 @@ impl App {
         } else {
             self.push_log(
                 false,
-                "This folder has no history yet: `/history` turns it on, `/repos` lists other projects.",
+                "This folder doesn't use git: `/history` saves versions of it without git, `/repos` lists other projects.",
             );
         }
     }
@@ -2660,9 +2663,13 @@ impl App {
 
         // Live status strip
         let repo_str = match (&self.snap.repo_name, &self.snap.branch) {
-            (Some(r), Some(b)) => format!("{r} ({b})"),
-            (Some(r), None) => r.clone(),
-            _ => "no history yet (/history turns it on)".into(),
+            // The branch means nothing to someone who doesn't use git.
+            (Some(r), Some(b)) if self.snap.history == Keeper::Yours => format!("{r} ({b})"),
+            (Some(r), _) => r.clone(),
+            _ => self
+                .cwd
+                .file_name()
+                .map_or_else(|| "none".into(), |n| n.to_string_lossy().into_owned()),
         };
         queue!(
             out,
@@ -2688,6 +2695,34 @@ impl App {
                 crossterm::style::Print("○ stopped\r\n"),
             )?;
         }
+
+        // Who saves versions of this project, and since when.
+        let auto = if self.snap.daemon.is_some() {
+            "/undo takes the latest change back"
+        } else {
+            "/up saves while you edit"
+        };
+        let (color, line) = match &self.snap.history {
+            Keeper::Nobody => (
+                C_MUTE,
+                "\u{25cb} off (/history turns it on, so you can undo)".to_owned(),
+            ),
+            Keeper::Yours => (C_TEXT, "your own git; Seamlock adds only its own branches".to_owned()),
+            Keeper::Seamlock { saves, last } => (
+                C_GREEN,
+                format!(
+                    "\u{2713} {saves} version{}, last {last} \u{b7} {auto}",
+                    if *saves == 1 { "" } else { "s" }
+                ),
+            ),
+        };
+        queue!(
+            out,
+            SetForegroundColor(C_MUTE),
+            crossterm::style::Print("  history "),
+            SetForegroundColor(color),
+            crossterm::style::Print(format!("{line}\r\n")),
+        )?;
 
         // Connected editors pill strip
         queue!(out, SetForegroundColor(C_MUTE), crossterm::style::Print("  editors "),)?;
@@ -2735,7 +2770,7 @@ impl App {
             View::Home => {
                 let items = self.home_items();
                 let total_items = items.len();
-                let max_rows = (rows as usize).saturating_sub(17).max(5);
+                let max_rows = (rows as usize).saturating_sub(18).max(5);
                 let start = if self.selected >= max_rows {
                     self.selected + 1 - max_rows
                 } else {
@@ -2815,7 +2850,7 @@ impl App {
                         ),
                     )?;
                 } else {
-                    let max_rows = (rows as usize).saturating_sub(17).max(5);
+                    let max_rows = (rows as usize).saturating_sub(18).max(5);
                     let start = if self.selected >= max_rows {
                         self.selected + 1 - max_rows
                     } else {
@@ -3079,7 +3114,7 @@ impl App {
                 }
 
                 let list_focused = self.input.is_empty();
-                let max_rows = (rows as usize).saturating_sub(18).max(5);
+                let max_rows = (rows as usize).saturating_sub(19).max(5);
                 let start = if self.selected >= max_rows {
                     self.selected + 1 - max_rows
                 } else {
@@ -3513,7 +3548,7 @@ impl App {
             } else {
                 let total = matches.len();
                 let active_idx = self.slash_selected.min(total - 1);
-                let max_vis = (rows as usize).saturating_sub(18).clamp(5, 10);
+                let max_vis = (rows as usize).saturating_sub(19).clamp(5, 10);
                 let start = if active_idx >= max_vis {
                     active_idx + 1 - max_vis
                 } else {

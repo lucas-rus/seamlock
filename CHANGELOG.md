@@ -10,6 +10,7 @@ All notable changes to **Seamlock** are documented in this file.
 - **Unity projects:** scripts, scenes and other text files are saved; art, sound and `Library` are not. Unity Version Control can stay in charge.
 
 ### Fixed
+- **Windows:** a program that started Seamlock and read its output waited until the background helper ended, and closing the terminal ended the helper.
 - `seamlock pair` failed with "invalid reference" in a repository without a first commit.
 
 ## [0.4.53] - 2026-12-25

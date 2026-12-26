@@ -68,6 +68,35 @@ pub fn kill_process_group(pid: u32) {
     }
 }
 
+/// Let `cmd` outlive this process and its terminal, on Windows.
+///
+/// It gets a console of its own without a window: with none at all, every
+/// `git` it runs would open one. A started program also inherits the pipes
+/// this process writes to, and whoever reads them (an AI tool, a script)
+/// would wait until the background program ends.
+#[cfg(windows)]
+pub(crate) fn detach(cmd: &mut std::process::Command) {
+    use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    for std_handle in [-10i32, -11, -12] {
+        // SAFETY: the handles stay open and usable here; an invalid one is
+        // refused by the call.
+        unsafe {
+            SetHandleInformation(GetStdHandle(std_handle as u32), HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
 /// Everything a command starts, ended together when this is dropped.
 ///
 /// `taskkill /T` follows parent processes, and the `sh` of Git for Windows

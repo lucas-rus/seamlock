@@ -206,6 +206,8 @@ fn spawn_detached(exe: &Path, worktree_root: &Path, repo_key: &str) -> Result<()
             });
         }
     }
+    #[cfg(windows)]
+    crate::shell::detach(&mut cmd);
     let _child = cmd.spawn().with_context(|| format!("spawning {}", exe.display()))?;
     Ok(())
 }

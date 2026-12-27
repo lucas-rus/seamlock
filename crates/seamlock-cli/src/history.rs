@@ -262,27 +262,135 @@ fn unsuitable(dir: &Path, home: Option<&Path>) -> Option<String> {
     ))
 }
 
-/// `Ok` if git can be used; otherwise says how to get it.
-pub fn git_available() -> Result<()> {
+fn git_runs() -> bool {
     // On a Mac without the developer tools `git` exists but only asks for them.
-    if Command::new("git")
+    Command::new("git")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
-    {
+}
+
+/// The command that installs git here, from the system's own source. The first
+/// of Linux' package managers for which `has` is true; none is known otherwise.
+fn git_installer(has: impl Fn(&str) -> bool, root: bool) -> Option<Vec<&'static str>> {
+    if cfg!(windows) {
+        return has("winget").then(|| "winget install --id Git.Git -e --source winget".split(' ').collect());
+    }
+    if cfg!(target_os = "macos") {
+        return Some(vec!["xcode-select", "--install"]);
+    }
+    let install = [
+        "apt-get install -y git",
+        "dnf install -y git",
+        "pacman -S --noconfirm git",
+        "zypper --non-interactive install git",
+        "apk add git",
+    ]
+    .into_iter()
+    .find(|c| has(c.split(' ').next().unwrap_or_default()))?;
+    let sudo = if root { None } else { Some("sudo") };
+    Some(sudo.into_iter().chain(install.split(' ')).collect())
+}
+
+/// `winget` is an alias that can be started but not followed, so only the entry
+/// itself is looked at.
+fn on_path(program: &str) -> bool {
+    let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&file).symlink_metadata().is_ok()))
+}
+
+fn installer_here() -> Option<Vec<&'static str>> {
+    let root = Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| o.stdout.trim_ascii() == b"0");
+    git_installer(on_path, root)
+}
+
+const NO_GIT: &str = "Seamlock works with a small free program called git, which is not on this computer.";
+
+fn how_to_get_git(installer: Option<&[&str]>) -> String {
+    let how = match installer {
+        Some(c) => c.join(" "),
+        None if cfg!(windows) => "https://git-scm.com/download/win".into(),
+        None => "https://git-scm.com/downloads".into(),
+    };
+    format!("Install it once, open a new terminal and try again; you never have to use it yourself:\n\n    {how}\n")
+}
+
+/// `Ok` if git can be used. In a terminal it offers to install it; otherwise,
+/// and after a no, it says how to get it.
+pub fn git_available() -> Result<()> {
+    if git_or_install()? {
         return Ok(());
     }
-    let how = if cfg!(windows) {
-        "winget install --id Git.Git -e"
-    } else if cfg!(target_os = "macos") {
-        "xcode-select --install"
-    } else {
-        "sudo apt install git   (or your system's package manager)"
+    bail!("{NO_GIT} {}", how_to_get_git(installer_here().as_deref()))
+}
+
+/// True if git can be used, by now at least; false if it is missing and the
+/// person was not asked or said no.
+fn git_or_install() -> Result<bool> {
+    if git_runs() {
+        return Ok(true);
+    }
+    let Some(installer) = installer_here().filter(|_| interactive()) else {
+        return Ok(false);
     };
-    bail!(
-        "Seamlock works with a small free program called git, which is not on this computer. Install it once, open a new \
-         terminal and try again; you never have to use it yourself:\n\n    {how}\n"
-    )
+    println!(
+        "\n{NO_GIT}\nIt is installed once, and you never have to use it yourself. This would run:\n\n    {}\n",
+        installer.join(" ")
+    );
+    if !ask("Install git now?", true) {
+        return Ok(false);
+    }
+    let ran = Command::new(installer[0]).args(&installer[1..]).status();
+    if cfg!(target_os = "macos") {
+        wait_for_developer_tools();
+    }
+    if git_runs() || (cfg!(windows) && use_fresh_git()) {
+        println!("\u{2713} git is installed.");
+        return Ok(true);
+    }
+    let what = match ran {
+        Ok(s) if s.success() => "git was installed, but this terminal can't find it yet.",
+        _ => "git was not installed.",
+    };
+    bail!("{what} {}", how_to_get_git(Some(&installer)))
+}
+
+/// Apple's installer runs in a window of its own; `git` itself must not be
+/// called meanwhile, it would open that window again.
+fn wait_for_developer_tools() {
+    println!("Follow the window that opened. Seamlock goes on when it is done (Ctrl-C to stop waiting).");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(45 * 60);
+    while std::time::Instant::now() < end {
+        let there = Command::new("xcode-select").arg("-p").output();
+        if there.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+/// A program that runs doesn't see the PATH an installer changed: look where
+/// Git for Windows puts itself, and use it for this process and its children.
+fn use_fresh_git() -> bool {
+    let places = [("ProgramFiles", "Git/cmd"), ("LOCALAPPDATA", "Programs/Git/cmd")];
+    let Some(dir) = places
+        .iter()
+        .filter_map(|(var, sub)| Some(PathBuf::from(std::env::var_os(var)?).join(sub)))
+        .find(|d| d.join("git.exe").exists())
+    else {
+        return false;
+    };
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let Ok(path) = std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&old))) else {
+        return false;
+    };
+    // SAFETY: Windows guards its environment itself; there it is always sound.
+    unsafe { std::env::set_var("PATH", path) };
+    git_runs()
 }
 
 /// What one save did.
@@ -863,7 +971,7 @@ pub fn offer_at_start(dir: &Path) -> Result<()> {
     let dir = ambient::clean_canonical(dir);
     let has = ambient::repo_identity(&dir).is_some_and(|(_, root, _)| has_first_save(&root));
     let empty = std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none());
-    if has || empty || git_available().is_err() || unsuitable(&dir, crate::hub::user_home().as_deref()).is_some() {
+    if has || empty || unsuitable(&dir, crate::hub::user_home().as_deref()).is_some() {
         return Ok(());
     }
     let file = declined_file()?;
@@ -871,7 +979,7 @@ pub fn offer_at_start(dir: &Path) -> Result<()> {
     if std::fs::read_to_string(&file).is_ok_and(|t| t.lines().any(|l| l == line)) {
         return Ok(());
     }
-    if !offer(&dir)? {
+    if !git_or_install()? || !offer(&dir)? {
         println!("OK. You won't be asked again here; `/history` turns it on.");
         if let Some(p) = file.parent() {
             std::fs::create_dir_all(p)?;
@@ -1087,4 +1195,24 @@ fn fingerprint(root: &Path) -> Result<String> {
         out.push_str(&format!("{e}|{:?}|{time:?}\n", meta.map(|m| m.len())));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn git_comes_from_the_systems_own_package_manager() {
+        let cmd = |m: &'static str, root| git_installer(move |p| p == m, root).map(|c| c.join(" "));
+        assert_eq!(cmd("apt-get", false).unwrap(), "sudo apt-get install -y git");
+        assert_eq!(cmd("apk", true).unwrap(), "apk add git");
+        assert_eq!(cmd("none", false), None);
+    }
+
+    #[test]
+    fn without_a_terminal_nothing_is_installed() {
+        assert!(!interactive() || git_runs());
+        assert!(how_to_get_git(None).contains("https://git-scm.com/"));
+    }
 }

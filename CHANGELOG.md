@@ -2,7 +2,11 @@
 
 All notable changes to **Seamlock** are documented in this file.
 
-## [Unreleased]
+## [0.4.55] - 2026-12-27
+
+- **No git on the computer? Seamlock offers to install it** from the system's own source (winget, Apple's developer tools, or the Linux package manager), and then goes on. It asks first and shows the command.
+- **Your private files are safe from other people's versions.** Git writes over files it ignores without asking. If work that is put into your folder brings a `.env` or a local database of its own, yours is now copied to `.seamlock/replaced` first, and put back if the merge does not go through.
+- **Very large files are not analysed.** Data dumps and bundled code over 4 MB could take gigabytes of memory. They are merged as always, only not read function by function.
 
 ## [0.4.54] - 2026-12-26
 
